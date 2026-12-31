@@ -19,13 +19,25 @@ struct Globals {
 @group(0) @binding(5) var sun_sampler: sampler_comparison;
 @group(0) @binding(6) var imagery_map: texture_2d<f32>;
 @group(0) @binding(7) var imagery_sampler: sampler;
+@group(0) @binding(8) var height_ao_maps: texture_2d_array<f32>;
+@group(0) @binding(9) var foliage_map: texture_2d<f32>;
+@group(0) @binding(10) var foliage_sampler: sampler;
+const LEAF_ALPHA_CUTOFF:f32=0.45;
 fn light_coord(pos:vec3<f32>)->vec3<f32>{
     let q=pos.xy-g.light.xy/g.light.z*pos.z;
     return vec3((q-g.shadow_pos.xy)*g.shadow_pos.z,(pos.z-g.shadow_depth.x)*g.shadow_depth.y);
 }
-@vertex fn light_vertex(@location(0) pos:vec3<f32>)->@builtin(position) vec4<f32>{
+struct LightOut{@builtin(position) clip:vec4<f32>,@location(0) uv:vec2<f32>,@location(1) @interpolate(flat) leaf:f32}
+@vertex fn light_vertex(@location(0) pos:vec3<f32>,@location(1) uv:vec2<f32>,@location(2) leaf:f32)->LightOut{
     let q=light_coord(pos);
-    return vec4(q.xy*2.0-1.0,q.z,1.0);
+    return LightOut(vec4(q.xy*2.0-1.0,q.z,1.0),uv,leaf);
+}
+@fragment fn light_fragment(v:LightOut){
+    let gx=dpdx(v.uv);let gy=dpdy(v.uv);
+    if v.leaf>0.5{
+        let cutout=textureSampleGrad(foliage_map,foliage_sampler,v.uv,gx,gy);
+        if cutout.a<LEAF_ALPHA_CUTOFF{discard;}
+    }
 }
 // Compare actual occluder depth along directional sun rays. Four bounded
 // nearest comparison samples soften texel edges; bias follows face slope,
@@ -53,6 +65,10 @@ struct Vertex {
     @location(5) emission_kind: vec4<f32>, // RGB emission, profile
     @location(6) depth_plane: vec4<f32>,
     @location(7) imagery: f32,
+    @location(8) material_uv: vec2<f32>,
+    @location(9) material_surface: vec4<f32>,
+    @location(10) leaf_uv: vec2<f32>,
+    @location(11) leaf: f32,
 };
 struct Out {
     @builtin(position) clip: vec4<f32>,
@@ -63,9 +79,13 @@ struct Out {
     @location(4) @interpolate(flat) emission_kind: vec4<f32>,
     @location(5) @interpolate(flat) depth_plane: vec4<f32>,
     @location(6) @interpolate(flat) imagery: f32,
+    @location(7) material_uv: vec2<f32>,
+    @location(8) @interpolate(flat) material_surface: vec4<f32>,
+    @location(9) leaf_uv: vec2<f32>,
+    @location(10) @interpolate(flat) leaf: f32,
 };
 @vertex fn vertex(v: Vertex) -> Out {
-    return Out(vec4(v.clip, 1.0), v.pos, v.normal, v.color, v.pbr, v.emission_kind, v.depth_plane, v.imagery);
+    return Out(vec4(v.clip, 1.0), v.pos, v.normal, v.color, v.pbr, v.emission_kind, v.depth_plane, v.imagery,v.material_uv,v.material_surface,v.leaf_uv,v.leaf);
 }
 const PI:f32 = 3.14159265359;
 // World-space hash of full signed lattice coordinates, not modulo a
@@ -105,25 +125,46 @@ struct PhotoDetail {
     albedo:vec3<f32>,
     tangent_normal:vec3<f32>,
     roughness:f32,
+    ao:f32,
     weight:f32,
 };
-fn photo_detail(pos:vec3<f32>,layer:i32,repeat_m:f32,mean:vec3<f32>,dx:vec2<f32>,dy:vec2<f32>,footprint:f32)->PhotoDetail{
-    let uv=pos.xy/repeat_m;
+fn tangent_frame(n:vec3<f32>,dx:vec3<f32>,dy:vec3<f32>,gx:vec2<f32>,gy:vec2<f32>)->mat3x3<f32>{
+    let determinant=gx.x*gy.y-gx.y*gy.x;
+    var tangent=dx*gy.y-dy*gx.y;
+    var bitangent=dy*gx.x-dx*gy.x;
+    if determinant<0.0{tangent=-tangent;bitangent=-bitangent;}
+    tangent-=n*dot(n,tangent);
+    if dot(tangent,tangent)<1e-14{tangent=cross(select(vec3(0.0,0.0,1.0),vec3(0.0,1.0,0.0),abs(n.z)>0.9),n);}
+    let t=normalize(tangent);
+    bitangent-=n*dot(n,bitangent)+t*dot(t,bitangent);
+    if dot(bitangent,bitangent)<1e-14{bitangent=cross(n,t);}
+    return mat3x3(t,normalize(bitangent),n);
+}
+// Source height is used only as a tiny close-view UV offset. No vertex or
+// shadow displacement, no POM raymarch, no unsupported high-angle relief.
+fn photo_detail(pos:vec3<f32>,layer:i32,repeat_m:f32,mean:vec3<f32>,uv0:vec2<f32>,gx:vec2<f32>,gy:vec2<f32>,footprint:f32,relief_m:f32,view_tangent:vec3<f32>)->PhotoDetail{
     let lod=clamp(log2(max(1.0,footprint*256.0/repeat_m)),0.0,8.0);
     let weight=1.0-smoothstep(5.5,8.0,lod);
-    if weight<=0.0{return PhotoDetail(vec3(1.0),vec3(0.0,0.0,1.0),0.7,0.0);}
+    if weight<=0.0{return PhotoDetail(vec3(1.0),vec3(0.0,0.0,1.0),0.7,1.0,0.0);}
+    var uv=uv0;
+    let relief=1.0-smoothstep(0.045,0.18,footprint);
+    if relief>0.0&&relief_m>0.0&&view_tangent.z>0.20{
+        let height=textureSampleGrad(height_ao_maps,material_sampler,uv,layer,gx,gy).r;
+        let offset=view_tangent.xy/max(view_tangent.z,0.30)*(height-0.5)*(relief_m/repeat_m)*relief;
+        uv-=clamp(offset,vec2(-0.025),vec2(0.025));
+    }
     let other=vec2(-uv.y,uv.x)+vec2(0.29,0.71);
     let blend=0.20+0.60*smoothstep(-0.45,0.45,terrain_noise(pos,16,footprint).x);
-    let gx=dx/repeat_m;let gy=dy/repeat_m;
     let rx=vec2(-gx.y,gx.x);let ry=vec2(-gy.y,gy.x);
     let a=textureSampleGrad(diffuse_maps,material_sampler,uv,layer,gx,gy).rgb;
     let b=textureSampleGrad(diffuse_maps,material_sampler,other,layer,rx,ry).rgb;
     let c=textureSampleGrad(normal_rough_maps,material_sampler,uv,layer,gx,gy);
     let d=textureSampleGrad(normal_rough_maps,material_sampler,other,layer,rx,ry);
+    let cavity=textureSampleGrad(height_ao_maps,material_sampler,uv,layer,gx,gy).g;
+    let cavity2=textureSampleGrad(height_ao_maps,material_sampler,other,layer,rx,ry).g;
     let na=c.xyz*2.0-1.0;let nb=d.xyz*2.0-1.0;
-    // Inverse rotation maps the second tangent normal back to world XY.
     let rotated=vec3(nb.y,-nb.x,nb.z);
-    return PhotoDetail(clamp(mix(a,b,blend)/mean,vec3(0.45),vec3(1.75)),normalize(mix(na,rotated,blend)),mix(c.w,d.w,blend),weight);
+    return PhotoDetail(clamp(mix(a,b,blend)/mean,vec3(0.45),vec3(1.75)),normalize(mix(na,rotated,blend)),mix(c.w,d.w,blend),mix(cavity,cavity2,blend),weight);
 }
 fn fresnel(cos_theta:f32, f0:vec3<f32>) -> vec3<f32> {
     let x=1.0-cos_theta;let x2=x*x;return f0+(vec3(1.0)-f0)*x2*x2*x;
@@ -156,6 +197,8 @@ fn shade(v:Out)->vec4<f32>{
     // Compute derivatives in uniform fragment flow, before material branches.
     // True projected surface footprints suppress oblique/high-frequency alias.
     let world_dx=dpdx(v.pos);let world_dy=dpdy(v.pos);
+    let building_dx=dpdx(v.material_uv);let building_dy=dpdy(v.material_uv);
+    let leaf_dx=dpdx(v.leaf_uv);let leaf_dy=dpdy(v.leaf_uv);
     let footprint=max(g.settings.y,max(length(world_dx.xy),length(world_dy.xy)));
     let footprint_xz=max(g.settings.y,max(length(world_dx.xz),length(world_dy.xz)));
     let footprint_yz=max(g.settings.y,max(length(world_dx.yz),length(world_dy.yz)));
@@ -163,9 +206,18 @@ fn shade(v:Out)->vec4<f32>{
     let night=g.settings.x;
     var base=v.color;
     var n=normalize(v.normal);
+    // Foliage cutout is a visibility mask, even when material photo maps
+    // are disabled for benchmarking. Two-sided leaf cards face the camera
+    // for PBR; their physical directional depth still uses real silhouette.
+    if v.leaf>0.5{
+        let cutout=textureSampleGrad(foliage_map,foliage_sampler,v.leaf_uv,leaf_dx,leaf_dy);
+        if cutout.a<LEAF_ALPHA_CUTOFF{discard;}
+        if g.settings.z>0.5{base*=clamp(cutout.rgb/max(cutout.a,0.001),vec3(0.0),vec3(1.0));}
+        if dot(n,g.view_dir.xyz)<0.0{n=-n;}
+    }
     var rough=clamp(v.pbr.x,0.08,1.0);
-    let metallic=clamp(v.pbr.y,0.0,1.0);
-    let ao=clamp(v.pbr.z,0.0,1.0);
+    var metallic=clamp(v.pbr.y,0.0,1.0);
+    var ao=clamp(v.pbr.z,0.0,1.0);
     var micro=vec4(0.0);
     // Physically plausible *illustrative* optical colours: water is dark
     // except at the actual view/light glint angle; canopy and soil variation
@@ -210,22 +262,59 @@ fn shade(v:Out)->vec4<f32>{
     }
     let grad=micro.yzw-n*dot(micro.yzw,n);
     n=normalize(n-grad*v.pbr.w);
-    // Sample original licensed texture derivatives only on their compatible
-    // horizontal material surfaces rather than steep or vertical surfaces.
-    if g.settings.z>0.5 {
-        var layer=-1;var repeat_m=1.0;var mean=vec3(1.0);
-        if kind==2u&&n.z>0.65{layer=0;repeat_m=16.0;mean=vec3(0.169675,0.121652,0.025995);}
-        if kind==3u&&n.z>0.65{layer=1;repeat_m=8.0;mean=vec3(0.147853,0.104576,0.059753);}
-        if kind==4u&&n.z>0.65{layer=2;repeat_m=4.0;mean=vec3(0.433306,0.277922,0.159368);}
-        if layer>=0 {
-            let photo=photo_detail(v.pos,layer,repeat_m,mean,world_dx.xy,world_dy.xy,footprint);
-            base*=mix(vec3(1.0),photo.albedo,photo.weight*0.39);
-            rough=clamp(mix(rough,photo.roughness,photo.weight*0.32),0.08,1.0);
-            let tangent=normalize(vec3(1.0,0.0,0.0)-n*n.x);
-            let bitangent=cross(n,tangent);
-            let detail_n=normalize(tangent*photo.tangent_normal.x+bitangent*photo.tangent_normal.y+n*photo.tangent_normal.z);
-            n=normalize(mix(n,detail_n,min(v.pbr.w*photo.weight*0.48,0.60)));
+    // Actual source maps on the intended physical surfaces. Profile IDs
+    // are explicit building metadata, not inferred from paint color.
+    let profile=u32(v.material_surface.x+0.5);
+    let semantic=v.material_surface.w>0.5&&kind==4u;
+    var layer=-1;var repeat_m=4.0;var mean=vec3(1.0);var relief_m=0.0;
+    var uv=v.pos.xy/repeat_m;var gx=world_dx.xy/repeat_m;var gy=world_dy.xy/repeat_m;
+    var tex_footprint=footprint;var strength=1.0;
+    if kind==2u&&n.z>0.65{layer=0;repeat_m=16.0;relief_m=0.035;mean=vec3(0.169675,0.121652,0.025995);}
+    if kind==3u&&n.z>0.65{layer=1;repeat_m=8.0;relief_m=0.08;mean=vec3(0.147853,0.104576,0.059753);}
+    if kind==5u&&n.z>0.65{layer=3;repeat_m=4.0;relief_m=0.008;mean=vec3(0.136191,0.122689,0.138122);}
+    if kind==4u {
+        if n.z>0.65{layer=2;repeat_m=4.0;relief_m=0.025;mean=vec3(0.433306,0.277922,0.159368);}
+        else{layer=4;repeat_m=4.0;relief_m=0.012;mean=vec3(0.139068,0.117233,0.095116);}
+    }
+    if semantic {
+        repeat_m=max(v.material_surface.y,0.1);strength=clamp(v.material_surface.z,0.0,1.0);
+        // Tiles, bitumen and vegetation have compatible photo maps.
+        // Stone/brick/stucco use broad concrete relief as a documented
+        // illustrative proxy, not a measured facade/material identification.
+        if profile==1u{layer=2;relief_m=0.025;mean=vec3(0.433306,0.277922,0.159368);}
+        if profile==5u{layer=3;relief_m=0.008;mean=vec3(0.136191,0.122689,0.138122);rough=max(rough,0.85);}
+        if profile==7u{layer=0;relief_m=0.035;mean=vec3(0.169675,0.121652,0.025995);rough=max(rough,0.85);}
+        if profile==4u||profile==6u||profile==8u||profile==9u{layer=4;relief_m=0.012;mean=vec3(0.139068,0.117233,0.095116);}
+        // Non-photographic metal, copper, opaque glazing and wood.
+        // Retain user roughness as a relative scale while giving physically
+        // distinct surface lobes. This is not transparent glass rendering.
+        if profile==2u||profile==3u{layer=-1;metallic=max(metallic,0.75);rough=clamp(rough*0.52,0.12,1.0);}
+        if profile==11u{layer=-1;rough=clamp(rough*0.28,0.09,0.5);metallic=max(metallic,0.10);}
+        if profile==10u{layer=-1;rough=clamp(rough*1.07,0.25,1.0);}
+        uv=v.material_uv;gx=building_dx;gy=building_dy;
+        tex_footprint=max(0.0001,max(length(gx),length(gy))*repeat_m);
+    }else{
+        uv=v.pos.xy/repeat_m;gx=world_dx.xy/repeat_m;gy=world_dy.xy/repeat_m;
+        if kind==4u&&n.z<=0.65{
+            // Stable YZ/XZ planar facade projection, anchored in the same
+            // globally repeating integer chart as the horizontal maps.
+            if abs(n.x)>=abs(n.y){uv=v.pos.yz/repeat_m;gx=world_dx.yz/repeat_m;gy=world_dy.yz/repeat_m;tex_footprint=footprint_yz;}
+            else{uv=v.pos.xz/repeat_m;gx=world_dx.xz/repeat_m;gy=world_dy.xz/repeat_m;tex_footprint=footprint_xz;}
         }
+    }
+    if g.settings.z>0.5&&layer>=0&&strength>0.0&&v.leaf<0.5 {
+        let frame=tangent_frame(n,world_dx,world_dy,gx,gy);
+        let view=normalize(g.view_dir.xyz);
+        // Source imagery albedo supersedes synthetic diffuse where valid;
+        // suppress excessive synthetic relief over measured orthophoto.
+        let imagery_fade=1.0-0.65*clamp(v.imagery*g.imagery_settings.x,0.0,1.0);
+        let photo=photo_detail(v.pos,layer,repeat_m,mean,uv,gx,gy,tex_footprint,relief_m*imagery_fade,transpose(frame)*view);
+        let weight=photo.weight*strength;
+        base*=mix(vec3(1.0),photo.albedo,weight*0.42);
+        rough=clamp(mix(rough,photo.roughness,weight*0.45),0.08,1.0);
+        ao*=mix(1.0,photo.ao,weight*0.58);
+        let detail_n=normalize(frame*photo.tangent_normal);
+        n=normalize(mix(n,detail_n,min(v.pbr.w*weight*0.64*imagery_fade,0.65)));
     }
 
     base=imagery_albedo(base,v,world_dx,world_dy);
@@ -233,10 +322,10 @@ fn shade(v:Out)->vec4<f32>{
     let eye=normalize(g.view_dir.xyz);
     let h=normalize(l+eye);
     let nv=max(dot(n,eye),0.001);
-    let nl=max(dot(n,l),0.0);
+    let nl=max(dot(n,l),select(0.0,0.16*max(-dot(n,l),0.0),v.leaf>0.5));
     let nh=max(dot(n,h),0.0);
     let vh=max(dot(eye,h),0.0);
-    let f0=mix(vec3(0.04),base,metallic);
+    let f0=mix(vec3(select(0.04,0.02,kind==1u)),base,metallic);
     let f=fresnel(vh,f0);
     let spec=ggx(nh,rough)*smith(nv,nl,rough)*f/max(4.0*nv*nl,0.001);
     let diffuse=(vec3(1.0)-f)*(1.0-metallic)*base/PI;

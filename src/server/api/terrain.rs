@@ -54,6 +54,8 @@ fn failed() -> TerrainError {
     TerrainError(StatusCode::INTERNAL_SERVER_ERROR, "DEM processing failed")
 }
 
+use map_tile_render_gpu::engine::oblique_terrain::SurfaceKind;
+
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Dem {
@@ -64,6 +66,14 @@ struct Dem {
     // Explicit operator declaration; legacy small sources remain compatible.
     #[serde(default)]
     units: Option<String>,
+    #[serde(default)]
+    surface_kind: SurfaceKind,
+    #[serde(default)]
+    allow_approximate_grounding: bool,
+    /// Operator-declared vertical provenance; the renderer never silently
+    /// converts or combines vertical datums.
+    #[serde(default)]
+    vertical_datum: Option<String>,
 }
 struct Terrain {
     sources: HashMap<String, Dem>,
@@ -130,7 +140,9 @@ fn registry_sources() -> anyhow::Result<Vec<Dem>> {
                     && !dem.title.is_empty()
                     && dem.title.len() <= 256
                     && valid_utm(dem.target_epsg)
-                    && dem.units.as_deref().is_none_or(|u|u=="metres"),
+                    && dem.units.as_deref().is_none_or(|u|u=="metres")
+                    && (!dem.allow_approximate_grounding||dem.surface_kind==SurfaceKind::Dsm)
+                    && dem.vertical_datum.as_ref().is_none_or(|s|!s.trim().is_empty()&&s.len()<=96&&s.chars().all(|c|!c.is_control())),
                 "invalid DEM ID/title/UTM or duplicate source"
             );
             dem.path = local_path(parent, &dem.path, dem.units.as_deref()==Some("metres"))?;
@@ -159,7 +171,7 @@ async fn status(State(s): State<Arc<Terrain>>) -> Json<Value> {
     let mut sources: Vec<_> = s
         .sources
         .values()
-        .map(|d| json!({"id":d.id,"title":d.title,"target_epsg":d.target_epsg,"window_enabled":d.units.as_deref()==Some("metres")}))
+        .map(|d| json!({"id":d.id,"title":d.title,"target_epsg":d.target_epsg,"window_enabled":d.units.as_deref()==Some("metres"),"surface_kind":d.surface_kind.as_str(),"grounding_mode":d.surface_kind.grounding_mode(d.allow_approximate_grounding),"allow_approximate_grounding":d.allow_approximate_grounding,"vertical_datum":d.vertical_datum}))
         .collect();
     sources.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
     Json(
@@ -574,7 +586,8 @@ fn dem_identity(dem:&Dem)->anyhow::Result<[u8;32]> {
     let meta=std::fs::symlink_metadata(&dem.path)?;
     anyhow::ensure!(meta.is_file()&&!meta.file_type().is_symlink(),"DEM source changed");
     let mut h=Sha256::new();
-    h.update(b"oblique-physical-dem-source-v1");
+    h.update(b"oblique-physical-dem-source-v2");
+    h.update(dem.surface_kind.as_str().as_bytes());h.update([dem.allow_approximate_grounding as u8]);if let Some(v)=&dem.vertical_datum{h.update(v.as_bytes());}h.update([0]);
     h.update(dem.id.as_bytes());
     h.update(dem.path.to_string_lossy().as_bytes());
     h.update(dem.target_epsg.to_le_bytes());h.update(meta.len().to_le_bytes());
@@ -584,36 +597,69 @@ fn dem_identity(dem:&Dem)->anyhow::Result<[u8;32]> {
 }
 impl ObliqueDem {
     pub fn unchanged(&self)->bool {dem_identity(&self.source).ok()==Some(self.identity)}
+    pub fn surface_kind(&self)->&'static str{self.source.surface_kind.as_str()}
+    pub fn grounding_mode(&self)->&'static str{self.source.surface_kind.grounding_mode(self.source.allow_approximate_grounding)}
 }
-/// Auto uses a single project DEM first; if there is no project DEM, a
-/// single validated operator DEM registry source. Multiple
-/// sources are never guessed. Explicit IDs are resolved in their own scope.
+/// Prefer a unique declared operator DTM over other operator DEMs. A
+/// project DEM remains its own scope; legacy uploads have no stored kind,
+/// so explicit project selectors can declare its semantics for 3D only.
+fn pick_auto_registry(mut candidates:Vec<Dem>)->Option<Dem>{
+    if candidates.len()==1{return candidates.pop()}
+    let mut dtm=candidates.into_iter().filter(|d|d.surface_kind==SurfaceKind::Dtm);
+    let first=dtm.next()?;if dtm.next().is_none(){Some(first)}else{None}
+}
+fn project_selector(choice:&str)->Option<(&str,SurfaceKind,bool)>{
+    if let Some(asset)=choice.strip_prefix("project-dtm:"){Some((asset,SurfaceKind::Dtm,false))}
+    else if let Some(asset)=choice.strip_prefix("project-dsm:"){Some((asset,SurfaceKind::Dsm,false))}
+    else if let Some(asset)=choice.strip_prefix("project-dsm-approx:"){Some((asset,SurfaceKind::Dsm,true))}
+    else{choice.strip_prefix("project:").map(|asset|(asset,SurfaceKind::Unknown,false))}
+}
+/// Auto uses a single project DEM first. Multiple project DEMs or multiple
+/// equally suitable operator DTMs are never guessed.
 pub(super) fn select_oblique_dem(project:Option<&str>,requested:Option<&str>)->anyhow::Result<Option<ObliqueDem>>{
     let choice=requested.unwrap_or("auto");
     if choice=="off"{return Ok(None)}
     anyhow::ensure!(choice.len()<=256,"invalid 3D DEM selector");
-    if choice.starts_with("project:")||choice=="auto"&&project.is_some(){
+    let explicit_project=project_selector(choice);
+    if explicit_project.is_some()||choice=="auto"&&project.is_some(){
         if let Some(key)=project{
             let store=map_tile_render_gpu::project::ProjectStore::from_env()?;
             let candidates=store.dem_asset_ids(key)?;
-            let selected=if let Some(asset)=choice.strip_prefix("project:"){
-                anyhow::ensure!(candidates.iter().any(|a|a==asset),"unknown project DEM");Some(asset.to_owned())
-            }else if candidates.len()==1{Some(candidates[0].clone())}else{None};
-            if let Some(asset)=selected{
+            let selected=if let Some((asset,kind,allow))=explicit_project{
+                anyhow::ensure!(candidates.iter().any(|a|a==asset),"unknown project DEM");Some((asset.to_owned(),kind,allow))
+            }else if candidates.len()==1{Some((candidates[0].clone(),SurfaceKind::Unknown,false))}else{None};
+            if let Some((asset,surface_kind,allow_approximate_grounding))=selected{
                 let path=store.resolve_dem_asset(key,&asset)?;
-                let source=Dem{id:asset,title:"Project elevation".into(),path,target_epsg:0,units:Some("metres".into())};
+                let source=Dem{id:asset,title:"Project elevation".into(),path,target_epsg:0,units:Some("metres".into()),surface_kind,allow_approximate_grounding,vertical_datum:None};
                 return Ok(Some(ObliqueDem{identity:dem_identity(&source)?,source,project_asset:true}));
             }
             if !candidates.is_empty(){return Ok(None)}
         }else{anyhow::bail!("project DEM requires a project")}
     }
     let candidates:Vec<_>=registry_sources()?.into_iter().filter(|d|d.units.as_deref().is_none_or(|u|u=="metres")).collect();
-    let source=if choice=="auto"{if candidates.len()==1{candidates.into_iter().next()}else{None}}
+    let source=if choice=="auto"{pick_auto_registry(candidates)}
         else if let Some(id)=choice.strip_prefix("registry:"){
             anyhow::ensure!(safe_id(id),"invalid DEM identifier");
             Some(candidates.into_iter().find(|d|d.id==id).ok_or_else(||anyhow::anyhow!("unknown registered DEM"))?)
         }else{anyhow::bail!("invalid 3D DEM selector")};
     source.map(|source|Ok(ObliqueDem{identity:dem_identity(&source)?,source,project_asset:false})).transpose()
+}
+/// Conservative coarse-DSM admission guard based on the geographic raster
+/// corner footprint and dimensions, not a claim that the source is ground.
+fn approximate_grounding_spacing(meta:&Value,w:u64,h:u64)->Option<f64>{
+    if w==0||h==0{return None}
+    let corners=meta["wgs84Extent"]["coordinates"][0].as_array()?;
+    if corners.len()!=5||corners[0]!=corners[4]{return None}
+    let p=|i:usize|->Option<[f64;2]>{Some([corners[i][0].as_f64()?.to_radians(),corners[i][1].as_f64()?.to_radians()])};
+    let [a,b,c,d]=[p(0)?,p(1)?,p(2)?,p(3)?];
+    let distance=|a:[f64;2],b:[f64;2]|{
+        let q=((b[1]-a[1])*0.5).sin().powi(2)+a[1].cos()*b[1].cos()*((b[0]-a[0])*0.5).sin().powi(2);
+        2.*6_371_008.8*q.clamp(0.,1.).sqrt().asin()
+    };
+    // GDAL WGS84 extent lists UL, LL, LR, UR. Take the smaller
+    // opposite-side average pixel spacing in each dimension.
+    let spacing=(distance(a,b).min(distance(c,d))/h as f64).min(distance(b,c).min(distance(d,a))/w as f64);
+    (spacing.is_finite()&&spacing>0.).then_some(spacing)
 }
 pub(super) async fn oblique_dem_profile(dem:&ObliqueDem)->Result<ObliqueDemProfile>{
     static PROFILES:std::sync::OnceLock<std::sync::Mutex<HashMap<[u8;32],ObliqueDemProfile>>>=std::sync::OnceLock::new();
@@ -624,6 +670,9 @@ pub(super) async fn oblique_dem_profile(dem:&ObliqueDem)->Result<ObliqueDemProfi
     let profile=tokio::time::timeout(TIME_LIMIT,async{
         let meta=info(&dem.source.path).await?;
         let (w,h)=(meta["size"][0].as_u64().unwrap_or(0),meta["size"][1].as_u64().unwrap_or(0));
+        if dem.source.allow_approximate_grounding&&!approximate_grounding_spacing(&meta,w,h).is_some_and(|m|m>=10.){
+            return Err(bad("approximate DSM grounding requires a coarse source with nominal pixel spacing >=10 m; select DTM or strict DSM"));
+        }
         if dem.project_asset{project_dem_metadata(&meta)?;}else{
             // The common source validator also enforces a safe internal
             // overview pyramid for large registered DEMs. 3D itself samples
@@ -692,7 +741,7 @@ pub(super) async fn oblique_dem_grid(dem:&ObliqueDem,profile:ObliqueDemProfile,t
             else if !z.is_finite()||*z<profile.min_m-0.02||*z>profile.max_m+0.02||!(-12000.0..=10000.).contains(z){return Err(bad("3D DEM sample outside measured/terrestrial elevation range"))}
             else{values.push(Some(*z))}
         }}
-        TerrainGrid::from_meters([xmin,ymin],step,w,h,values,profile.reference_m).map_err(|_|bad("invalid 3D DEM sample lattice"))
+        TerrainGrid::from_meters([xmin,ymin],step,w,h,values,profile.reference_m).and_then(|g|g.with_surface_kind(dem.source.surface_kind,dem.source.allow_approximate_grounding)).map_err(|_|bad("invalid 3D DEM sample lattice"))
     }).await.map_err(|_|TerrainError(StatusCode::GATEWAY_TIMEOUT,"3D DEM sampling timed out"))??;
     if !dem.unchanged(){return Err(bad("3D DEM changed during sampling"))}
     Ok(grid)
@@ -878,7 +927,7 @@ pub(crate) async fn derive_project_dem(
     let _permit=terrain_permit()?;
     let asset=tokio::time::timeout(TIME_LIMIT,async {
         let checked=validate_project_dem(&source).await?;
-        let dem=Dem{id:"project-dem".into(),title:"Project DEM".into(),path:source,target_epsg:checked.epsg,units:Some("metres".into())};
+        let dem=Dem{id:"project-dem".into(),title:"Project DEM".into(),path:source,target_epsg:checked.epsg,units:Some("metres".into()),surface_kind:SurfaceKind::Unknown,allow_approximate_grounding:false,vertical_datum:None};
         let name=if r.tool==Tool::Contours{"dem-contours.geojson"}else{"dem-color-relief.tif"};
         let output=process(&dem,r,false).await?;
         map_tile_render_gpu::project::ProjectStore::prepare_terrain_result(name,output.bytes).await
@@ -1586,4 +1635,27 @@ mod subprocess_tests {
             StatusCode::UNPROCESSABLE_ENTITY
         );
     }
+}
+
+
+#[cfg(test)]
+mod surface_semantics_tests {
+ use super::*;
+ fn source(id:&str,kind:&str)->Dem{serde_json::from_value(json!({"id":id,"title":"DEM","path":"local.tif","target_epsg":32632,"units":"metres","surface_kind":kind})).unwrap()}
+ #[test]fn coarse_dsm_spacing_guard_rejects_high_resolution(){
+  let footprint=json!({"wgs84Extent":{"coordinates":[[[7.419,43.746],[7.419,43.7298889],[7.4370556,43.7298889],[7.4370556,43.746],[7.419,43.746]]] }});
+  assert!(approximate_grounding_spacing(&footprint,65,58).unwrap()>20.);
+  assert!(approximate_grounding_spacing(&footprint,6500,5800).unwrap()<1.);
+  assert!(approximate_grounding_spacing(&json!({}),65,58).is_none());
+ }
+ #[test]fn legacy_and_explicit_kind_validation_and_auto_selection(){
+  let legacy:Dem=serde_json::from_value(json!({"id":"legacy","title":"elevation","path":"a.tif","target_epsg":32632})).unwrap();
+  assert_eq!(legacy.surface_kind,SurfaceKind::Unknown);assert!(!legacy.allow_approximate_grounding);
+  assert!(serde_json::from_value::<Dem>(json!({"id":"bad","title":"elevation","path":"a.tif","target_epsg":32632,"surface_kind":"heightmap"})).is_err());
+  assert_eq!(pick_auto_registry(vec![source("surface","dsm"),source("ground","dtm")]).unwrap().id,"ground");
+  assert!(pick_auto_registry(vec![source("ground1","dtm"),source("ground2","dtm")]).is_none());
+  assert!(pick_auto_registry(vec![source("surface","dsm"),legacy]).is_none());
+  assert_eq!(project_selector("project-dtm:images/dem/a.tif"),Some(("images/dem/a.tif",SurfaceKind::Dtm,false)));
+  assert_eq!(project_selector("project-dsm-approx:images/dem/a.tif"),Some(("images/dem/a.tif",SurfaceKind::Dsm,true)));
+ }
 }

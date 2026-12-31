@@ -32,6 +32,15 @@ fn clip(v:[Point3;3],b:[f64;4])->Vec<Point3>{
   for p in poly{let pi=(p[axis]-edge)*sign>=0.;if ai!=pi{let f=(edge-a[axis])/(p[axis]-a[axis]);let mut q=[0.;3];for j in 0..3{q[j]=a[j]+(p[j]-a[j])*f}q[axis]=edge;out.push(q)}if pi{out.push(p)}a=p;ai=pi;}poly=out;
  }poly
 }
+/// Reconstruct UV after geographic XY clipping using barycentric weights
+/// on the original 3D triangle (vertical cards may be degenerate in XY).
+fn clipped_uv(p:Point3,v:[Point3;3],uv:[[f32;2];3])->[f32;2]{
+ let a=minus(v[1],v[0]);let b=minus(v[2],v[0]);let q=minus(p,v[0]);
+ let aa=dot(a,a);let ab=dot(a,b);let bb=dot(b,b);let aq=dot(a,q);let bq=dot(b,q);
+ let d=aa*bb-ab*ab;if d.abs()<1e-20{return uv[0]}
+ let w1=(bb*aq-ab*bq)/d;let w2=(aa*bq-ab*aq)/d;let w0=1.-w1-w2;
+ std::array::from_fn(|i|(w0*f64::from(uv[0][i])+w1*f64::from(uv[1][i])+w2*f64::from(uv[2][i]))as f32)
+}
 fn normal(v:[Point3;3])->Option<Point3>{let a=minus(v[1],v[0]);let b=minus(v[2],v[0]);let n=[a[1]*b[2]-a[2]*b[1],a[2]*b[0]-a[0]*b[2],a[0]*b[1]-a[1]*b[0]];let l=dot(n,n).sqrt();(l>1e-10).then(||n.map(|x|x/l))}
 fn linear(v:u8)->f32{let s=v as f32/255.;if s<=0.04045{s/12.92}else{((s+0.055)/1.055).powf(2.4)}}
 fn align(b:&mut Vec<u8>,pad:u8){while b.len()%4!=0{b.push(pad)}}
@@ -56,6 +65,48 @@ impl OpaqueCoverage{
   at(h[0],h[1])-at(l[0],h[1])-at(h[0],l[1])+at(l[0],l[1])==0
  }
 }
+// Standard glTF has no analytic RustMap shaders or height parallax. Use a
+// bounded family of source-backed PBR maps, preserving existing style tint.
+type Profile=(u32,u8);
+fn profile(s:&super::building_material::MaterialSurface)->Profile{
+ (s.kind as u32,(s.strength.clamp(0.,1.)*4.).round() as u8)
+}
+fn source(kind:u32)->Option<(&'static str,[f32;3], [&'static [u8];4])>{
+ macro_rules! maps{($name:literal,$mean:expr)=>{Some(($name,$mean,[
+ include_bytes!(concat!("material_assets/",$name,"-diff.jpg")),
+ include_bytes!(concat!("material_assets/",$name,"-normal.png")),
+ include_bytes!(concat!("material_assets/",$name,"-rough.png")),
+ include_bytes!(concat!("material_assets/",$name,"-height-ao.png"))]))}}
+ match kind{
+ 1=>maps!("roof_tiles",[0.433306,0.277922,0.159368]),
+ 5=>maps!("aerial_asphalt_01",[0.136191,0.122689,0.138122]),
+ 7=>maps!("aerial_grass_rock",[0.169675,0.121652,0.025995]),
+ 4|6|8|9=>maps!("concrete_wall_005",[0.139068,0.117233,0.095116]),
+ _=>None
+ }
+}
+fn srgb(x:f32)->u8{let v=if x<=0.0031308{x*12.92}else{1.055*x.powf(1./2.4)-0.055};(v.clamp(0.,1.)*255.).round()as u8}
+fn material_maps(kind:u32,level:u8)->Result<Option<(&'static str,[Vec<u8>;3])>>{
+ let Some((name,mean,[diff,normal,rough,detail]))=source(kind)else{return Ok(None)};
+ let strength=f32::from(level)/4.;
+ let diffuse=image::load_from_memory(diff)?.to_rgb8();let rough=image::load_from_memory(rough)?.to_luma8();
+ let ao=image::load_from_memory(detail)?.to_rgb8();
+ if diffuse.dimensions()!=(256,256)||rough.dimensions()!=(256,256)||ao.dimensions()!=(256,256){bail!("invalid bundled live material maps")}
+ // Encode neutral-to-normalized albedo modulation as sRGB. glTF vertex
+ // color restores the fixed 1.315 headroom where its [0,1] range permits.
+ let gain=1.+0.315*strength;
+ let mut base=Vec::with_capacity(256*256*3);let mut orm=Vec::with_capacity(256*256*3);
+ for ((d,r),a) in diffuse.pixels().zip(rough.pixels()).zip(ao.pixels()){
+  for c in 0..3{base.push(srgb((1.+0.42*strength*((linear(d[c])/mean[c]).clamp(0.45,1.75)-1.))/gain));}
+  // glTF occlusion R, roughness G, metallic B; dielectric textures.
+  orm.extend([a[1],((0.9+(r[0]as f32/255.-0.9)*strength*0.45)*255.).round()as u8,0]);
+ }
+ use image::ImageEncoder;
+ let mut encoded=[Vec::new(),normal.to_vec(),Vec::new()];
+ image::codecs::png::PngEncoder::new(&mut encoded[0]).write_image(&base,256,256,image::ExtendedColorType::Rgb8)?;
+ image::codecs::png::PngEncoder::new(&mut encoded[2]).write_image(&orm,256,256,image::ExtendedColorType::Rgb8)?;
+ Ok(Some((name,encoded)))
+}
 pub struct Export {pub glb:Vec<u8>,pub tileset:Value,pub triangles:usize}
 pub fn export(mesh:&Mesh,bounds:[f64;4],content_uri:&str)->Result<Export>{export_with_reference(mesh,bounds,content_uri,0.)}
 pub fn export_with_reference(mesh:&Mesh,bounds:[f64;4],content_uri:&str,reference_m:f64)->Result<Export>{
@@ -69,7 +120,7 @@ pub fn export_with_reference(mesh:&Mesh,bounds:[f64;4],content_uri:&str,referenc
  // cartography ground layers. This avoids treating every lit primitive as a
  // physical object: DEM draping deliberately marks overlays lit for shading.
  // Standard glTF readers need no proprietary extension to retain layer order.
- let mut groups:BTreeMap<(Option<u32>,Option<[u8;3]>),Vec<_>>=BTreeMap::new();
+ let mut groups:BTreeMap<(Option<u32>,Option<[u8;3]>,bool,Option<Profile>),Vec<_>>=BTreeMap::new();
  // Existing ground textures take precedence. Roof variants can have hundreds
  // of paint colors, so share a source texture only for genuinely opaque
  // normal imagery; otherwise preserve paint with bounded per-color textures.
@@ -87,22 +138,24 @@ pub fn export_with_reference(mesh:&Mesh,bounds:[f64;4],content_uri:&str,referenc
    if texture_colors.contains(&color)||texture_colors.len()<24{texture_colors.insert(color);image_color=Some(color);roof_imagery_triangles+=1;}
    else{image_color=None;roof_budget_omitted+=1;}
   }
-  groups.entry((draped.then_some(t.order.min(128)),image_color)).or_default().push(t);
+  let leaf=mesh.foliage_uv(index).is_some();let skin=if leaf||image_color.is_some(){None}else{mesh.material_surface(index).map(profile)};
+  groups.entry((draped.then_some(t.order.min(128)),image_color,leaf,skin)).or_default().push((index,t));
  }}
- let mut buffer=Vec::new();let mut views=Vec::new();let mut accessors=Vec::new();let mut primitives=Vec::new();let mut materials=Vec::new();let mut images=Vec::new();let mut textures=Vec::new();let mut image_by_color:BTreeMap<[u8;3],usize>=BTreeMap::new();let mut image_bytes=0usize;
+ let mut buffer=Vec::new();let mut views=Vec::new();let mut accessors=Vec::new();let mut primitives=Vec::new();let mut materials=Vec::new();let mut images=Vec::new();let mut textures=Vec::new();let mut image_by_color:BTreeMap<[u8;3],usize>=BTreeMap::new();let mut image_bytes=0usize;let mut leaf_texture_index=None;let mut material_textures:BTreeMap<(&str,u8),[usize;3]>=BTreeMap::new();
  let(mut lo,mut hi)=([f64::INFINITY;3],[f64::NEG_INFINITY;3]);let mut count=0usize;
- for ((order,image_color),group) in groups{
+ for ((order,image_color,foliage,skin),group) in groups{
+  let photo=skin.filter(|(k,l)|*l>0&&source(*k).is_some());
   let mut pos=Vec::new();let mut norms=Vec::new();let mut colors=Vec::new();let mut uv=Vec::new();let(mut group_lo,mut group_hi)=([f64::INFINITY;3],[f64::NEG_INFINITY;3]);
   // Stable per saved-layer rank, not per-tile compacted rank: adjacent tiles
   // receive the same centimetre-scale display separation on shared seams.
   // Base terrain, foundations, roofs and rigid models receive no offset.
   let bias=order.map_or(0.,|o|f64::from(o)*0.02);
-  for t in group{let p=clip(t.vertices,bounds);for i in 1..p.len().saturating_sub(1){
+  for (index,t) in group{let p=clip(t.vertices,bounds);for i in 1..p.len().saturating_sub(1){
    let mut v=[frame.point(p[0]),frame.point(p[i]),frame.point(p[i+1])];
    if bias!=0.{for q in &mut v{q[1]+=bias;}}
    let Some(n)=normal(v)else{continue};
    if count+3>MAX_VERTICES{bail!("live 3D vertex budget exceeded; zoom in")};count+=3;
-   for (vertex,xyz) in v.into_iter().enumerate(){if image_color.is_some(){let q=[p[0],p[i],p[i+1]][vertex];for u in mesh.imagery().expect("group texture").uv(q[0],q[1]){uv.extend(u.to_le_bytes());}}for j in 0..3{let f=xyz[j] as f32;group_lo[j]=group_lo[j].min(f as f64);group_hi[j]=group_hi[j].max(f as f64);pos.extend(f.to_le_bytes());norms.extend((n[j]as f32).to_le_bytes());colors.extend(if image_color.is_some(){1f32}else{linear(t.color[j])}.to_le_bytes());}}
+   for (vertex,xyz) in v.into_iter().enumerate(){if foliage{let q=[p[0],p[i],p[i+1]][vertex];for u in clipped_uv(q,t.vertices,mesh.foliage_uv(index).expect("leaf card group")){uv.extend(u.to_le_bytes());}}else if photo.is_some(){let q=[p[0],p[i],p[i+1]][vertex];for u in clipped_uv(q,t.vertices,mesh.material_surface(index).expect("PBR group").uv){uv.extend(u.to_le_bytes());}}else if image_color.is_some(){let q=[p[0],p[i],p[i+1]][vertex];for u in mesh.imagery().expect("group texture").uv(q[0],q[1]){uv.extend(u.to_le_bytes());}}for j in 0..3{let f=xyz[j] as f32;group_lo[j]=group_lo[j].min(f as f64);group_hi[j]=group_hi[j].max(f as f64);pos.extend(f.to_le_bytes());norms.extend((n[j]as f32).to_le_bytes());colors.extend(if image_color.is_some(){1f32}else{(linear(t.color[j])*(1.+photo.map_or(0.,|(_,l)|0.315*f32::from(l)/4.))).min(1.)}.to_le_bytes());}}
   }}
   let n=pos.len()/12;if n==0{continue}
   for j in 0..3{lo[j]=lo[j].min(group_lo[j]);hi[j]=hi[j].max(group_hi[j]);}
@@ -115,9 +168,19 @@ pub fn export_with_reference(mesh:&Mesh,bounds:[f64;4],content_uri:&str,referenc
   let mat=materials.len();let mut material=json!({"doubleSided":true,"pbrMetallicRoughness":{"baseColorFactor":[1,1,1,1],"metallicFactor":0,"roughnessFactor":0.9}});
   if let Some(o)=order{material["extras"]=json!({"rustmapDrapeOrder":o,"displayElevationBiasMetres":bias});}
   let mut attrs=json!({"POSITION":first,"NORMAL":first+1,"COLOR_0":first+2});
-  if let Some(color)=image_color{
+  if foliage||image_color.is_some()||photo.is_some(){
    let uv_view=views.len();views.push(json!({"buffer":0,"byteOffset":buffer.len(),"byteLength":uv.len(),"target":34962}));buffer.extend(uv);
    let uv_accessor=accessors.len();accessors.push(json!({"bufferView":uv_view,"componentType":5126,"count":n,"type":"VEC2"}));attrs["TEXCOORD_0"]=json!(uv_accessor);
+  }
+  if foliage{
+   let tex=if let Some(v)=leaf_texture_index{v}else{
+    let encoded=super::scene_assets::leaf_texture_png();let view=views.len();views.push(json!({"buffer":0,"byteOffset":buffer.len(),"byteLength":encoded.len()}));buffer.extend(encoded);align(&mut buffer,0);
+    let tex=textures.len();images.push(json!({"bufferView":view,"mimeType":"image/png","name":"CC0 photo leaf cutout atlas"}));textures.push(json!({"source":tex,"sampler":0}));leaf_texture_index=Some(tex);tex
+   };
+   material["pbrMetallicRoughness"]["baseColorTexture"]=json!({"index":tex,"texCoord":0});
+   material["alphaMode"]=json!("MASK");material["alphaCutoff"]=json!(super::scene_assets::LEAF_ALPHA_CUTOFF);
+   material["extras"]=json!({"rustmapLeafCutout":true,"source":"Poly Haven CC0 derivative"});
+  }else if let Some(color)=image_color{
    let tex=if let Some(&v)=image_by_color.get(&color){v}else{
     let im=mesh.imagery().expect("group texture");
     // Opaque preblend retains the original paint under NoData and preserves
@@ -132,11 +195,41 @@ pub fn export_with_reference(mesh:&Mesh,bounds:[f64;4],content_uri:&str,referenc
    };
    material["pbrMetallicRoughness"]["baseColorTexture"]=json!({"index":tex,"texCoord":0});
   }
+  if let Some((kind,level))=skin{
+   let strength=f32::from(level)/4.;
+   material["extras"]=json!({"rustmapBuildingProfile":kind,"textureStrengthBucket":strength,"heightParallax":false});
+   match kind{
+    2|3=>{material["pbrMetallicRoughness"]["metallicFactor"]=json!(0.75);material["pbrMetallicRoughness"]["roughnessFactor"]=json!(0.47);},
+    11=>{material["pbrMetallicRoughness"]["metallicFactor"]=json!(0.1);material["pbrMetallicRoughness"]["roughnessFactor"]=json!(0.25);},
+    10=>{material["pbrMetallicRoughness"]["roughnessFactor"]=json!(0.96);},_=>{}
+   }
+   if photo.is_some(){
+    let (name,_,_)=source(kind).expect("photo profile");
+    let ids=if let Some(&v)=material_textures.get(&(name,level)){v}else{
+     let (_,maps)=material_maps(kind,level)?.expect("photo profile");
+     let mut ids=[0;3];for (i,encoded) in maps.into_iter().enumerate(){
+      image_bytes+=encoded.len();if image_bytes>24*1024*1024{bail!("live imagery/PBR texture byte budget exceeded")}
+      let view=views.len();views.push(json!({"buffer":0,"byteOffset":buffer.len(),"byteLength":encoded.len()}));buffer.extend(encoded);align(&mut buffer,0);
+      let tex=textures.len();images.push(json!({"bufferView":view,"mimeType":"image/png","name":format!("CC0 {name} {}",["diffuse modulation","normal","occlusion-roughness-metallic"][i])}));
+      textures.push(json!({"source":tex,"sampler":1}));ids[i]=tex;
+     }
+     material_textures.insert((name,level),ids);ids
+    };
+    material["pbrMetallicRoughness"]["baseColorTexture"]=json!({"index":ids[0],"texCoord":0});
+    material["normalTexture"]=json!({"index":ids[1],"texCoord":0,"scale":strength*0.55});
+    material["occlusionTexture"]=json!({"index":ids[2],"texCoord":0,"strength":strength*0.58});
+    material["pbrMetallicRoughness"]["metallicRoughnessTexture"]=json!({"index":ids[2],"texCoord":0});
+    material["pbrMetallicRoughness"]["roughnessFactor"]=json!(1.);
+    material["extras"]["source"]=json!(format!("Poly Haven CC0 derivative: {name}"));
+    material["extras"]["illustrativeProxy"]=json!(matches!(kind,6|8|9));
+   }
+  }
   materials.push(material);primitives.push(json!({"attributes":attrs,"material":mat}));
  }
  if count==0{bail!("region has no supported 3D geometry")}
  let mut root=json!({"asset":{"version":"2.0","generator":"RustMap Studio · live experimental 3D"},"scene":0,"scenes":[{"nodes":[0]}],"nodes":[{"mesh":0}],"meshes":[{"primitives":primitives}],"materials":materials,"buffers":[{"byteLength":buffer.len()}],"bufferViews":views,"accessors":accessors,"extras":{"verticalReference":"source-relative vertices, source elevation reference restored in tileset; no independent ellipsoid datum correction","referenceMetres":reference_m,"cartographicDisplayBias":"2 centimetres per saved layer rank; none for physical terrain and raised objects"}});
- if !textures.is_empty(){root["images"]=json!(images);root["textures"]=json!(textures);root["samplers"]=json!([{"magFilter":9729,"minFilter":9987,"wrapS":33071,"wrapT":33071}]);root["extras"]["imagery"]=json!("georeferenced raster projected on measured terrain; optional source-colored roofs; not synthetic satellite");}
+ if !textures.is_empty(){root["images"]=json!(images);root["textures"]=json!(textures);root["samplers"]=json!([{"magFilter":9729,"minFilter":9987,"wrapS":33071,"wrapT":33071},{"magFilter":9729,"minFilter":9987,"wrapS":10497,"wrapT":10497}]);if !image_by_color.is_empty(){root["extras"]["imagery"]=json!("georeferenced raster projected on measured terrain; optional source-colored roofs; not synthetic satellite");}if leaf_texture_index.is_some(){root["extras"]["foliage"]=json!("Alpha-tested photographed leaf atlas; illustrative canopy, not surveyed species");}}
+ if !material_textures.is_empty(){root["extras"]["buildingMaterials"]=json!({"source":"Poly Haven CC0 256px derivatives; illustrative, not surveyed material observations","textureSets":material_textures.len(),"strengthQuantization":0.25,"unsupported":"analytic shaders, height parallax, transparency, rotated stochastic texture blend"});}
  if mesh.imagery_roofs(){root["extras"]["roofImagery"]=json!({"requested":true,"texturedSourceTriangles":roof_imagery_triangles,"materialBudgetOmittedSourceTriangles":roof_budget_omitted});}
  let mut pos=buffer;
  let mut metadata=serde_json::to_vec(&root)?;align(&mut metadata,b' ');align(&mut pos,0);let mut glb=Vec::with_capacity(28+metadata.len()+pos.len());glb.extend(b"glTF");push32(&mut glb,2);push32(&mut glb,(28+metadata.len()+pos.len())as u32);push32(&mut glb,metadata.len()as u32);glb.extend(b"JSON");glb.extend(metadata);push32(&mut glb,pos.len()as u32);glb.extend(b"BIN\0");glb.extend(pos);
@@ -175,6 +268,41 @@ pub fn export_with_reference(mesh:&Mesh,bounds:[f64;4],content_uri:&str,referenc
   assert_eq!(j["images"].as_array().unwrap().len(),1);assert_eq!(j["textures"].as_array().unwrap().len(),1);
   let p=j["meshes"][0]["primitives"].as_array().unwrap();
   assert_eq!(p.iter().filter(|v|!v["attributes"]["TEXCOORD_0"].is_null()).count(),1);
+ }
+ #[test]fn leaf_cards_export_mask_texture_and_clipped_uv(){
+  use super::super::oblique_raster::Triangle;
+  let mut m=Mesh::default();let v=[[-10.,0.,1.],[10.,0.,1.],[0.,0.,15.]];
+  m.add_foliage(Triangle{vertices:v,color:[220;3],order:1,lit:true,shadow:false},[[0.,1.],[1.,1.],[0.5,0.]]).unwrap();
+  let exported=export(&m,[-5.,-5.,5.,5.],"model.glb").unwrap();assert!(exported.triangles>=2);
+  let n=u32::from_le_bytes(exported.glb[12..16].try_into().unwrap())as usize;let j:Value=serde_json::from_slice(&exported.glb[20..20+n]).unwrap();
+  assert_eq!(j["materials"][0]["alphaMode"],"MASK");assert!((j["materials"][0]["alphaCutoff"].as_f64().unwrap()-0.45).abs()<0.00001);
+  assert_eq!(j["images"].as_array().unwrap().len(),1);assert!(!j["meshes"][0]["primitives"][0]["attributes"]["TEXCOORD_0"].is_null());
+  // Midpoint on clipped vertical triangle; no XY area needed.
+  assert_eq!(clipped_uv([-5.,0.,1.],v,[[0.,1.],[1.,1.],[0.5,0.]]),[0.25,1.]);
+ }
+ #[test]fn shared_photoscan_maps_have_valid_channels_uv_and_imagery_precedence(){
+  use super::super::{building_material::{BuildingMaterial,MaterialSurface},oblique_imagery::{ImageryBlend,ImageryGrid,ImageryWindow}};
+  let mut m=Mesh::default();let v=[[-10.,0.,1.],[10.,0.,1.],[0.,0.,15.]];let uv=[[0.,0.],[2.,0.],[1.,2.]];
+  for kind in [BuildingMaterial::Concrete,BuildingMaterial::Stone]{
+   m.triangle(v,[80,90,100],1,true).unwrap();m.set_material_surface(m.triangles().len()-1,Some(MaterialSurface{kind,uv,repeat_m:4.,strength:1.}));
+  }
+  m.roof_triangle([[-2.,-2.,4.],[2.,-2.,4.],[0.,2.,4.]],[200;3],2).unwrap();
+  m.set_material_surface(2,Some(MaterialSurface{kind:BuildingMaterial::Tiles,uv,repeat_m:4.,strength:1.}));
+  m.set_dem_surface(true);m.set_imagery(ImageryGrid::new(ImageryWindow{bounds:[-5.,-5.,5.,5.],size:2},vec![255;16],100,ImageryBlend::Normal).unwrap());m.set_imagery_roofs(true);
+  let exported=export(&m,[-5.,-5.,5.,5.],"model.glb").unwrap();let n=u32::from_le_bytes(exported.glb[12..16].try_into().unwrap())as usize;
+  let j:Value=serde_json::from_slice(&exported.glb[20..20+n]).unwrap();
+  assert_eq!(j["extras"]["buildingMaterials"]["textureSets"],1);assert_eq!(j["images"].as_array().unwrap().len(),4);
+  let materials=j["materials"].as_array().unwrap();
+  let photo:Vec<_>=materials.iter().filter(|v|!v["normalTexture"].is_null()).collect();assert_eq!(photo.len(),2);assert_eq!(photo[0]["normalTexture"],photo[1]["normalTexture"]);
+  let tex=photo[0]["occlusionTexture"]["index"].as_u64().unwrap()as usize;
+  assert_eq!(photo[0]["pbrMetallicRoughness"]["metallicRoughnessTexture"]["index"],tex);
+  let image=&j["images"][tex];let view=&j["bufferViews"][image["bufferView"].as_u64().unwrap()as usize];
+  let off=28+n+view["byteOffset"].as_u64().unwrap()as usize;let length=view["byteLength"].as_u64().unwrap()as usize;
+  let orm=image::load_from_memory(&exported.glb[off..off+length]).unwrap().to_rgb8();assert!(orm.pixels().all(|p|p[2]==0));assert!(orm.pixels().any(|p|p[0]!=p[1]));
+  for primitive in j["meshes"][0]["primitives"].as_array().unwrap(){
+   let a=&j["accessors"][primitive["attributes"]["TEXCOORD_0"].as_u64().unwrap()as usize];assert_eq!(a["count"],j["accessors"][primitive["attributes"]["POSITION"].as_u64().unwrap()as usize]["count"]);
+  }
+  assert_eq!(clipped_uv([-5.,0.,1.],v,uv),[0.5,0.]);
  }
  #[test]fn height_in_metres_at_latitude(){let y=R*(45f64.to_radians().tan().asinh());let f=Frame::new([-10.,y-10.,10.,y+10.]);let p=f.point([0.,y,100./45f64.to_radians().cos()]);assert!((p[1]-100.).abs()<1e-6);assert!(p[0].abs()<1e-6&&p[2].abs()<1e-6);}
 }

@@ -1,0 +1,17 @@
+# Explicit NVIDIA device exposure with native auto/fallback (NVIDIA-capable host only).
+services:
+  renderer:
+    environment:
+      MAP_RENDERER: auto
+      MAP_OBLIQUE_BACKEND: auto
+      MAP_GPU_BACKEND: auto
+      MAP_GPU_VENDOR: nvidia
+      MAP_REQUIRE_HARDWARE_GPU: "0"
+      NVIDIA_DRIVER_CAPABILITIES: compute,utility,graphics
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]

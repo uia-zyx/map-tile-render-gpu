@@ -5,6 +5,8 @@ from pathlib import Path
 import json,re,hashlib,collections,subprocess,math
 import argparse, tempfile, math
 from synthetic_vehicles import illustrative_vehicles, vehicle_layers
+from fixture_assets import engine_assets
+from imagery_source import inspect_imagery
 from regional_sources import (PBF_URL,PBF_SHA,DEM_ROOT,MONACO_DEM_SHA,LICENSE,PBF_CAP,DEM_TILE_CAP,DEM_TOTAL_CAP,
     sha,atomic_json,pbf_url,acquire,checked_bbox,bbox_intersection,pbf_header_bounds,dem_tiles,validate_dem_tile)
 SCRIPT=Path(__file__).resolve().parent
@@ -23,14 +25,18 @@ parser.add_argument('--vehicles-per-km',type=float,default=5,help='Illustrative 
 parser.add_argument('--vehicle-seed',type=int,default=1,help='Deterministic illustrative placement seed')
 parser.add_argument('--imagery',type=Path,help='Optional operator-owned/licensed local georeferenced GeoTIFF/COG')
 parser.add_argument('--imagery-attribution',help='Required source credit/licence for a new imagery input')
+parser.add_argument('--imagery-kind',choices=['aerial','satellite','other','unknown'],help='Operator-declared input provenance (not inferred by the renderer)')
 parser.add_argument('--accept-dem-license',action='store_true',help=f'Confirm operator accepts DEM license {LICENSE}')
 args=parser.parse_args()
 if not 0<=args.vehicles_per_km<=30 or not 0<=args.vehicle_seed<=0xffffffff:parser.error("vehicles-per-km 0..30, vehicle-seed uint32")
+if args.imagery_kind and not args.imagery:parser.error('--imagery-kind requires a new --imagery input')
 if args.imagery and not args.imagery_attribution:parser.error('--imagery-attribution is required with --imagery')
 if args.imagery_attribution and (len(args.imagery_attribution)>500 or any(ord(c)<32 for c in args.imagery_attribution)):parser.error('Invalid imagery credit')
 if not args.accept_dem_license: raise SystemExit(f'Read DEM license {LICENSE}, then rerun with --accept-dem-license. No download performed.')
 if args.pbf_url: pbf_url(args.pbf_url)
 if args.bbox: checked_bbox(args.bbox); dem_tiles(args.bbox)
+# Verify the ready, embedded repository asset pack before acquiring data.
+asset_registry=engine_assets(SCRIPT)
 root=args.work.resolve(); root.mkdir(parents=True,exist_ok=True)
 marker=root/'.rustmap-monaco-scene3d'
 if not marker.exists():
@@ -72,6 +78,31 @@ if header_bbox:
     basis='explicit PBF subset' if args.bbox or selected!=header_bbox else 'OSM PBF header bbox'
     tile_plan=dem_tiles(selected) # fail before expensive extraction or any DEM download
 else:selected=None
+# A successful previous preparation can be reused without reparsing OSM or
+# rewarping DEM. Recipe includes source, selected bounds, style/asset registry,
+# and executable data-processing scripts. Verify all bytes before reuse.
+def recipe(image):
+    return {'version':12,'osm_sha256':pbf_record['sha256'],'bbox':selected,'sea_seed':args.sea_seed,'vehicles_per_km':args.vehicles_per_km,'vehicle_seed':args.vehicle_seed,'imagery_sha256':image.get('sha256') if image else None,'imagery_kind':image.get('operator_declared_kind') if image else None,'imagery_attribution':image.get('attribution') if image else None,'grounding':'approximate-dsm','materials':asset_registry,'scripts':{name:sha(SCRIPT/name) for name in ('prepare.py','regional_sources.py','synthetic_vehicles.py','fixture_assets.py','imagery_source.py','style.json')}}
+
+def reusable(old):
+    if not old or selected is None or any((args.dem,args.dem_dir,args.imagery)) or old.get('scene_recipe')!=recipe(old.get('source',{}).get('imagery')):return False
+    cached=old.get('source',{}).get('dem',{}).get('tiles',[])
+    expected={key+'.tif' for _,_,key in tile_plan}
+    if {r.get('file') for r in cached}!=expected:return False
+    # Input bytes are immutable. Never quietly recover corrupted source bytes.
+    for r in cached:
+        f=src/'dem'/r['file']
+        if not f.is_file() or f.is_symlink() or f.stat().st_size!=r['bytes'] or sha(f)!=r['sha256']:raise ValueError(f'Cached DEM source corrupted or missing: {f}; choose a fresh --work or restore the original bytes')
+    files=old.get('files',{})
+    if not files or len(files)>64:return False
+    for name,r in files.items():
+        f=(root/name).resolve()
+        if not f.is_relative_to(root) or not f.is_file() or f.stat().st_size!=r['bytes'] or sha(f)!=r['sha256']:return False
+    return True
+if reusable(previous):
+    (root/'gallery').mkdir(exist_ok=True)
+    print(f'Reused verified prepared scene {root}: extent={selected}, asset packs and source bytes verified; no extraction/download needed.')
+    raise SystemExit(0)
 ogr.UseExceptions(); gdal.UseExceptions()
 # Regenerate only a disposable staging GPKG. The pinned inputs and operator
 # projects are never removed. Persist final generated data only in --work.
@@ -79,7 +110,15 @@ import shutil
 if shutil.disk_usage(root).free < max(512*1024**2,10*pbf.stat().st_size):raise ValueError('Insufficient temporary disk budget for regional geometry extraction')
 staging = tempfile.TemporaryDirectory(dir=root)
 gpkg=Path(staging.name)/'source.gpkg'
-subprocess.run(['ogr2ogr','-f','GPKG',str(gpkg),str(pbf),'multipolygons','lines','points','-gt','1000'],check=True,timeout=600)
+# OSM default config may classify closed building:part ways as lines.
+# Use a private copy of GDAL's existing config with that one polygon key added;
+# do not modify global driver rules or turn open/area=no ways into polygons.
+from regional_sources import building_part_osm_config
+stock_config=gdal.FindFile('gdal','osmconf.ini')
+if not stock_config:raise ValueError('GDAL OSM configuration unavailable')
+local_config=Path(staging.name)/'osmconf.ini'
+local_config.write_text(building_part_osm_config(Path(stock_config).read_text(encoding='utf-8')),encoding='utf-8')
+subprocess.run(['ogr2ogr','-oo',f'CONFIG_FILE={local_config}','-f','GPKG',str(gpkg),str(pbf),'multipolygons','lines','points','-gt','1000'],check=True,timeout=600)
 s=ogr.Open(str(gpkg)); out=collections.defaultdict(list); coast=[]
 # GDAL feature extents are a transparent fallback if OSMHeader omits bounds.
 if selected is None:
@@ -103,7 +142,7 @@ def tags(f):
  for k,v in re.findall(r'"((?:\\.|[^"\\])*)"\s*=>\s*"((?:\\.|[^"\\])*)"',f['other_tags'] or ''):
   # preserve literal OSM values, decode the two escaped hstore characters
   d[k.replace(r'\"','"').replace(r'\\','\\')]=v.replace(r'\"','"').replace(r'\\','\\')
- return {k:v for k,v in d.items() if k in {'osm_id','osm_way_id','building','building:levels','height','natural','landuse','leisure','amenity','highway','waterway','tunnel','bridge','surface','width','lanes','lanes:forward','lanes:backward','lanes:both_ways','oneway','lane_markings','centreline','centerline','roof:shape','roof:material','roof:colour','roof:color','building:material','building:colour','building:color'}}
+ return {k:v for k,v in d.items() if k in {'osm_id','osm_way_id','building','building:levels','building:part','building:min_level','height','min_height','roof:height','roof:orientation','roof:direction','roof:levels','natural','landuse','leisure','amenity','highway','waterway','tunnel','bridge','surface','width','lanes','lanes:forward','lanes:backward','lanes:both_ways','oneway','lane_markings','centreline','centerline','roof:shape','roof:material','roof:colour','roof:color','building:material','building:colour','building:color'}}
 def add(k,g,props,clip=True):
  global feature_count
  if g is not None and not g.IsEmpty():
@@ -117,8 +156,9 @@ def add(k,g,props,clip=True):
   if feature_count>250000:raise ValueError('Selected region exceeds 250,000 renderable features. Choose a smaller --bbox.')
   out[k].append({'type':'Feature','geometry':json.loads(g.ExportToJson()),'properties':props})
 for f in s.GetLayerByName('multipolygons'):
- d=tags(f); g=f.GetGeometryRef(); natural=d.get('natural'); landuse=d.get('landuse'); leisure=d.get('leisure'); building=d.get('building')
- if building and building!='no':
+ d=tags(f); g=f.GetGeometryRef(); natural=d.get('natural'); landuse=d.get('landuse'); leisure=d.get('leisure'); building=d.get('building');part=d.get('building:part')
+ if (building and building!='no') or (part and part!='no'):
+  if part and part!='no' and (g is None or g.GetGeometryName() not in ('POLYGON','MULTIPOLYGON') or not g.IsValid()):continue
   add('buildings',g,d)
  elif natural in {'water','bay','strait'} or leisure=='swimming_pool' or landuse=='reservoir':add('water',g,d)
  elif natural=='wood' or landuse=='forest':add('forest',g,d)
@@ -187,21 +227,19 @@ style['view']={'lon':lon,'lat':lat,'zoom':zoom}
 image_record=None
 image_path=data/'real-imagery.tif'
 if args.imagery or image_path.exists():
-    if args.imagery:
-        with args.imagery.open('rb') as f:
-            if f.read(4) not in (b'II*\0',b'MM\0*',b'II+\0',b'MM\0+'):raise ValueError('Imagery must be a physical GeoTIFF/COG')
-    image_record=acquire(image_path,url=None,expected=None,cap=128*1024**2,local=args.imagery,ledger=ledger,key='imagery')
-    old_credit=previous.get('source',{}).get('imagery',{}).get('attribution')
-    credit=args.imagery_attribution or old_credit
+    previous_image=previous.get('source',{}).get('imagery',{})
+    credit=args.imagery_attribution or previous_image.get('attribution')
     if not credit:raise ValueError('Imagery has no recorded attribution; specify --imagery-attribution')
-    if old_credit and credit!=old_credit:raise ValueError('Imagery attribution changed; choose fresh --work')
-    image=gdal.Open(str(image_path),gdal.GA_ReadOnly)
-    if not image or image.GetDriver().ShortName!='GTiff' or not image.GetProjectionRef() or image.RasterCount not in (1,3,4) or image.RasterXSize*image.RasterYSize>64_000_000:raise ValueError('Unsupported imagery raster: need physical georeferenced TIFF, ≤64M pixels, 1/3/4 bands')
-    transform=image.GetGeoTransform(can_return_null=True)
-    if transform is None:raise ValueError('Imagery lacks a geographic transform')
-    image_record=dict(image_record,attribution=credit,layer_id='real-imagery',not_synthetic=True,dimensions=[image.RasterXSize,image.RasterYSize])
-    image=None;atomic_json(ledger_path,ledger)
-    style['layers'].append({'id':'real-imagery','title':'Real georeferenced imagery (optional)','kind':'raster','path':'data/real-imagery.tif','visible':False,'opacity':1.0})
+    if previous_image.get('attribution') and credit!=previous_image['attribution']:raise ValueError('Imagery attribution changed; choose fresh --work')
+    declared_kind=args.imagery_kind or previous_image.get('operator_declared_kind') or 'unknown'
+    if previous_image.get('operator_declared_kind') and declared_kind!=previous_image['operator_declared_kind']:raise ValueError('Imagery source type changed; choose fresh --work')
+    # Inspect the explicit local source first; invalid/non-overlapping files are
+    # rejected before copying into the immutable fixture cache.
+    metadata=inspect_imagery(args.imagery or image_path,selected)
+    image_record=acquire(image_path,url=None,expected=None,cap=128*1024**2,local=args.imagery,ledger=ledger,key='imagery')
+    image_record=dict(image_record,attribution=credit,layer_id='real-imagery',operator_declared_kind=declared_kind,georeferenced_operator_input=True,**metadata)
+    atomic_json(ledger_path,ledger)
+    style['layers'].append({'id':'real-imagery','title':'Operator georeferenced imagery (optional)','kind':'raster','path':'data/real-imagery.tif','visible':False,'opacity':1.0})
     style['attribution']+=' | '+credit
 
 # Match selected PBF extent exactly. Offline tile overrides must match
@@ -232,13 +270,13 @@ if not np.any(valid):raise ValueError('Actual DEM has no valid heights inside se
 dem_info={'bbox':selected,'nodata':-9999,'grid_size':[ras.RasterXSize,ras.RasterYSize],'resolution_degrees':[ras.GetGeoTransform()[1],-ras.GetGeoTransform()[5]],'valid_cells':int(valid.sum()),'coverage_fraction':float(valid.mean()),'min_m':float(heights_array[valid].min()),'max_m':float(heights_array[valid].max())}
 ras=None;vrt=None
 zone=min(60,max(1,int(((w+e)/2+180)//6)+1));epsg=(32600 if (south+n)/2>=0 else 32700)+zone
-registry=[{'id':'region-copdem','title':'Copernicus GLO-30 DSM (EGM2008 metres)','path':'data/dem-native.tif','target_epsg':epsg,'units':'metres'}]
+registry=[{'id':'region-copdem','title':'Copernicus GLO-30 DSM (EGM2008 metres)','path':'data/dem-native.tif','target_epsg':epsg,'units':'metres','surface_kind':'dsm','allow_approximate_grounding':True,'vertical_datum':'EGM2008'}]
 for k,v in out.items():
  (data/(k+'.geojson')).write_text(json.dumps({'type':'FeatureCollection','features':v},ensure_ascii=False,separators=(',',':')),encoding='utf-8')
 atomic_json(root/'dem-registry.json',registry);atomic_json(root/'config.json',style)
 counts={k:len(v) for k,v in sorted(out.items())}
 height_counts=collections.Counter('supplied height' if f['properties'].get('height') else 'building:levels only' if f['properties'].get('building:levels') else 'no source height or levels' for f in out['buildings'])
-manifest={'synthetic_not_satellite_imagery':True,'source':{'osm':dict(pbf_record,license='ODbL 1.0',attribution_url='https://www.openstreetmap.org/copyright',header_bbox=header_bbox),'dem':{'tiles':records,'license':LICENSE,'source_type':'DSM, nominal 30m, WGS84/EGM2008 numeric metres','attribution':style['attribution']}},'bbox':selected,'bbox_basis':basis,'dem_crop':dem_info,'sea_mask_bbox':mask_bounds,'feature_counts':counts,'building_heights':dict(height_counts),'illustrative_park_canopy':{'not_observed_tree_locations':True,'placement':'park/garden polygons only'},'illustrative_vehicles':{'not_observed_traffic':True,'density_per_km':args.vehicles_per_km,'seed':args.vehicle_seed},'camera':style['view'],'files':{str(p.relative_to(root)):{'bytes':p.stat().st_size,'sha256':sha(p)} for p in list(data.glob('*.geojson'))+list(data.glob('*.tif'))+[root/'config.json',root/'dem-registry.json']},'gdal':gdal.VersionInfo()}
+manifest={'synthetic_not_satellite_imagery':True,'source':{'osm':dict(pbf_record,license='ODbL 1.0',attribution_url='https://www.openstreetmap.org/copyright',header_bbox=header_bbox),'dem':{'tiles':records,'license':LICENSE,'source_type':'DSM, nominal 30m, WGS84/EGM2008 numeric metres','attribution':style['attribution']}},'asset_registry':asset_registry,'terrain_grounding':{'surface_kind':'dsm','allow_approximate_grounding':True,'grounding_mode':'approximate-dsm','vertical_datum':'EGM2008','not_bare_earth':True},'scene_recipe':recipe(image_record),'bbox':selected,'bbox_basis':basis,'dem_crop':dem_info,'sea_mask_bbox':mask_bounds,'feature_counts':counts,'building_heights':dict(height_counts),'building_parts':{'count':sum(bool(f['properties'].get('building:part')) and f['properties']['building:part']!='no' for f in out['buildings']),'source':'valid OSM tagged polygon geometries; isolated GDAL OSM configuration adds building:part to closed-way polygon classification'},'illustrative_park_canopy':{'not_observed_tree_locations':True,'placement':'park/garden polygons only'},'illustrative_vehicles':{'not_observed_traffic':True,'density_per_km':args.vehicles_per_km,'seed':args.vehicle_seed},'camera':style['view'],'files':{str(p.relative_to(root)):{'bytes':p.stat().st_size,'sha256':sha(p)} for p in list(data.glob('*.geojson'))+list(data.glob('*.tif'))+[root/'config.json',root/'dem-registry.json']},'gdal':gdal.VersionInfo()}
 if image_record:manifest['source']['imagery']=image_record
 atomic_json(root/'manifest.json',manifest)
 (root/'gallery').mkdir(exist_ok=True)

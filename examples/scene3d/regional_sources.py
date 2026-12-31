@@ -193,3 +193,15 @@ def validate_dem_tile(gdal,path,lat,lon):
     kind=ds.GetRasterBand(1).DataType
     if kind not in (gdal.GDT_Float32,gdal.GDT_Float64,gdal.GDT_Int16,gdal.GDT_Int32):raise ValueError('DEM must be signed/numeric heights, not imagery')
     ds=None
+
+
+def building_part_osm_config(stock: str) -> str:
+    """Preserve GDAL default OSM config; classify *closed* building:part ways
+    as polygons in this isolated import only. GDAL still respects area=no."""
+    import re
+    pattern=r'(?m)^closed_ways_are_polygons=([^\r\n]+)$'
+    matches=list(re.finditer(pattern,stock))
+    if len(matches)!=1:raise ValueError('Expected exactly one GDAL closed-way polygon configuration')
+    line=matches[0];keys=line.group(1).split(',')
+    if 'building:part' not in keys:keys.append('building:part')
+    return stock[:line.start()]+('closed_ways_are_polygons='+','.join(keys))+stock[line.end():]

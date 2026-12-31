@@ -3,6 +3,20 @@
 //! surface so roads and large polygons follow relief rather than floating.
 use super::oblique_raster::{Error,Mesh,Point3,Triangle,TileRect,Camera,WORLD,metres_per_pixel,mercator_height};
 
+/// Operator-declared elevation semantics. A raster's numeric type or file
+/// name cannot establish bare-earth provenance.
+#[derive(Clone,Copy,Debug,Default,PartialEq,Eq,serde::Deserialize,serde::Serialize)]
+#[serde(rename_all="snake_case")]
+pub enum SurfaceKind { #[default] Unknown, Dtm, Dsm }
+impl SurfaceKind {
+    pub fn as_str(self)->&'static str{match self{Self::Unknown=>"unknown",Self::Dtm=>"dtm",Self::Dsm=>"dsm"}}
+    /// Unknown preserves the historical approximation; explicit DSM is strict
+    /// unless the operator knowingly opts in (e.g. coarse GLO-30).
+    pub fn allows_grounding(self,approximate:bool)->bool{self!=Self::Dsm||approximate}
+    pub fn grounding_mode(self,approximate:bool)->&'static str{match(self,approximate){
+        (Self::Dtm,_)=>"bare-earth-declared",(Self::Dsm,true)=>"approximate-dsm",
+        (Self::Dsm,false)=>"surface-only",_=>"legacy-unclassified"}}
+}
 #[derive(Clone,Debug)]
 pub struct TerrainGrid {
     origin:[f64;2], step:f64, width:usize, height:usize,
@@ -10,6 +24,8 @@ pub struct TerrainGrid {
     /// constant across every tile, for stable shared boundaries.
     elevations:Vec<Option<f64>>,
     visibility:Option<Visibility>,
+    surface_kind:SurfaceKind,
+    allow_approximate_grounding:bool,
 }
 #[derive(Clone,Copy,Debug)]
 struct Visibility { bounds:[f64;4], shadow_bounds:[f64;4], dx:f64,dy:f64 }
@@ -34,8 +50,15 @@ impl TerrainGrid {
     pub fn from_meters(origin:[f64;2],step:f64,width:usize,height:usize,values:Vec<Option<f64>>,reference_m:f64)->Result<Self,Error>{
         if width<2||height<2||width>160||height>160||width.checked_mul(height)!=Some(values.len())||!step.is_finite()||step<=0.||!reference_m.is_finite()||origin.iter().any(|v|!v.is_finite())||values.iter().flatten().any(|v|!(-12_000.0..=10_000.0).contains(v)){return Err(Error("invalid georeferenced DEM grid"))}
         let elevations=values.into_iter().enumerate().map(|(i,v)|v.map(|z|mercator_height(z-reference_m,origin[1]+(i/width)as f64*step))).collect();
-        Ok(Self{origin,step,width,height,elevations,visibility:None})
+        Ok(Self{origin,step,width,height,elevations,visibility:None,surface_kind:SurfaceKind::Unknown,allow_approximate_grounding:false})
     }
+    pub fn with_surface_kind(mut self,kind:SurfaceKind,allow_approximate_grounding:bool)->Result<Self,Error>{
+        if allow_approximate_grounding&&kind!=SurfaceKind::Dsm{return Err(Error("approximate grounding override requires declared DSM"))}
+        self.surface_kind=kind;self.allow_approximate_grounding=allow_approximate_grounding;Ok(self)
+    }
+    pub fn surface_kind(&self)->SurfaceKind{self.surface_kind}
+    pub fn allows_grounding(&self)->bool{self.surface_kind.allows_grounding(self.allow_approximate_grounding)}
+    pub fn sample_ground(&self,x:f64,y:f64)->Option<f64>{if self.allows_grounding(){self.sample(x,y)}else{None}}
     /// Keep DEM sampling and feature anchors over the complete query lattice,
     /// but discard only triangles provably outside the rendered XY rectangle
     /// after actual orthographic height projection. Halo includes sensor blur.
@@ -117,7 +140,7 @@ impl TerrainGrid {
     /// Rigid placement per source feature. Omit a feature if its footprint
     /// anchor has no measured DEM coverage; suppress flat-plane shadow proxies.
     pub fn ground_rigid(&self,mesh:&mut Mesh,start:usize,anchor:[f64;2])->Result<bool,Error>{
-        let Some(z)=self.sample(anchor[0],anchor[1]) else{mesh.truncate(start);return Ok(false)};
+        let Some(z)=self.sample_ground(anchor[0],anchor[1]) else{mesh.truncate(start);return Ok(false)};
         // Terrain-derived cast-shadow geometry is not yet a shadow map. Do
         // not draw the former horizontal ground proxies onto real relief.
         // Keep potential vertical shadow casters across the query buffer.
@@ -126,15 +149,15 @@ impl TerrainGrid {
     /// Ground the full building foundation, using each base vertex's measured
     /// height and a horizontal roof above the highest sampled foundation point.
     pub fn ground_building(&self,mesh:&mut Mesh,start:usize,anchor:[f64;2])->Result<bool,Error>{
-        let Some(mut roof_base)=self.sample(anchor[0],anchor[1]) else{mesh.truncate(start);return Ok(false)};
+        let Some(mut roof_base)=self.sample_ground(anchor[0],anchor[1]) else{mesh.truncate(start);return Ok(false)};
         let ground=mesh.triangles()[start..].iter().filter(|t|!t.shadow).flat_map(|t|t.vertices.iter()).try_fold(roof_base,|h,p|self.sample(p[0],p[1]).map(|z|h.max(z)));
         let Some(h)=ground else{mesh.truncate(start);return Ok(false)};roof_base=h;
-        let roof_tags:Vec<_>=(start..mesh.triangles().len()).map(|i|mesh.is_roof(i)).collect();
+        let tags:Vec<_>=(start..mesh.triangles().len()).map(|i|(mesh.is_roof(i),mesh.material_surface(i).copied())).collect();
         let tail=mesh.take_tail(start);
-        for (mut t,roof) in tail.into_iter().zip(roof_tags).filter(|(t,_)|!t.shadow){for p in &mut t.vertices{
+        for (mut t,(roof,surface)) in tail.into_iter().zip(tags).filter(|(t,_)|!t.shadow){for p in &mut t.vertices{
             if p[2].abs()<1e-8{p[2]=self.sample(p[0],p[1]).expect("verified foundation sample")}
             else{p[2]+=roof_base}
-        }if roof{mesh.add_roof(t)?}else{mesh.add(t)?}}Ok(true)
+        }if roof{mesh.add_roof(t)?}else{mesh.add(t)?}mesh.set_material_surface(mesh.triangles().len()-1,surface);}Ok(true)
     }
     /// Clip existing road or non-building polygon triangles to each valid
     /// terrain facet. Scope is bounded by the triangle budget and clip work.
@@ -203,6 +226,21 @@ mod tests{
     let base=g.sample(p[0],p[1]).unwrap();assert!((p[2]-base).abs()<1e-7||(p[2]-(max_ground+3.)).abs()<1e-7);
   }}
  }
+ #[test]fn surface_semantics_preserve_measured_grid_and_grounding_contract(){
+  let base=TerrainGrid::from_meters([0.,0.],10.,2,2,vec![Some(12.);4],0.).unwrap();
+  let model=||{let mut m=Mesh::default();let ring=vec![[1.,1.],[9.,1.],[9.,9.],[1.,9.]];m.prism(&[ring[0],ring[1],ring[2],ring[0],ring[2],ring[3]],&[ring],3.,[100;3],2).unwrap();m};
+  for (kind,approx,allowed,mode) in [(SurfaceKind::Dtm,false,true,"bare-earth-declared"),(SurfaceKind::Dsm,false,false,"surface-only"),(SurfaceKind::Dsm,true,true,"approximate-dsm"),(SurfaceKind::Unknown,false,true,"legacy-unclassified")]{
+   let grid=base.clone().with_surface_kind(kind,approx).unwrap();
+   assert_eq!(grid.surface_kind(),kind);assert_eq!(kind.grounding_mode(approx),mode);
+   assert_eq!(grid.sample(5.,5.),base.sample(5.,5.));assert_eq!(grid.sample_ground(5.,5.).is_some(),allowed);
+   let mut building=model();assert_eq!(grid.ground_building(&mut building,0,[5.,5.]).unwrap(),allowed);
+   if allowed{assert!(building.triangles().iter().any(|t|t.vertices.iter().any(|p|(p[2]-15.).abs()<1e-6)));}else{assert!(building.triangles().is_empty())}
+   let mut rigid=model();assert_eq!(grid.ground_rigid(&mut rigid,0,[5.,5.]).unwrap(),allowed);
+   if !allowed{assert!(rigid.triangles().is_empty());}
+   let mut measured=Mesh::default();assert_eq!(grid.append(&mut measured,[90;3]).unwrap(),2);
+  }
+  assert!(base.with_surface_kind(SurfaceKind::Dtm,true).is_err());
+ }
  #[test]fn contribution_preserves_raised_and_offscreen_sun_occluders(){
   let mut g=TerrainGrid::from_meters([-500.,-500.],100.,11,11,vec![Some(-30.);121],0.).unwrap();
   // One z18 tile at the world origin (east/north quadrant). Ground
@@ -241,4 +279,24 @@ mod tests{
   assert!(m.triangles().len()>start);for t in &m.triangles()[start..]{for p in t.vertices{assert!((p[2]-g.sample(p[0],p[1]).unwrap()-0.01).abs()<1e-6)}}
   let start=m.triangles().len();m.triangle([[1.,1.,3.],[2.,1.,3.],[1.,2.,3.]],[0;3],2,true).unwrap();assert!(g.ground_rigid(&mut m,start,[1.,1.]).unwrap());assert!((m.triangles()[start].vertices[0][2]-(3.+g.sample(1.,1.).unwrap())).abs()<1e-8);
  }
+ #[test]fn measured_foundation_preserves_building_chart(){
+  use super::super::building_material::{BuildingMaterial,MaterialSurface};
+  let g=TerrainGrid::from_meters([0.,0.],10.,2,2,vec![Some(0.),Some(4.),Some(0.),Some(4.)],0.).unwrap();
+  let mut m=Mesh::default();let p=[[1.,1.,3.],[9.,1.,3.],[9.,9.,3.]];
+  m.roof_triangle(p,[110;3],2).unwrap();
+  let skin=MaterialSurface{kind:BuildingMaterial::Tiles,uv:[[0.,0.],[1.,0.],[1.,1.]],repeat_m:4.,strength:1.};m.set_material_surface(0,Some(skin));
+  assert!(g.ground_building(&mut m,0,[5.,5.]).unwrap());assert_eq!(m.material_surface(0),Some(&skin));assert!(m.is_roof(0));assert!(m.triangles()[0].vertices.iter().all(|v|v[2]>3.));
+ }
+
+ #[test]fn raised_part_keeps_relative_suspended_base_on_dem(){
+  let g=TerrainGrid::from_meters([0.,0.],10.,2,2,vec![Some(0.),Some(4.),Some(0.),Some(4.)],0.).unwrap();
+  let r=vec![[1.,1.],[9.,1.],[9.,9.],[1.,9.]];let roof=[r[0],r[1],r[2],r[0],r[2],r[3]];
+  let mut m=Mesh::default();m.set_dem_surface(true);m.building_prism(&roof,&[r],3.,[100;3],2).unwrap();
+  m.raise_building_from(0,10.,&roof,[100;3],2).unwrap();assert!(g.ground_building(&mut m,0,[5.,5.]).unwrap());
+  let v=m.triangles().iter().flat_map(|t|t.vertices).collect::<Vec<_>>();
+  let low=v.iter().map(|p|p[2]).fold(f64::INFINITY,f64::min);let high=v.iter().map(|p|p[2]).fold(f64::NEG_INFINITY,f64::max);
+  assert!(low>13.5&&low<13.7);assert!((high-low-3.).abs()<1e-8);
+  assert!(m.triangles().iter().any(|t|t.vertices.iter().all(|p|(p[2]-low).abs()<1e-8)));
+ }
+
 }

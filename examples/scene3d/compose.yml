@@ -1,12 +1,15 @@
 name: rustmap-regional-scene3d
 x-base: &base
   image: rustmap-scene3d:local
+  pull_policy: never
   build:
     context: ../..
   security_opt: [no-new-privileges:true]
   volumes:
     - scene-data:/app/projects
     - ./:/example:ro
+    - ../../src/engine/material_assets:/registry/materials:ro
+    - ../../src/engine/scene_assets:/registry/meshes:ro
 services:
   prepare:
     <<: *base

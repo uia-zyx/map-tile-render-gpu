@@ -1,3 +1,4 @@
+import type {ReactNode} from "react";
 import {Scene3DOptions} from "./Scene3DOptions";
 import {StudioButton,StudioCheck,StudioRange} from "../layout/StudioGlassControls";
 import type {ToolHelpId} from "../../domain/ui/toolHelp";
@@ -36,6 +37,7 @@ function LabelContrastPreview({label}:{label:LabelStyle}){
  const style={color:cssColor(label.color),fontSize:label.size+'px',WebkitTextStroke:2*label.halo_width+'px '+cssColor(label.halo),paintOrder:'stroke fill' as const,...(label.background?{backgroundColor:cssColor(label.background.color),padding:label.background.padding+'px'}:{})};
  return <div className="label-contrast-preview" aria-label={t("Пример контраста подписи")}><div className="label-preview-light"><span style={style}>{t("Карта")}{label.suffix}</span></div><div className="label-preview-dark"><span style={style}>{t("Карта")}{label.suffix}</span></div><small>{t("Предпросмотр цвета; шрифт рисует сервер.")}</small></div>;
 }
+function SharedSceneStyle({compact,label,children}:{compact:boolean;label:string;children:ReactNode}){return compact?<details className="inspector-section scene-common-style"><summary>{label}</summary><div className="scene-editor-content">{children}</div></details>:<>{children}</>}
 function NumberField({name,value,min,max,step=.25,onChange,help}:{name:string;value:number;min:number;max:number;step?:number;onChange:(n:number)=>void;help?:ToolHelpId}){
  const [text,setText]=useState(String(value)),editing=useRef(false);
  useEffect(()=>{if(!editing.current)setText(String(value));},[value]);
@@ -79,6 +81,7 @@ export function StyleEditor(p:Props){
   {templateGalleryOpen&&<StyleTemplateGallery draft={draft} geometryType={p.layer.geometry_type} templates={p.templates} projectTemplates={p.projectTemplates} capabilities={{symbol:p.symbolSupport,dash:p.dashSupport,casing:p.casingSupport,hatch:p.hatchSupport}} validate={clean} onSave={p.onSaveTemplate} onImport={p.onImportTemplates} onDelete={p.onDeleteTemplate} onChoose={replaceDraft} onClose={()=>setTemplateGalleryOpen(false)}/>}
   <FeatureFilterOptions style={draft} layer={p.layer} prefix={p.patternPrefix} onChange={edit}/></div>
   {p.scene3dSupport&&<Scene3DOptions style={draft} onChange={edit} geometryType={p.layer.geometry_type}/>}
+  <SharedSceneStyle compact={!!p.scene3dSupport} label={t('Общий стиль 2D и подписи')}>
   {!symbolPassActive&&!polygonFillActive&&!!p.palettes?.length&&<PaletteSwatches palettes={p.palettes} style={draft} onChange={edit} point={point} line={line} polygon={polygon}/>}
   {(symbolPassActive||p.symbolPassSupport&&eligiblePass)&&<SymbolPassOptions style={draft} layer={p.layer} prefix={p.patternPrefix} polygon={polygon} eligible={eligiblePass&&!!p.symbolPassSupport} palettes={p.palettes} onChange={edit}/>}
   {known&&line&&!point&&!polygon&&p.lineGradeSupport&&!draft.road_attributes&&<label className="checkbox-row"><input type="checkbox" checked={!!draft.line_grade} onChange={e=>edit({line_grade:e.target.checked})}/>{t("Учитывать уровни линий")}</label>}
@@ -137,6 +140,7 @@ export function StyleEditor(p:Props){
    </>}
   </details>
 
+  </SharedSceneStyle>
   <div className="editor-actions"><StudioButton className="secondary" onClick={()=>{if(p.sharedEditing){dispatchDraft({kind:'reset',style:p.layer.override??source});setMessage('');}else{commitOverride(null,'Восстановлен стиль сервера');dispatchDraft({kind:'reset',style:source});}}}><RotateCcw size={15}/>{" "+t(p.sharedEditing?"Сбросить черновик":"Сбросить")}</StudioButton><StudioButton className="primary" onClick={apply} disabled={!dirty||invalidLabelFields||invalidExpression||(!p.expressionSupport&&expressionActive)}><Check size={16}/>{" "+t(p.sharedEditing?"Применить общий стиль":"Применить")}</StudioButton></div>
   {message&&<div className={"notice"+(message==="Проверьте значения стиля"||unsupportedFont?" warning":"")} role={message==="Проверьте значения стиля"||unsupportedFont?"alert":"status"}>{t(message)}</div>}
  </div>

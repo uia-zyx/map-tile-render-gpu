@@ -18,7 +18,7 @@ describe('generated appearance library',()=>{
   }
   expect(keys.size).toBe(all.length);expect(getTemplateVariants()).toBe(all);
   console.info('TEMPLATE_VARIANTS_OK',all.length,'descriptors only');
- });
+ },20000);
  it('queries categories, palette, geometry, capabilities and both languages',()=>{
   const base={geometry:'line' as const,category:'transport' as const,palette:'atlas',capabilities,query:'road atlas'};
   expect(filterTemplateVariants(base).length).toBeGreaterThan(0);

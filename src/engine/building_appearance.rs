@@ -4,20 +4,23 @@
 use serde::{Deserialize,Serialize};
 use std::f64;
 use super::oblique_raster::{Mesh,Point3,Triangle,MAX_TRIANGLES,metres_per_pixel};
+use super::building_material::{self as material,BuildingMaterial};
 #[derive(Clone,Copy,Debug,Default,PartialEq,Eq,Deserialize,Serialize)]
 #[serde(rename_all="snake_case")]
 pub enum RoofShape{#[default] Auto,Flat,Gabled,Hipped,Shed}
 #[derive(Clone,Copy,Debug,PartialEq,Deserialize,Serialize)]
 #[serde(default,deny_unknown_fields)]
-pub struct BuildingAppearance{pub seed:u32,pub variation:f64,pub roof_shape:RoofShape,pub roof_texture:bool,pub facade_windows:bool,pub detail_zoom:u8}
-impl Default for BuildingAppearance{fn default()->Self{Self{seed:1,variation:0.8,roof_shape:RoofShape::Auto,roof_texture:true,facade_windows:true,detail_zoom:18}}}
-impl BuildingAppearance{pub fn validate(self)->anyhow::Result<()>{anyhow::ensure!(self.variation.is_finite()&&(0.0..=1.0).contains(&self.variation)&&(14..=22).contains(&self.detail_zoom),"invalid building appearance settings");Ok(())}}
+pub struct BuildingAppearance{pub seed:u32,pub variation:f64,pub roof_shape:RoofShape,pub roof_texture:bool,pub facade_windows:bool,pub detail_zoom:u8,pub roof_material:BuildingMaterial,pub wall_material:BuildingMaterial,pub texture_scale:f64,pub surface_texture:bool}
+impl Default for BuildingAppearance{fn default()->Self{Self{seed:1,variation:0.8,roof_shape:RoofShape::Auto,roof_texture:true,facade_windows:true,detail_zoom:18,roof_material:BuildingMaterial::Auto,wall_material:BuildingMaterial::Auto,texture_scale:1.,surface_texture:true}}}
+impl BuildingAppearance{pub fn validate(self)->anyhow::Result<()>{anyhow::ensure!(self.variation.is_finite()&&(0.0..=1.0).contains(&self.variation)&&(14..=22).contains(&self.detail_zoom)&&self.texture_scale.is_finite()&&(0.25..=4.).contains(&self.texture_scale),"invalid building appearance settings");Ok(())}}
 #[derive(Default)]
 pub struct Hints<'a>{pub building:Option<&'a str>,pub roof_shape:Option<&'a str>,pub roof_material:Option<&'a str>,pub roof_color:Option<&'a str>,pub wall_material:Option<&'a str>,pub wall_color:Option<&'a str>}
 type RGB=[u8;3];
 const TILES:[RGB;6]=[[145,98,80],[156,111,85],[130,92,76],[168,125,94],[113,88,81],[144,114,103]];
 const METAL:[RGB;6]=[[124,131,129],[155,161,157],[108,119,124],[144,151,154],[167,169,157],[111,120,117]];
 const FLAT:[RGB;6]=[[148,145,131],[163,159,148],[130,131,125],[183,181,165],[116,121,118],[153,151,149]];
+const BITUMEN:[RGB;6]=[[105,108,104],[120,122,115],[101,103,101],[133,132,125],[115,116,112],[128,126,122]];
+const STONE:[RGB;6]=[[155,152,138],[170,164,148],[144,147,143],[184,178,160],[160,155,145],[138,139,135]];
 const COPPER:[RGB;6]=[[102,135,118],[115,143,128],[110,142,136],[129,147,128],[88,114,106],[132,149,139]];
 const GREEN_ROOF:[RGB;6]=[[97,119,79],[112,129,86],[83,104,75],[122,133,98],[96,116,85],[130,138,101]];
 const WALL:[RGB;6]=[[187,179,161],[172,163,148],[198,190,174],[155,151,143],[184,171,153],[178,178,171]];
@@ -38,10 +41,11 @@ fn explicit_color(v:Option<&str>)->Option<RGB>{
 fn blend(a:RGB,b:RGB,t:f64)->RGB{std::array::from_fn(|i|((a[i]as f64*(1.-t)+b[i]as f64*t).round()).clamp(0.,255.)as u8)}
 fn palette(a:&[RGB;6],h:u64,variation:f64)->RGB{blend(a[0],a[(h%6)as usize],variation)}
 fn shade(c:RGB,f:f64)->RGB{c.map(|v|(v as f64*f).round().clamp(0.,255.)as u8)}
-fn color_for(opts:BuildingAppearance,h:&Hints,seed:u64,large:bool,shape:RoofShape,tint:Option<RGB>)->(RGB,RGB){
- let roof=match h.roof_material.unwrap_or("").to_ascii_lowercase().as_str(){"roof_tiles"|"tiles"|"clay"|"ceramic"|"terracotta"=>&TILES,"copper"=>&COPPER,"grass"|"green"|"living_roof"|"vegetation"|"green_roof"=>&GREEN_ROOF,"metal"|"tin"|"zinc"|"steel"|"aluminium"=>&METAL,"slate"|"bitumen"|"concrete"|"asphalt"|"gravel"=>&FLAT,_ if matches!(h.building,Some("industrial"|"warehouse"|"retail"))=>&METAL,_ if shape!=RoofShape::Flat=>&TILES,_ if large&&seed%5==0=>&METAL,_ if seed%7==0=>&TILES,_=>&FLAT};
- let wall=match h.wall_material.unwrap_or("").to_ascii_lowercase().as_str(){"brick"=>&BRICK,"wood"|"timber"=>&WOOD,"glass"|"metal"=>&GLASS,_=>&WALL};
- let mut r=explicit_color(h.roof_color).unwrap_or(palette(roof,seed,opts.variation));let mut w=explicit_color(h.wall_color).unwrap_or(palette(wall,hash(seed),opts.variation));
+fn material_palette(kind:BuildingMaterial,roof:bool)->&'static [RGB;6]{
+ use BuildingMaterial::*;match kind{Tiles=>&TILES,Metal=>&METAL,Copper=>&COPPER,Bitumen=>&BITUMEN,Concrete if roof=>&FLAT,Stone=>&STONE,Vegetation=>&GREEN_ROOF,Brick=>&BRICK,Wood=>&WOOD,Glass=>&GLASS,_=>&WALL}
+}
+fn color_for(opts:BuildingAppearance,h:&Hints,seed:u64,roof_kind:BuildingMaterial,wall_kind:BuildingMaterial,tint:Option<RGB>)->(RGB,RGB){
+ let mut r=explicit_color(h.roof_color).unwrap_or(palette(material_palette(roof_kind,true),seed,opts.variation));let mut w=explicit_color(h.wall_color).unwrap_or(palette(material_palette(wall_kind,false),hash(seed),opts.variation));
  if let Some(t)=tint{if explicit_color(h.roof_color).is_none(){r=blend(r,t,0.30);}if explicit_color(h.wall_color).is_none(){w=blend(w,t,0.42);}}
  (r,w)
 }
@@ -80,7 +84,7 @@ fn quad(mesh:&mut Mesh,v:[Point3;4],c:RGB,o:u32,roof:bool,cast:bool)->anyhow::Re
 fn roof_panel(mesh:&mut Mesh,v:[Point3;4],c:RGB,o:u32,n:usize,seed:u64,variation:f64)->anyhow::Result<()>{
  for i in 0..n{let a=i as f64/n as f64;let b=(i+1)as f64/n as f64;let f=1.+(((hash(seed^i as u64)%17)as f64-8.)/100.)*variation;quad(mesh,[lerp(v[0],v[1],a),lerp(v[0],v[1],b),lerp(v[3],v[2],b),lerp(v[3],v[2],a)],shade(c,f),o,true,true)?;}Ok(())
 }
-fn wall(mesh:&mut Mesh,a:[f64;2],b:[f64;2],za:f64,zb:f64,c:RGB,o:u32,windows:bool,mpp:f64,seed:u64,variation:f64,cell_cap:usize)->anyhow::Result<()>{
+fn wall(mesh:&mut Mesh,a:[f64;2],b:[f64;2],za:f64,zb:f64,c:RGB,o:u32,windows:bool,mpp:f64,seed:u64,variation:f64,cell_cap:usize,glass_faces:&mut Vec<usize>)->anyhow::Result<()>{
  let len=dist(a,b);if len<1e-8{return Ok(())}
  let v=[pt(a,0.),pt(b,0.),pt(b,zb),pt(a,za)];
  // Wall texture is made of dark inset-looking window quads on subdivided
@@ -97,8 +101,10 @@ fn wall(mesh:&mut Mesh,a:[f64;2],b:[f64;2],za:f64,zb:f64,c:RGB,o:u32,windows:boo
   let x0=i as f64/cols as f64;let x1=(i+1)as f64/cols as f64;let y0=j as f64*h/rows as f64;let y1=(j+1)as f64*h/rows as f64;
   let scale=(a[1]/6_378_137.).cosh();let hw=((x1-x0)*0.26).min(1.25*scale/len);let wmid=(x0+x1)*0.5;let xa=wmid-hw;let xb=wmid+hw;let hh=((y1-y0)*0.215).min(1.*scale);let hmid=y0+(y1-y0)*0.525;let ya=hmid-hh;let yb=hmid+hh;
   let tone=shade(c,1.+((hash(seed^(i as u64).rotate_left(7)^j as u64)%7)as f64-3.)*0.012*variation);
-  for (x0,x1,y0,y1,col) in [(x0,x1,y0,ya,tone),(x0,x1,yb,y1,tone),(x0,xa,ya,yb,tone),(xb,x1,ya,yb,tone),(xa,xb,ya,yb,win)]{
+  for (part,(x0,x1,y0,y1,col)) in [(x0,x1,y0,ya,tone),(x0,x1,yb,y1,tone),(x0,xa,ya,yb,tone),(xb,x1,ya,yb,tone),(xa,xb,ya,yb,win)].into_iter().enumerate(){
+   let start=mesh.triangles().len();
    quad(mesh,[u(x0,y0),u(x1,y0),u(x1,y1),u(x0,y1)],col,o,false,false)?;
+   if part==4{glass_faces.extend(start..mesh.triangles().len());}
   }
  }}
  // Cast only the original wall silhouette.
@@ -240,15 +246,35 @@ fn roof_surface(mesh:&mut Mesh,roof:&[[f64;2]],height:f64,c:RGB,o:u32,seed:u64,s
   }else{solid(mesh,[pt(a,height),pt(b,height),pt(d,height)],c,o,true,true)?;}
  }Ok(())
 }
+#[derive(Clone,Copy,Debug,Default)]
+pub struct RoofGeometryHints<'a>{pub height_projected:Option<f64>,pub orientation:Option<&'a str>,pub direction:Option<f64>}
+fn orient_roof(mut p:[[f64;2];4],shape:RoofShape,h:RoofGeometryHints)->[[f64;2];4]{
+ if let Some(b)=h.direction.filter(|v|v.is_finite()){
+  let rad=b.to_radians();let down=[rad.sin(),rad.cos()];
+  let e=[p[1][0]-p[0][0],p[1][1]-p[0][1]];let f=[p[3][0]-p[0][0],p[3][1]-p[0][1]];
+  let dot=|a:[f64;2],b:[f64;2]|(a[0]*b[0]+a[1]*b[1])/a[0].hypot(a[1]).max(1e-9);
+  // Ridge along the edge perpendicular to the indicated downhill vector.
+  if dot(e,down).abs()>dot(f,down).abs(){p.rotate_left(1);}
+  if shape==RoofShape::Shed{let downhill=[p[0][0]-p[3][0],p[0][1]-p[3][1]];if dot(downhill,down)<0.{p.rotate_left(2);}}
+ }else if matches!(shape,RoofShape::Gabled|RoofShape::Hipped)&&h.orientation.is_some_and(|s|s.eq_ignore_ascii_case("across")){p.rotate_left(1);}
+ p
+}
 pub fn append(mesh:&mut Mesh,roof:&[[f64;2]],rings:&[Vec<[f64;2]>],height:f64,order:u32,z:u8,opts:BuildingAppearance,hints:Hints,tint:Option<RGB>)->anyhow::Result<()> {
+ append_with_roof_geometry(mesh,roof,rings,height,order,z,opts,hints,tint,RoofGeometryHints::default())
+}
+pub fn append_with_roof_geometry(mesh:&mut Mesh,roof:&[[f64;2]],rings:&[Vec<[f64;2]>],height:f64,order:u32,z:u8,opts:BuildingAppearance,hints:Hints,tint:Option<RGB>,roof_hints:RoofGeometryHints)->anyhow::Result<()> {
  opts.validate()?;anyhow::ensure!(!rings.is_empty()&&rings[0].len()>=3&&height.is_finite()&&height>0.&&height<=4000.&&roof.len()%3==0,"invalid building geometry");
+ let start=mesh.triangles().len();let mut glass_faces=Vec::new();let mut equipment=Vec::new();
  let seed=stable(rings,opts.seed);let r=rectangle(rings);let ground_scale=(rings[0][0][1]/6_378_137.).cosh();let large=area(&rings[0]).abs()/ground_scale.powi(2)>600.;
- let shape=choose_shape(opts,&hints,seed,large,r.is_some());let (roof_color,wall_color)=color_for(opts,&hints,seed,large,shape,tint);
+ let shape=if roof_hints.height_projected==Some(0.){RoofShape::Flat}else{choose_shape(opts,&hints,seed,large,r.is_some())};
+ let roof_kind=material::choose_roof(opts.roof_material,hints.roof_material,hints.building,shape!=RoofShape::Flat,large,seed);
+ let wall_kind=material::choose_wall(opts.wall_material,hints.wall_material,hints.building,large,hash(seed));
+ let (roof_color,wall_color)=color_for(opts,&hints,seed,roof_kind,wall_kind,tint);
  let mpp=metres_per_pixel(z);let detail=z>=opts.detail_zoom;
  let edges=rings.iter().map(|r|r.windows(2).filter(|p|p[0]!=p[1]).count()+usize::from(r.first()!=r.last())).sum::<usize>().max(1);
  let cell_cap=if edges<=8{32/edges}else{0};
- if let Some(p)=r.filter(|_|shape!=RoofShape::Flat){
-  let width=dist(p[1],p[2]);let long=dist(p[0],p[1]);let rise=(width*0.36).min(height*0.33);let eave=height-rise;let a=pt(p[0],eave);let b=pt(p[1],eave);let c=pt(p[2],eave);let d=pt(p[3],eave);
+ if let Some(p)=r.filter(|_|shape!=RoofShape::Flat).map(|p|orient_roof(p,shape,roof_hints)){
+  let width=dist(p[1],p[2]);let long=dist(p[0],p[1]);let rise=roof_hints.height_projected.filter(|h|h.is_finite()&&*h>0.&&*h<=height-0.1).unwrap_or_else(||(width*0.36).min(height*0.33));let eave=height-rise;let a=pt(p[0],eave);let b=pt(p[1],eave);let c=pt(p[2],eave);let d=pt(p[3],eave);
   let stripes=if detail&&opts.roof_texture{(long/(mpp*3.).max(1.5*ground_scale)).floor().clamp(1.,10.)as usize}else{1};
   let strips=if mesh.triangles().len()+stripes*8+32<MAX_TRIANGLES{stripes}else{1};
   let m0=midpoint(p[0],p[3]);let m1=midpoint(p[1],p[2]);
@@ -261,11 +287,11 @@ pub fn append(mesh:&mut Mesh,roof:&[[f64;2]],rings:&[Vec<[f64;2]>],height:f64,or
     let col=if shape==RoofShape::Hipped{roof_color}else{wall_color};
     solid(mesh,[b,c,v],col,order,shape==RoofShape::Hipped,true)?;
     solid(mesh,[d,a,u],col,order,shape==RoofShape::Hipped,true)?;
-    for i in 0..4{wall(mesh,p[i],p[(i+1)%4],eave,eave,wall_color,order,detail&&opts.facade_windows,mpp,hash(seed^i as u64),opts.variation,cell_cap)?;}
+    for i in 0..4{wall(mesh,p[i],p[(i+1)%4],eave,eave,wall_color,order,detail&&opts.facade_windows,mpp,hash(seed^i as u64),opts.variation,cell_cap,&mut glass_faces)?;}
    },
    RoofShape::Shed=>{
     let c=pt(p[2],height);let d=pt(p[3],height);roof_panel(mesh,[a,b,c,d],roof_color,order,strips,seed,opts.variation)?;
-    let zs=[eave,eave,height,height];for i in 0..4{wall(mesh,p[i],p[(i+1)%4],zs[i],zs[(i+1)%4],wall_color,order,detail&&opts.facade_windows,mpp,hash(seed^i as u64),opts.variation,cell_cap)?;}
+    let zs=[eave,eave,height,height];for i in 0..4{wall(mesh,p[i],p[(i+1)%4],zs[i],zs[(i+1)%4],wall_color,order,detail&&opts.facade_windows,mpp,hash(seed^i as u64),opts.variation,cell_cap,&mut glass_faces)?;}
    },_=>unreachable!()
   }
  }else{
@@ -281,8 +307,22 @@ pub fn append(mesh:&mut Mesh,roof:&[[f64;2]],rings:&[Vec<[f64;2]>],height:f64,or
    let n=if mesh.triangles().len()+n*4+32<MAX_TRIANGLES{n}else{1};
    roof_panel(mesh,p.map(|v|pt(v,deck)),roof_color,order,n,seed,opts.variation)?;
   }else{roof_surface(mesh,roof,deck,roof_color,order,seed,ground_scale,detail&&opts.roof_texture&&large,opts.variation)?;}
-  for (j,p) in rings.iter().enumerate(){if p.len()<3{continue}let reverse=(area(p)<0.)!=(j>0);for i in 0..p.len(){let (mut a,mut b)=(p[i],p[(i+1)%p.len()]);if reverse{std::mem::swap(&mut a,&mut b)}wall(mesh,a,b,deck,deck,wall_color,order,detail&&opts.facade_windows,mpp,hash(seed^(j as u64).rotate_left(25)^i as u64),opts.variation,cell_cap)?;}}
-  for unit in units{emit_rooftop(mesh,unit,deck,height,roof_color,order)?;}
+  for (j,p) in rings.iter().enumerate(){if p.len()<3{continue}let reverse=(area(p)<0.)!=(j>0);for i in 0..p.len(){let (mut a,mut b)=(p[i],p[(i+1)%p.len()]);if reverse{std::mem::swap(&mut a,&mut b)}wall(mesh,a,b,deck,deck,wall_color,order,detail&&opts.facade_windows,mpp,hash(seed^(j as u64).rotate_left(25)^i as u64),opts.variation,cell_cap,&mut glass_faces)?;}}
+  for unit in units{
+   let a=mesh.triangles().len();emit_rooftop(mesh,unit,deck,height,roof_color,order)?;
+   let kind=match unit.kind{RooftopKind::Hvac|RooftopKind::Vent=>BuildingMaterial::Metal,RooftopKind::Skylight=>BuildingMaterial::Glass,RooftopKind::Membrane=>BuildingMaterial::Bitumen,_=>BuildingMaterial::Concrete};
+   equipment.push((a..mesh.triangles().len(),kind));
+  }
+ }
+ // Attach semantic material charts per emitted face, preserving both the
+ // actual roof-imagery marker and the drawn layer's ordered identity.
+ let strength=if opts.surface_texture{0.55+0.45*opts.variation}else{0.};
+ let anchor=[0,1].map(|i|rings[0].iter().map(|p|p[i]).fold(f64::INFINITY,f64::min));let (axis,_,_)=roof_axis(&rings[0]);
+ for i in start..mesh.triangles().len(){
+  let t=mesh.triangles()[i];if t.shadow{continue}
+  let kind=if glass_faces.binary_search(&i).is_ok(){BuildingMaterial::Glass}else if let Some((_,kind))=equipment.iter().find(|(range,_)|range.contains(&i)){*kind}else if mesh.is_roof(i){roof_kind}else{wall_kind};
+  let skin=material::chart(kind,t.vertices,anchor,axis,ground_scale,opts.texture_scale,seed,strength);
+  mesh.set_material_surface(i,skin);
  }
  Ok(())
 }
@@ -339,6 +379,29 @@ mod tests{
   assert!(a.triangles().len()>b.triangles().len());
   let tops=|mesh:&Mesh|mesh.triangles().iter().filter(|t|!t.shadow).flat_map(|t|t.vertices).map(|v|v[2]).fold(0.,f64::max);
   assert_eq!(tops(&a),15.);assert_eq!(tops(&b),15.);
+ }
+
+ #[test]fn material_profiles_follow_source_tags_and_independent_texture_toggle(){
+  let (t,r)=footprint();let opts=BuildingAppearance{roof_shape:RoofShape::Gabled,roof_texture:false,facade_windows:false,..Default::default()};
+  let mut m=Mesh::default();append(&mut m,&t,&r,12.,1,16,opts,Hints{roof_material:Some("copper"),wall_material:Some("brick"),..Default::default()},None).unwrap();
+  for (i,t) in m.triangles().iter().enumerate(){if t.shadow{assert!(m.material_surface(i).is_none());}else{let s=m.material_surface(i).unwrap();assert_eq!(s.kind,if m.is_roof(i){BuildingMaterial::Copper}else{BuildingMaterial::Brick});assert!(s.strength>0.);}}
+  let mut m=Mesh::default();append(&mut m,&t,&r,12.,1,16,BuildingAppearance{roof_material:BuildingMaterial::Metal,surface_texture:false,texture_scale:2.,..opts},Hints{roof_material:Some("copper"),..Default::default()},None).unwrap();
+  for i in 0..m.triangles().len(){if m.is_roof(i){let s=m.material_surface(i).unwrap();assert_eq!(s.kind,BuildingMaterial::Metal);assert_eq!(s.repeat_m,8.);assert_eq!(s.strength,0.);}}
+ }
+ #[test]fn facade_windows_are_tagged_glass_not_wall_material(){
+  let(t,r)=footprint();let mut m=Mesh::default();append(&mut m,&t,&r,12.,1,21,BuildingAppearance{roof_shape:RoofShape::Flat,roof_texture:false,wall_material:BuildingMaterial::Brick,..Default::default()},Hints::default(),None).unwrap();
+  assert!(m.triangles().iter().enumerate().any(|(i,_)|m.material_surface(i).is_some_and(|s|s.kind==BuildingMaterial::Glass)));
+  assert!(m.triangles().iter().enumerate().any(|(i,_)|m.material_surface(i).is_some_and(|s|s.kind==BuildingMaterial::Brick)));
+ }
+
+ #[test]fn explicit_roof_height_and_ridge_orientation_are_geometric(){
+  let (t,r)=footprint();let opts=BuildingAppearance{roof_shape:RoofShape::Gabled,roof_texture:false,facade_windows:false,..Default::default()};
+  let mut m=Mesh::default();append_with_roof_geometry(&mut m,&t,&r,12.,1,16,opts,Hints::default(),None,RoofGeometryHints{height_projected:Some(4.),orientation:Some("across"),direction:None}).unwrap();
+  let peaks:Vec<_>=m.triangles().iter().filter(|v|!v.shadow).flat_map(|t|t.vertices).filter(|v|v[2]==12.).collect();assert!(!peaks.is_empty());
+  assert!(peaks.iter().all(|p|(p[0]-22.).abs()<1e-8));assert!(peaks.iter().any(|p|p[1]==10.)&&peaks.iter().any(|p|p[1]==22.));
+  assert!(m.triangles().iter().filter(|v|!v.shadow).flat_map(|t|t.vertices).any(|p|p[2]==8.));
+  let mut shed=Mesh::default();append_with_roof_geometry(&mut shed,&t,&r,12.,1,16,BuildingAppearance{roof_shape:RoofShape::Shed,..opts},Hints::default(),None,RoofGeometryHints{height_projected:Some(3.),orientation:None,direction:Some(90.)}).unwrap();
+  let top:Vec<_>=shed.triangles().iter().filter(|v|!v.shadow).flat_map(|t|t.vertices).filter(|v|v[2]==12.).collect();assert!(top.iter().all(|p|(p[0]-10.).abs()<1e-8));
  }
 
 }

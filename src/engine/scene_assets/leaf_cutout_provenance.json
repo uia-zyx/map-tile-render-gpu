@@ -1,0 +1,31 @@
+{
+  "asset": "Poly Haven Island Tree 03 leaves diffuse/alpha CC0 derivative four-patch leaf card atlas",
+  "license": "CC0 1.0",
+  "license_url": "https://polyhaven.com/license",
+  "asset_url": "https://polyhaven.com/a/island_tree_03",
+  "source_images": [
+    {
+      "map": "leaves_diff",
+      "url": "https://dl.polyhaven.org/file/ph-assets/Models/png/1k/island_tree_03/island_tree_03_leaves_diff_1k.png",
+      "md5": "f5dcd85f170c154cba9cb8367af5dbdd",
+      "size": 1638916,
+      "sha256": "63d3563a22a62151f338ceb4e992de7c31b62e8e3582e2762d5071f02d286349"
+    },
+    {
+      "map": "leaves_alpha",
+      "url": "https://dl.polyhaven.org/file/ph-assets/Models/png/1k/island_tree_03/island_tree_03_leaves_alpha_1k.png",
+      "md5": "5ad9fb9a06e70c069bd3d3ba23577375",
+      "size": 57438,
+      "sha256": "f4341f147988dbe6b58d9ca841a8f0e4bcff25bc40d05f9877da82006d489c39"
+    }
+  ],
+  "processing": "Combined original 1K diffuse and alpha; isolated eight largest connected leaf silhouettes (excluding detached scan artifacts), retained soft alpha, arranged resized/rotated actual leaf rasters into four deterministic clusters; mild brightness variation. No claim of site-specific species or measured canopy. 512x512 RGBA atlas, 4x256 patches, transparent border, seeds fixed.",
+  "alpha_cutoff": 0.45,
+  "alpha_coverage_fraction": [
+    0.184051513671875,
+    0.260833740234375,
+    0.3044281005859375,
+    0.32025146484375
+  ],
+  "sha256": "029afdfe7185548cc08325b79d3e80c957cb28f0fea91993a658d71ae0f8fc15"
+}

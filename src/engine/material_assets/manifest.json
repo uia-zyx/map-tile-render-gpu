@@ -1,5 +1,5 @@
 {
-  "provenance": "Downloaded original 1K JPG files through Poly Haven official files API, MD5/size verified; local 256x256 runtime derivatives resized from those exact files. Diffuse JPEG quality 88, normal and roughness lossless PNG derivatives. Size/scale are stylized projected metres, not measured geographic imagery.",
+  "provenance": "Downloaded original 1K JPG files through Poly Haven official files API, MD5/size verified; local 256x256 runtime derivatives resized from those exact files. Diffuse JPEG quality 88, normal and roughness lossless PNG derivatives. Size/scale are stylized projected metres, not measured geographic imagery. V12 adds official source AO and displacement maps packed into derivative R/G; displacement is bounded material parallax only, not measured geographic elevation. Source 1K originals verified published MD5 and byte count before conversion.",
   "textures": [
     {
       "asset": "aerial_grass_rock",
@@ -40,8 +40,29 @@
           "derivative": "aerial_grass_rock-rough.png",
           "derivative_sha256": "991afa52af0726cc549082260c78f6eec1eda939a46dc5d5992ff3a4e998b9ee",
           "derivative_bytes": 35806
+        },
+        "height": {
+          "size": 174116,
+          "md5": "1c94b490268e4fca333e3d8d4afac033",
+          "url": "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/aerial_grass_rock/aerial_grass_rock_disp_1k.jpg",
+          "sha256": "c2eb4b602346c28c1641b9976704e177542cca0452d5d96900c790cb58685d46",
+          "derivative": "aerial_grass_rock-height-ao.png",
+          "derivative_sha256": "78994894523e332ff4a2242d0dd6939bc28e0e42abb72825549ff47ab649fccc",
+          "derivative_bytes": 99600,
+          "channel": "R"
+        },
+        "ao": {
+          "size": 506528,
+          "md5": "7d1ce90239859414aa607b0bd99e8262",
+          "url": "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/aerial_grass_rock/aerial_grass_rock_ao_1k.jpg",
+          "sha256": "4ad3b0c6d03f3a427a2195c115bb3a9c05924383d04309c7f2b1b14086aa4b9d",
+          "derivative": "aerial_grass_rock-height-ao.png",
+          "derivative_sha256": "78994894523e332ff4a2242d0dd6939bc28e0e42abb72825549ff47ab649fccc",
+          "derivative_bytes": 99600,
+          "channel": "G"
         }
-      }
+      },
+      "height_relief_assumed_m": 0.035
     },
     {
       "asset": "forest_ground_04",
@@ -82,8 +103,29 @@
           "derivative": "forest_ground_04-rough.png",
           "derivative_sha256": "a1dfec1837d76d9b421cf713f95e2016f5de34069d6be1351917fd6e6b2e81eb",
           "derivative_bytes": 34628
+        },
+        "height": {
+          "size": 223545,
+          "md5": "bc4bc69e809d50f2a662f5a48bd2a2aa",
+          "url": "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/forest_ground_04/forest_ground_04_disp_1k.jpg",
+          "sha256": "fe78a817ebc14f3b8fc58afa165661fcaa831a5141b85205cae797d955359979",
+          "derivative": "forest_ground_04-height-ao.png",
+          "derivative_sha256": "55b28eb1d5767369a4341b31ebec944e82f58e1f5d0a8d82a9fba33c809d760b",
+          "derivative_bytes": 88779,
+          "channel": "R"
+        },
+        "ao": {
+          "size": 831864,
+          "md5": "289bfcedb4676de2632c678a35eeea63",
+          "url": "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/forest_ground_04/forest_ground_04_ao_1k.jpg",
+          "sha256": "d948c7578a122fdb592d9fda5de01746a9f567e0f2981bc7f89d3358422d0ad1",
+          "derivative": "forest_ground_04-height-ao.png",
+          "derivative_sha256": "55b28eb1d5767369a4341b31ebec944e82f58e1f5d0a8d82a9fba33c809d760b",
+          "derivative_bytes": 88779,
+          "channel": "G"
         }
-      }
+      },
+      "height_relief_assumed_m": 0.08
     },
     {
       "asset": "roof_tiles",
@@ -124,8 +166,155 @@
           "derivative": "roof_tiles-rough.png",
           "derivative_sha256": "0903a7a4adde9334c5ed5b9673770a80fca1b5200108b24e4ea6bac0a4e9654b",
           "derivative_bytes": 45494
+        },
+        "height": {
+          "size": 358330,
+          "md5": "c8a15342ca14cbe50de3e3c0406f9ab4",
+          "url": "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/roof_tiles/roof_tiles_disp_1k.jpg",
+          "sha256": "867197a60c0e92d12affbe7729d8360344f70220315ced6e63eb30138bd3cbbe",
+          "derivative": "roof_tiles-height-ao.png",
+          "derivative_sha256": "1e25c5f237722898be046928b842891a128ed133b8bff05a3303a93daae01d90",
+          "derivative_bytes": 76889,
+          "channel": "R"
+        },
+        "ao": {
+          "size": 565196,
+          "md5": "dbc29d6ab91107ed45f9f2a276424d08",
+          "url": "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/roof_tiles/roof_tiles_ao_1k.jpg",
+          "sha256": "2127ba0805214ea95a0ea454624d163bce497e947ef0f99bb337cd810b54fc60",
+          "derivative": "roof_tiles-height-ao.png",
+          "derivative_sha256": "1e25c5f237722898be046928b842891a128ed133b8bff05a3303a93daae01d90",
+          "derivative_bytes": 76889,
+          "channel": "G"
         }
-      }
+      },
+      "height_relief_assumed_m": 0.025
+    },
+    {
+      "asset": "aerial_asphalt_01",
+      "role": "asphalt",
+      "license": "CC0-1.0",
+      "source_page": "https://polyhaven.com/a/aerial_asphalt_01",
+      "license_page": "https://polyhaven.com/license",
+      "projected_repeat_m": 4,
+      "maps": {
+        "diff": {
+          "size": 635143,
+          "md5": "b41fc0114556f15fe59b260cf0978b89",
+          "url": "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/aerial_asphalt_01/aerial_asphalt_01_diff_1k.jpg",
+          "sha256": "28bfd71288b364f825e0feb750e487410422d80bf3c31d32da01cae3bf085b58",
+          "derivative": "aerial_asphalt_01-diff.jpg",
+          "derivative_sha256": "bd53b0df6ba81724b556ad1aa4365f8cb72bd1e224d1dd14284794147d2fe016",
+          "derivative_bytes": 13626
+        },
+        "normal": {
+          "size": 560227,
+          "md5": "4e57698a025ec6734d5d4fd025b4dfe9",
+          "url": "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/aerial_asphalt_01/aerial_asphalt_01_nor_gl_1k.jpg",
+          "sha256": "7a58cb4460f75b66359b8e19bc92585554a79c2b0009e2b9e21eccac0a58d3f6",
+          "derivative": "aerial_asphalt_01-normal.png",
+          "derivative_sha256": "faf7895d1cc715a97429f2f9abbf7aacd5a411684b996c4c7446c421bc74d8fc",
+          "derivative_bytes": 83241
+        },
+        "rough": {
+          "size": 312445,
+          "md5": "086103ec0d34b82ba2def2d3584da8ed",
+          "url": "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/aerial_asphalt_01/aerial_asphalt_01_rough_1k.jpg",
+          "sha256": "19ca745417e36a1cd1114411801933b3144a351d1409d0d9caa1046b9a20c0ec",
+          "derivative": "aerial_asphalt_01-rough.png",
+          "derivative_sha256": "4139c75af19dd5dddd31a9a569205c597c51863d2f92fb35264ebb815395ccb7",
+          "derivative_bytes": 29212
+        },
+        "height": {
+          "size": 157955,
+          "md5": "0e3663412aad573734029e7d061deb08",
+          "url": "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/aerial_asphalt_01/aerial_asphalt_01_disp_1k.jpg",
+          "sha256": "997f6d2d8515b04cffbdf94138a8a69221e9126dc95cd681e621bf8b6d201d87",
+          "derivative": "aerial_asphalt_01-height-ao.png",
+          "derivative_sha256": "10e8a0c477e4db2ad8ae6593eb9072b95015e05aaa1ce6f06266650779879a8a",
+          "derivative_bytes": 83555,
+          "channel": "R"
+        },
+        "ao": {
+          "size": 438015,
+          "md5": "3eb06f2dc623a312e46bc3466a5e2d57",
+          "url": "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/aerial_asphalt_01/aerial_asphalt_01_ao_1k.jpg",
+          "sha256": "ae9b2fa67fae3c8e0cac4d6927dd3cae2f0cc25ceb497e2a464a0b49b421a1a5",
+          "derivative": "aerial_asphalt_01-height-ao.png",
+          "derivative_sha256": "10e8a0c477e4db2ad8ae6593eb9072b95015e05aaa1ce6f06266650779879a8a",
+          "derivative_bytes": 83555,
+          "channel": "G"
+        }
+      },
+      "linear_diffuse_mean": [
+        0.13619121014560084,
+        0.12268901084999127,
+        0.13812218893488074
+      ],
+      "height_relief_assumed_m": 0.008
+    },
+    {
+      "asset": "concrete_wall_005",
+      "role": "facade",
+      "license": "CC0-1.0",
+      "source_page": "https://polyhaven.com/a/concrete_wall_005",
+      "license_page": "https://polyhaven.com/license",
+      "projected_repeat_m": 4,
+      "maps": {
+        "diff": {
+          "size": 508624,
+          "md5": "67c38b069f2d69d0affe75cdce587dc1",
+          "url": "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/concrete_wall_005/concrete_wall_005_diff_1k.jpg",
+          "sha256": "a06a7246e8d220badf4ab7225b6a69d6fe87238816f68efa0cd3523f6ba75cc9",
+          "derivative": "concrete_wall_005-diff.jpg",
+          "derivative_sha256": "3446e02ccd574907530fe757b22e7d301e938a9671a1daea55f16f44848a2e68",
+          "derivative_bytes": 7443
+        },
+        "normal": {
+          "size": 758971,
+          "md5": "40b05a1b9c041c9254e02ce4394a16be",
+          "url": "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/concrete_wall_005/concrete_wall_005_nor_gl_1k.jpg",
+          "sha256": "89dc8af90cf2521932bae79838433ed6741e81409b0ef91e788a4c4c3f52fb6a",
+          "derivative": "concrete_wall_005-normal.png",
+          "derivative_sha256": "b246a22436b120dbae715ed35792d48b66994d407194237af69887ba10ccd305",
+          "derivative_bytes": 97302
+        },
+        "rough": {
+          "size": 209767,
+          "md5": "f0ef2a43be1370fa9e03a9b524115ad3",
+          "url": "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/concrete_wall_005/concrete_wall_005_rough_1k.jpg",
+          "sha256": "2b55007fbc56387d8a96bafbd58670ab5df8bd782705b908de9ebe5fd8de6dff",
+          "derivative": "concrete_wall_005-rough.png",
+          "derivative_sha256": "1e6a67029668004fe80e82ef8e4100ab1fafadf870156d582f55c8da563bdd7a",
+          "derivative_bytes": 13598
+        },
+        "height": {
+          "size": 166370,
+          "md5": "bda55dd3b60c498e64eb92f4a7420f77",
+          "url": "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/concrete_wall_005/concrete_wall_005_disp_1k.jpg",
+          "sha256": "427375adf796d0470fd60149c72b8a18f91addc15987b1fe9646069bedca7f4b",
+          "derivative": "concrete_wall_005-height-ao.png",
+          "derivative_sha256": "d87171f9105defe20141f2a309e183b6f2bf0525c69276f8bda9cb18cd3c77da",
+          "derivative_bytes": 54998,
+          "channel": "R"
+        },
+        "ao": {
+          "size": 408870,
+          "md5": "d493763216ca61e72d57518948cc8530",
+          "url": "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/concrete_wall_005/concrete_wall_005_ao_1k.jpg",
+          "sha256": "d8a5a5fdc6e8667e2955eeda6c5765f9517a9b5f3517e2845ac15c03e59fb0bc",
+          "derivative": "concrete_wall_005-height-ao.png",
+          "derivative_sha256": "d87171f9105defe20141f2a309e183b6f2bf0525c69276f8bda9cb18cd3c77da",
+          "derivative_bytes": 54998,
+          "channel": "G"
+        }
+      },
+      "linear_diffuse_mean": [
+        0.13906825168075954,
+        0.11723326516082234,
+        0.09511625813106503
+      ],
+      "height_relief_assumed_m": 0.012
     }
   ]
 }

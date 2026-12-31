@@ -15,13 +15,17 @@ impl LightingOptions{
 #[derive(Clone,Copy)]struct Surface{z:f64,depth:f64,n:[f32;3],order:u32}
 fn normal(v:[[f64;3];3])->[f32;3]{let a=[v[1][0]-v[0][0],v[1][1]-v[0][1],v[1][2]-v[0][2]];let b=[v[2][0]-v[0][0],v[2][1]-v[0][1],v[2][2]-v[0][2]];let n=[a[1]*b[2]-a[2]*b[1],a[2]*b[0]-a[0]*b[2],a[0]*b[1]-a[1]*b[0]];let l=n[0].hypot(n[1]).hypot(n[2]);if l<1e-14{[0.,0.,1.]}else{n.map(|x|(x/l) as f32)}}
 fn edge(a:[f64;2],b:[f64;2],p:[f64;2])->f64{(b[0]-a[0])*(p[1]-a[1])-(b[1]-a[1])*(p[0]-a[0])}
-fn raster(v:[[f64;3];3],origin:[i64;2],size:[usize;2],work:&mut u64,mut write:impl FnMut(usize,[f64;3]))->Result<(),Error>{
+fn raster(v:[[f64;3];3],origin:[i64;2],size:[usize;2],work:&mut u64,foliage:Option<[[f32;2];3]>,mut write:impl FnMut(usize,[f64;3]))->Result<(),Error>{
  let a=[v[0][0],v[0][1]];let b=[v[1][0],v[1][1]];let c=[v[2][0],v[2][1]];let area=edge(a,b,c);if area.abs()<1e-12{return Ok(())}
+ let leaf_mip=foliage.map_or(0,|uv|super::scene_assets::leaf_mip_for_projection([a,b,c],uv));
  let min_x=((a[0].min(b[0]).min(c[0])-0.5).ceil() as i64).max(origin[0]);let max_x=((a[0].max(b[0]).max(c[0])-0.5).floor() as i64).min(origin[0]+size[0] as i64-1);
  let min_y=((a[1].min(b[1]).min(c[1])-0.5).ceil() as i64).max(origin[1]);let max_y=((a[1].max(b[1]).max(c[1])-0.5).floor() as i64).min(origin[1]+size[1] as i64-1);
  if max_x<min_x||max_y<min_y{return Ok(())}
  *work=work.saturating_add(((max_x-min_x+1)*(max_y-min_y+1)) as u64);if *work>MAX_WORK{return Err(Error("geometry lighting raster work budget exceeded; reduce quality or zoom in"))}
- for y in min_y..=max_y{for x in min_x..=max_x{let p=[x as f64+0.5,y as f64+0.5];let inv=area.recip();let w=[edge(b,c,p)*inv,edge(c,a,p)*inv,edge(a,b,p)*inv];if w.iter().all(|w|*w>=-1e-12){write((y-origin[1]) as usize*size[0]+(x-origin[0]) as usize,w)}}}Ok(())
+ for y in min_y..=max_y{for x in min_x..=max_x{let p=[x as f64+0.5,y as f64+0.5];let inv=area.recip();let w=[edge(b,c,p)*inv,edge(c,a,p)*inv,edge(a,b,p)*inv];if w.iter().all(|w|*w>=-1e-12){
+   if let Some(uv)=foliage{let alpha=super::scene_assets::leaf_sample(super::scene_assets::leaf_uv_at(uv,w),leaf_mip)[3];if alpha<super::scene_assets::LEAF_ALPHA_CUTOFF{continue}}
+   write((y-origin[1]) as usize*size[0]+(x-origin[0]) as usize,w)
+  }}}Ok(())
 }
 #[derive(Clone,Copy)]struct Frame{u:[f64;2],tan:f64,sin:f64,cos:f64,m:f64,origin:[i64;2],size:usize}
 impl Frame{
@@ -39,9 +43,9 @@ pub fn apply(mesh:&Mesh,rect:TileRect,camera:Camera,light:Lighting,opt:LightingO
  if opt.quality==0{return Ok(LightingMetrics{raster_samples:0,shadow_samples:0,shaded_pixels:0})}
  let mut g=vec![Surface{z:0.,depth:f64::NEG_INFINITY,n:[0.,0.,1.],order:0};n*n];let mut work=0;
  if !mesh.dem_surface(){for y in 0..n{for x in 0..n{let p=f.world(x,y,0.);g[y*n+x].depth=(f.u[0]*p[0]+f.u[1]*p[1])*f.sin;}}}
- for t in mesh.triangles().iter().filter(|t|!t.shadow){
+ for (index,t) in mesh.triangles().iter().enumerate().filter(|(_,t)|!t.shadow){
   let v=t.vertices.map(|p|f.project(p));let norm=normal(t.vertices);
-  raster(v,f.origin,[n,n],&mut work,|i,w|{let d=w[0]*v[0][2]+w[1]*v[1][2]+w[2]*v[2][2];let z=w[0]*t.vertices[0][2]+w[1]*t.vertices[1][2]+w[2]*t.vertices[2][2];let old=g[i];if d>old.depth+1e-5||((d-old.depth).abs()<1e-5&&t.order>=old.order){g[i]=Surface{z,depth:d,n:norm,order:t.order}}})?;
+  raster(v,f.origin,[n,n],&mut work,mesh.foliage_uv(index),|i,w|{let d=w[0]*v[0][2]+w[1]*v[1][2]+w[2]*v[2][2];let z=w[0]*t.vertices[0][2]+w[1]*t.vertices[1][2]+w[2]*t.vertices[2][2];let old=g[i];if d>old.depth+1e-5||((d-old.depth).abs()<1e-5&&t.order>=old.order){g[i]=Surface{z,depth:d,n:norm,order:t.order}}})?;
  }
  // Fixed globally aligned light grid; quality and zoom determine texel size
  // independently of metatile extent or triangle density.
@@ -53,9 +57,9 @@ pub fn apply(mesh:&Mesh,rect:TileRect,camera:Camera,light:Lighting,opt:LightingO
  let mut map=Vec::new();let mut dims=[0usize;2];
  if active_shadow&&lo[0]<=hi[0] {
   dims=[(hi[0]-lo[0]+1) as usize,(hi[1]-lo[1]+1) as usize];let count=dims[0].checked_mul(dims[1]).ok_or(Error("3D light map overflow"))?;if count>MAX_LIGHT_SAMPLES{return Err(Error("3D shadow map budget exceeded; reduce quality or zoom out"))}
-  map=vec![f32::NEG_INFINITY;count];for t in mesh.triangles().iter().filter(|t|!t.shadow){
+  map=vec![f32::NEG_INFINITY;count];for (index,t) in mesh.triangles().iter().enumerate().filter(|(_,t)|!t.shadow){
    let v=t.vertices.map(|p|{let q=light_xy(p,lm);[q[0],q[1],p[2]]});
-   raster(v,lo,dims,&mut work,|i,w|{let z=(w[0]*v[0][2]+w[1]*v[1][2]+w[2]*v[2][2]) as f32;map[i]=map[i].max(z)})?;
+   raster(v,lo,dims,&mut work,mesh.foliage_uv(index),|i,w|{let z=(w[0]*v[0][2]+w[1]*v[1][2]+w[2]*v[2][2]) as f32;map[i]=map[i].max(z)})?;
   }
  }
  let decode:[f32;256]=std::array::from_fn(|i|{let v=i as f32/255.;if v<=0.04045{v/12.92}else{((v+0.055)/1.055).powf(2.4)}});
@@ -99,6 +103,17 @@ pub fn apply(mesh:&Mesh,rect:TileRect,camera:Camera,light:Lighting,opt:LightingO
  let roof=[ring[0],ring[1],ring[2],ring[0],ring[2],ring[3]];m.prism(&roof,&[ring],35.,[190,145,100],5).unwrap();
  }m.clear_flat_shadow_geometry();m}
  fn draw(m:&Mesh,rect:TileRect,opt:LightingOptions)->Vec<u8>{let rect=rect.with_halo(32).unwrap();let camera=Camera::new(30,135).unwrap();let mut out=r::render(m,rect,camera,[227,229,206]).unwrap().rgba;apply(m,rect,camera,Lighting::Day,opt,&mut out).unwrap();let n=rect.size();let core=n-64;let mut crop=Vec::new();for y in 0..core{let i=((y+32)*n+32)*4;crop.extend_from_slice(&out[i..i+core*4]);}crop}
+ #[test]fn leaf_alpha_holes_do_not_occlude_secondary_depth_or_shadows(){
+  use super::super::oblique_raster::Triangle;
+  let v=[[-30.,-30.,40.],[30.,-30.,40.],[0.,30.,40.]];
+  let mut hole=fixture();let card=Triangle{vertices:v,color:[255;3],order:9,lit:false,shadow:false};hole.add_foliage(card,[[0.001,0.001];3]).unwrap();
+  let plain=fixture();let rect=TileRect::new(19,(1<<18)-1,(1<<18)-1,2).unwrap();
+  let opt=LightingOptions{quality:3,ambient:40,ao:90,shadow:90,softness:2};
+  assert_eq!(draw(&plain,rect,opt),draw(&hole,rect,opt));
+  let p=super::super::scene_assets::leaf_texture().enumerate_pixels().find(|(_,_,p)|p[3]==255&&p[1]>40).unwrap();
+  let uv=[(p.0 as f32+0.5)/512.,(p.1 as f32+0.5)/512.];
+  let mut opaque=fixture();opaque.add_foliage(card,[uv;3]).unwrap();assert_ne!(draw(&plain,rect,opt),draw(&opaque,rect,opt));
+ }
  #[test]fn real_occluders_and_pcf_change_render(){
  let m=fixture();let a=1<<18;let rect=TileRect::new(19,a-1,a-1,2).unwrap();
  let base=draw(&m,rect,LightingOptions{quality:1,ambient:0,ao:0,shadow:0,softness:0});

@@ -84,8 +84,8 @@
           ],
           "material": {
             "kind": "water",
-            "roughness": 0.12,
-            "normal_strength": 0.32
+            "roughness": 0.17,
+            "normal_strength": 0.26
           },
           "fallback_height_m": 6
         }
@@ -164,20 +164,25 @@
         "scene3d": {
           "role": "ground",
           "material": {
-            "kind": "grass",
-            "roughness": 0.91,
-            "normal_strength": 0.2
+            "kind": "ground",
+            "roughness": 0.92,
+            "normal_strength": 0.35
           },
           "fallback_height_m": 6,
           "assets": {
             "asset": "forest_mix",
             "placement": "scatter",
-            "spacing_m": 10,
+            "spacing_m": 6,
             "height_m": 8,
             "seed": 1,
             "min_zoom": 15,
             "detail_zoom": 18
-          }
+          },
+          "color": [
+            55,
+            95,
+            58
+          ]
         }
       }
     },
@@ -213,7 +218,7 @@
           "material": {
             "kind": "grass",
             "roughness": 0.91,
-            "normal_strength": 0.2
+            "normal_strength": 0.23
           },
           "fallback_height_m": 6,
           "assets": {
@@ -307,8 +312,8 @@
           ],
           "material": {
             "kind": "water",
-            "roughness": 0.12,
-            "normal_strength": 0.32
+            "roughness": 0.23,
+            "normal_strength": 0.26
           },
           "fallback_height_m": 6
         }
@@ -350,8 +355,8 @@
           ],
           "material": {
             "kind": "asphalt",
-            "roughness": 0.96,
-            "normal_strength": 0.15
+            "roughness": 0.94,
+            "normal_strength": 0.26
           },
           "fallback_height_m": 6,
           "road_appearance": {
@@ -401,8 +406,8 @@
           ],
           "material": {
             "kind": "asphalt",
-            "roughness": 0.96,
-            "normal_strength": 0.15
+            "roughness": 0.94,
+            "normal_strength": 0.26
           },
           "fallback_height_m": 6,
           "road_appearance": {
@@ -495,8 +500,8 @@
           ],
           "material": {
             "kind": "water",
-            "roughness": 0.12,
-            "normal_strength": 0.32
+            "roughness": 0.23,
+            "normal_strength": 0.26
           },
           "fallback_height_m": 6
         }
@@ -534,7 +539,7 @@
           "material": {
             "kind": "masonry",
             "roughness": 0.78,
-            "normal_strength": 0.32
+            "normal_strength": 0.36
           },
           "fallback_height_m": 10,
           "building_appearance": {
@@ -543,7 +548,11 @@
             "roof_shape": "auto",
             "roof_texture": true,
             "facade_windows": true,
-            "detail_zoom": 18
+            "detail_zoom": 18,
+            "roof_material": "auto",
+            "wall_material": "auto",
+            "texture_scale": 1,
+            "surface_texture": true
           }
         }
       }
@@ -590,7 +599,7 @@
           "material": {
             "kind": "grass",
             "roughness": 0.91,
-            "normal_strength": 0.18
+            "normal_strength": 0.23
           },
           "fallback_height_m": 6
         }
@@ -628,7 +637,7 @@
           "material": {
             "kind": "grass",
             "roughness": 0.91,
-            "normal_strength": 0.2
+            "normal_strength": 0.23
           },
           "fallback_height_m": 6,
           "levels_field": "building:levels",

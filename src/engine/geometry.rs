@@ -892,6 +892,15 @@ pub(crate) fn feature_property<'a>(
     }
     Some(value)
 }
+fn building_tag_value<'a>(props:&'a geojson::JsonObject,key:&str)->Option<&'a serde_json::Value>{
+    feature_property(props,key).or_else(||props.get("tags").and_then(|v|v.get(key)))
+}
+fn positive_building_tag(v:Option<&serde_json::Value>)->bool{match v{
+    Some(serde_json::Value::Bool(b))=>*b,
+    Some(serde_json::Value::String(s))=>!s.trim().is_empty()&&!["no","false","0"].iter().any(|v|s.trim().eq_ignore_ascii_case(v)),
+    _=>false,
+}}
+fn is_building_part(props:&geojson::JsonObject)->bool{positive_building_tag(building_tag_value(props,"building:part"))}
 fn numeric_property(value: &serde_json::Value) -> Option<f64> {
     value
         .as_f64()
@@ -1118,19 +1127,10 @@ impl Scene {
                 Ok(())
             };
         let is_building = |f: &geojson::Feature| {
-            f.properties
-                .as_ref()
-                .is_some_and(|p| match p.get("building") {
-                    Some(serde_json::Value::Bool(b)) => *b,
-                    Some(serde_json::Value::String(s)) => {
-                        !s.trim().is_empty()
-                            && !["no", "false", "0"]
-                                .iter()
-                                .any(|v| s.trim().eq_ignore_ascii_case(v))
-                    }
-                    Some(_) => false,
-                    None => p.get("kind").and_then(|v| v.as_str()) == Some("building"),
-                })
+            f.properties.as_ref().is_some_and(|p|is_building_part(p)||match building_tag_value(p,"building"){
+                Some(v)=>positive_building_tag(Some(v)),
+                None=>p.get("kind").and_then(|v|v.as_str())==Some("building"),
+            })
         };
         match json {
             GeoJson::Geometry(g) => push(g, false, geojson::JsonObject::new())?,
@@ -1422,11 +1422,23 @@ impl Scene {
             if h>r::MAX_HEIGHT_M {h=r::MAX_HEIGHT_M;stats.height_capped+=1}
             r::mercator_height(h,(item.bounds.lower()[1]+item.bounds.upper()[1])*0.5)
         };
+        use super::building_compound::{self,HeightInput,TopSource};
+        let tag_number=|item:&Item,key:&str|building_tag_value(&item.properties,key)
+            .and_then(|v|v.as_f64().filter(|x|x.is_finite()&&*x>=0.)
+              .or_else(||v.as_str().and_then(building_compound::parse_length)));
+        let building_dimensions=|item:&Item|building_compound::dimensions(HeightInput{
+            top:options.fixed_height_m.or_else(||tag_number(item,&options.height_field)),
+            levels:tag_number(item,&options.levels_field),min_height:tag_number(item,"min_height"),
+            min_level:tag_number(item,"building:min_level"),roof_height:tag_number(item,"roof:height"),
+            roof_levels:tag_number(item,"roof:levels"),fallback:options.fallback_height_m,
+            level_m:options.level_height_m,cap:r::MAX_HEIGHT_M,
+        });
+        let mut compound_work=0usize;
         let m=r::metres_per_pixel(tile.z);let mut visible:Vec<_>=self.tree.locate_in_envelope_intersecting(&AABB::from_corners([a,b],[c,d])).filter(|item|item.visible_at(style,tile.z)).collect();
         anyhow::ensure!(visible.len()<=20_000,"3D source part budget; zoom in");
         visible.sort_unstable_by_key(|i|i.order);
         let mut terrain_work=0u64;let mut asset_budget=PlacementBudget::default();
-        let ground=|p:[f64;2]|terrain.and_then(|dem|dem.sample(p[0],p[1]));
+        let ground=|p:[f64;2]|terrain.and_then(|dem|dem.sample_ground(p[0],p[1]));
         let ground_sampler=terrain.map(|_|&ground as &dyn Fn([f64;2])->Option<f64>);
         use super::oblique_terrain::Contribution;
         let asset_contribution=|dem:&super::oblique_terrain::TerrainGrid,opts:&super::scene_assets::AssetPlacement,p:[f64;2],elevation:f64|{
@@ -1440,6 +1452,34 @@ impl Scene {
             let start=mesh.triangles().len();
             let paint=style.resolved_for_properties(&item.properties,tile.z);
             let is_building=options.role==Role::Building||(options.role==Role::Auto&&(item.building||building_hint));
+            // An explicit strict DSM already represents elevated surfaces.
+            // Never build another structure, tree, or point asset on top of it.
+            if terrain.is_some_and(|d|!d.allows_grounding())&&(matches!(&item.shape,Shape::Polygon{..})&&is_building||matches!(&item.shape,Shape::Point(_))){
+                stats.terrain_skipped+=1;continue
+            }
+            let is_part=is_building_part(&item.properties);
+            // Complete coverage is proved against the whole available source
+            // envelope, not merely the currently visible tile. Never remove a
+            // parent for partial, raised-only, hidden, ambiguous or other
+            // source-layer parts. The original source feature remains intact.
+            if is_building&&!is_part&&positive_building_tag(building_tag_value(&item.properties,"building")){
+                if let Shape::Polygon{tri,..}=&item.shape{
+                    let parts:Vec<&[[f64;2]]>=self.tree.locate_in_envelope_intersecting(&item.bounds)
+                        .filter(|candidate|is_building_part(&candidate.properties)&&candidate.visible_at(style,tile.z))
+                        .filter_map(|candidate|{
+                            let Shape::Polygon{tri,..}=&candidate.shape else{return None};
+                            let paint=style.resolved_for_properties(&candidate.properties,tile.z);
+                            if paint.fill[3]<=0.&&options.color.is_none(){return None}
+                            // Malformed explicit minimum heights cannot prove
+                            // ground coverage. Missing minimum defaults to 0.
+                            if ["min_height","building:min_level"].iter().any(|key|building_tag_value(&candidate.properties,key).is_some()&&tag_number(candidate,key).is_none()){return None}
+                            let d=building_dimensions(candidate)?;
+                            if d.base_m>1e-8{return None}
+                            Some(tri.as_slice())
+                        }).take(25).collect();
+                    if building_compound::complete_parent(tri,&parts,&mut compound_work){stats.compound_parents_suppressed+=1;continue}
+                }
+            }
             // Only 3D terrain-backed camera rendering has visibility. Live
             // GLB, flat rendering and callers with no camera stay unchanged.
             let contribution=if let Some(dem)=terrain.filter(|d|d.has_visibility()){
@@ -1449,7 +1489,7 @@ impl Scene {
                         // Same source height provenance/cap as actual building
                         // emission. Temporary stats avoid counting a discarded
                         // source as a rendered feature.
-                        let h=height(item,false,&mut super::oblique_scene::SceneStats::default());
+                        let h=building_dimensions(item).map(|d|r::mercator_height(d.top_m,(y0+y1)*0.5)).unwrap_or_else(||height(item,false,&mut super::oblique_scene::SceneStats::default()));
                         dem.height_bounds(xy).map_or(Contribution::Visible,|z|dem.contribution(xy,[z[0],z[1]+h]))
                     },
                     Shape::Point(p) if options.assets.as_ref().is_some_and(|v|v.placement==Placement::Points)=>{
@@ -1467,7 +1507,11 @@ impl Scene {
                 Shape::Polygon{rings,tri} if paint.fill[3]>0.||options.color.is_some()=>{
                     let color=options.color.unwrap_or_else(||rgb(paint.fill));
                     if is_building {
-                        let h=height(item,false,stats);
+                        let Some(dim)=building_dimensions(item) else{stats.invalid_building_dimensions+=1;continue};
+                        match dim.source{TopSource::Supplied=>stats.supplied_height+=1,TopSource::Levels=>stats.inferred_levels+=1,TopSource::Estimated=>stats.estimated_height+=1}
+                        if dim.capped{stats.height_capped+=1;}
+                        let north=(item.bounds.lower()[1]+item.bounds.upper()[1])*0.5;
+                        let base=r::mercator_height(dim.base_m,north);let h=r::mercator_height(dim.top_m-dim.base_m,north);
                         if let Some(mut appearance)=options.building_appearance {
                             // Offscreen light occluders retain exact footprint,
                             // foundation, roof shape and rooftop geometry. Only
@@ -1476,8 +1520,12 @@ impl Scene {
                             if contribution==Contribution::ShadowOnly&&appearance.facade_windows{appearance.facade_windows=false;stats.shadow_only_buildings+=1;}
                             use super::building_appearance::{self,Hints};
                             let tag=|key:&str|feature_property(&item.properties,key).or_else(||item.properties.get("tags").and_then(|v|v.get(key))).and_then(|v|v.as_str());
-                            building_appearance::append(mesh,tri,rings,h,order,tile.z,appearance,Hints{building:tag("building"),roof_shape:tag("roof:shape"),roof_material:tag("roof:material"),roof_color:tag("roof:colour").or_else(||tag("roof:color")),wall_material:tag("building:material"),wall_color:tag("building:colour").or_else(||tag("building:color"))},options.color)?;
+                            let direction=building_tag_value(&item.properties,"roof:direction").and_then(|v|v.as_str().and_then(building_compound::parse_direction)
+                                .or_else(||v.as_f64().filter(|n|n.is_finite()&&(0.0..=360.).contains(n)).map(|n|n.rem_euclid(360.))));
+                            building_appearance::append_with_roof_geometry(mesh,tri,rings,h,order,tile.z,appearance,Hints{building:tag("building").or_else(||tag("building:part")),roof_shape:tag("roof:shape"),roof_material:tag("roof:material"),roof_color:tag("roof:colour").or_else(||tag("roof:color")),wall_material:tag("building:material"),wall_color:tag("building:colour").or_else(||tag("building:color"))},options.color,building_appearance::RoofGeometryHints{height_projected:dim.roof_m.map(|n|r::mercator_height(n,north)),orientation:tag("roof:orientation"),direction})?;
                         }else{mesh.building_prism(tri,rings,h,color,order)?;}
+                        if base>0.{mesh.raise_building_from(start,base,tri,color,order)?;stats.building_raised_parts+=1;}
+                        if is_part{stats.building_parts+=1;}
                         stats.buildings+=1;
                     }
                     else {for p in tri.chunks_exact(3){mesh.triangle([[p[0][0],p[0][1],0.],[p[1][0],p[1][1],0.],[p[2][0],p[2][1],0.]],color,order,false)?;}stats.surfaces+=1;}
@@ -1528,7 +1576,7 @@ impl Scene {
             }
             // Instance geometry is rigidly placed at its own DEM pivot AFTER
             // draping the source, so crowns/vehicles are never flattened twice.
-            if let Some(assets)=&options.assets {
+            if let Some(assets)=options.assets.as_ref().filter(|_|terrain.is_none_or(|d|d.allows_grounding())) {
                 match &item.shape {
                     Shape::Polygon{rings,..} if !is_building&&assets.placement==Placement::Scatter=>{
                         let [x0,y0]=item.bounds.lower();let [x1,y1]=item.bounds.upper();

@@ -42,7 +42,7 @@ impl SceneStyle {
  }
 }
 #[derive(Default,Debug,Serialize)]
-pub struct SceneStats { pub supplied_height:usize, pub inferred_levels:usize,pub estimated_height:usize,pub height_capped:usize,pub buildings:usize,pub trees:usize,pub surfaces:usize,pub roads:usize,pub road_width_tagged:usize,pub road_width_lanes:usize,pub road_width_estimated:usize,pub road_width_authored:usize,pub road_marking_segments:usize,pub terrain_skipped:usize,pub asset_instances:usize,pub visibility_culled_features:usize,pub visibility_culled_assets:usize,pub shadow_only_buildings:usize }
+pub struct SceneStats { pub supplied_height:usize, pub inferred_levels:usize,pub estimated_height:usize,pub height_capped:usize,pub buildings:usize,pub trees:usize,pub surfaces:usize,pub roads:usize,pub road_width_tagged:usize,pub road_width_lanes:usize,pub road_width_estimated:usize,pub road_width_authored:usize,pub road_marking_segments:usize,pub terrain_skipped:usize,pub asset_instances:usize,pub visibility_culled_features:usize,pub visibility_culled_assets:usize,pub shadow_only_buildings:usize,pub building_parts:usize,pub building_raised_parts:usize,pub compound_parents_suppressed:usize,pub invalid_building_dimensions:usize }
 
 #[cfg(test)]
 mod tests {
@@ -63,4 +63,21 @@ mod tests {
   assert!(serde_json::to_value(Style::default()).unwrap().get("scene3d").is_none());
   let bad=SceneStyle{fixed_height_m:Some(301.),..Default::default()};assert!(bad.validate().is_err());
  }
+ #[test]fn s3db_parts_ground_coverage_and_real_raised_volume(){
+   use crate::engine::oblique_raster::Mesh;
+   let polygon=|x:f64,y:f64,w:f64,h:f64|serde_json::json!({"type":"Polygon","coordinates":[[[x,y],[x+w,y],[x+w,y+h],[x,y+h],[x,y]]]});
+   let raw=serde_json::json!({"type":"FeatureCollection","features":[
+      {"type":"Feature","properties":{"building":"yes","height":"12"},"geometry":polygon(0.001,0.001,0.002,0.001)},
+      {"type":"Feature","properties":{"building:part":"yes","height":"15"},"geometry":polygon(0.001,0.001,0.001,0.001)},
+      {"type":"Feature","properties":{"building:part":"yes","height":"18"},"geometry":polygon(0.002,0.001,0.001,0.001)},
+      {"type":"Feature","properties":{"building:part":"yes","min_height":"10","height":"13"},"geometry":polygon(0.004,0.001,0.001,0.001)}
+   ]});
+   let scene=Scene::new(serde_json::from_value(raw).unwrap()).unwrap();let mut mesh=Mesh::default();let mut stats=SceneStats::default();
+   let style=Style{generalize:false,scene3d:Some(SceneStyle{role:Role::Auto,..Default::default()}),..Default::default()};
+   scene.append_oblique_mesh(Tile::new(16,1<<15,(1<<15)-1).unwrap(),64.,&style,false,99.,1,&mut mesh,&mut stats).unwrap();
+   assert_eq!(stats.compound_parents_suppressed,1);assert_eq!(stats.building_parts,3);assert_eq!(stats.building_raised_parts,1);
+   let raised:Vec<_>=mesh.triangles().iter().filter(|t|!t.shadow&&t.vertices.iter().all(|p|p[0]>400.)).flat_map(|t|t.vertices).collect();
+   assert!(!raised.is_empty()&&raised.iter().all(|p|p[2]>=9.999&&p[2]<=13.001));
+ }
+
 }

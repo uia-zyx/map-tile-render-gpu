@@ -49,6 +49,72 @@ static MODELS:OnceLock<Vec<Model>>=OnceLock::new();
 fn models()->&'static [Model]{MODELS.get_or_init(||[include_str!("scene_assets/oak.json"),include_str!("scene_assets/pine.json"),include_str!("scene_assets/broadleaf.json"),include_str!("scene_assets/bush.json"),include_str!("scene_assets/grass.json"),include_str!("scene_assets/grass_leaves.json"),include_str!("scene_assets/house_a.json"),include_str!("scene_assets/house_b.json"),include_str!("scene_assets/sedan.json"),include_str!("scene_assets/van.json"),include_str!("scene_assets/streetlight.json")].iter().map(|s|serde_json::from_str(s).expect("validated built-in asset registry")).collect())}
 fn model(id:&str)->&'static Model{models().iter().find(|m|m.id==id).expect("known built-in asset")}
 fn mix(mut x:u64)->u64{x^=x>>30;x=x.wrapping_mul(0xbf58476d1ce4e5b9);x^=x>>27;x=x.wrapping_mul(0x94d049bb133111eb);x^(x>>31)}
+/// Actual CC0 photographed leaf diffuse/alpha derivative. The provenance
+/// manifest pins the original provider maps and derivative SHA-256.
+pub const LEAF_ALPHA_CUTOFF:f32=0.45;
+pub fn leaf_texture_png()->&'static [u8]{include_bytes!("scene_assets/leaf_cutout.png")}
+pub fn leaf_texture()->&'static image::RgbaImage{&leaf_texture_mips()[0]}
+/// Premultiplied downsampling followed by bounded, per-atlas-cell opacity
+/// coverage normalization. Preserve transparent gaps in minified cards rather
+/// than generating opaque black fringes or losing every leaf at distance.
+pub fn leaf_texture_mips()->&'static [image::RgbaImage]{
+ static MIPS:OnceLock<Vec<image::RgbaImage>>=OnceLock::new();
+ MIPS.get_or_init(||{
+  let base=image::load_from_memory_with_format(leaf_texture_png(),image::ImageFormat::Png).expect("validated embedded CC0 leaf atlas").into_rgba8();
+  assert_eq!(base.dimensions(),(512,512));
+  let cutoff=(LEAF_ALPHA_CUTOFF*255.).ceil()as u8;
+  let coverage:Vec<f32>=(0..4).map(|k|{
+    let a=(k%2)*256;let b=(k/2)*256;
+    let mut count=0u32;for y in b..b+256{for x in a..a+256{if base.get_pixel(x,y)[3]>=cutoff{count+=1}}}
+    count as f32/(256.*256.)
+  }).collect();
+  let mut raw=base.clone();let mut chain=vec![base];
+  while raw.width()>8{
+   let n=raw.width()/2;let mut next=image::RgbaImage::new(n,n);
+   for y in 0..n{for x in 0..n{
+    let mut alpha=0u32;let mut premul=[0u32;3];
+    for dy in 0..2{for dx in 0..2{let p=raw.get_pixel(x*2+dx,y*2+dy);let a=u32::from(p[3]);alpha+=a;for c in 0..3{premul[c]+=u32::from(p[c])*a;}}}
+    next.put_pixel(x,y,image::Rgba(if alpha==0{[0;4]}else{[(premul[0]/alpha)as u8,(premul[1]/alpha)as u8,(premul[2]/alpha)as u8,((alpha+2)/4)as u8]}));
+   }}
+   raw=next.clone();
+   // Only the adjusted output is uploaded/used; next unscaled mip uses raw.
+   let half=n/2;
+   for k in 0..4{
+    let x0=(k%2)*half;let y0=(k/2)*half;
+    let mut values=Vec::with_capacity((half*half)as usize);
+    for y in y0..y0+half{for x in x0..x0+half{values.push(next.get_pixel(x,y)[3]);}}
+    values.sort_unstable_by(|a,b|b.cmp(a));let wanted=(coverage[k as usize]*values.len()as f32).round()as usize;
+    if wanted==0||wanted>values.len(){continue}
+    let boundary=values[wanted-1];if boundary==0{continue}
+    let scale=(f32::from(cutoff)/f32::from(boundary)).clamp(0.65,2.5);
+    for y in y0..y0+half{for x in x0..x0+half{let p=next.get_pixel_mut(x,y);p[3]=(f32::from(p[3])*scale).round().clamp(0.,255.)as u8;}}
+   }
+   chain.push(next);
+  }
+  chain
+ })
+}
+pub fn leaf_sample(uv:[f32;2],level:usize)->[f32;4]{
+ let mips=leaf_texture_mips();let im=&mips[level.min(mips.len()-1)];let n=im.width()as usize;
+ let x=(uv[0].clamp(0.,1.)*n as f32-0.5).clamp(0.,(n-1)as f32);let y=(uv[1].clamp(0.,1.)*n as f32-0.5).clamp(0.,(n-1)as f32);
+ let i=x.floor()as usize;let j=y.floor()as usize;let fx=x-i as f32;let fy=y-j as f32;
+ let mut pre=[0.;3];let mut alpha=0.;
+ for (u,v,w) in [(i,j,(1.-fx)*(1.-fy)),((i+1).min(n-1),j,fx*(1.-fy)),(i,(j+1).min(n-1),(1.-fx)*fy),((i+1).min(n-1),(j+1).min(n-1),fx*fy)]{
+  let p=im.get_pixel(u as u32,v as u32);let a=w*f32::from(p[3])/255.;alpha+=a;
+  for c in 0..3{pre[c]+=a*f32::from(p[c])/255.}
+ }
+ if alpha<=1e-8{[0.;4]}else{[pre[0]/alpha,pre[1]/alpha,pre[2]/alpha,alpha]}
+}
+/// Common projected UV derivative and interpolation functions for both the
+/// native color raster and secondary CPU camera/light depth passes.
+pub fn leaf_mip_for_projection(v:[[f64;2];3],uv:[[f32;2];3])->usize{
+ let [a,b,c]=v;let area=(b[0]-a[0])*(c[1]-a[1])-(b[1]-a[1])*(c[0]-a[0]);if area.abs()<1e-12{return 0}
+ let dx:[f64;2]=std::array::from_fn(|i|((f64::from(uv[1][i])-f64::from(uv[0][i]))*(c[1]-a[1])-(f64::from(uv[2][i])-f64::from(uv[0][i]))*(b[1]-a[1]))/area);
+ let dy:[f64;2]=std::array::from_fn(|i|((b[0]-a[0])*(f64::from(uv[2][i])-f64::from(uv[0][i]))-(c[0]-a[0])*(f64::from(uv[1][i])-f64::from(uv[0][i])))/area);
+ let rho=512.*dx[0].hypot(dx[1]).max(dy[0].hypot(dy[1]));
+ rho.max(1.).log2().floor().clamp(0.,6.)as usize
+}
+pub fn leaf_uv_at(uv:[[f32;2];3],w:[f64;3])->[f32;2]{std::array::from_fn(|i|(w[0]*f64::from(uv[0][i])+w[1]*f64::from(uv[1][i])+w[2]*f64::from(uv[2][i]))as f32)}
 fn cell_hash(x:i64,y:i64,seed:u32)->u64{mix((x as u64).wrapping_mul(0x9e3779b97f4a7c15)^(y as u64).rotate_left(29)^u64::from(seed))}
 fn unit(x:u64)->f64{(x>>11) as f64/(1u64<<53) as f64}
 fn in_ring(p:[f64;2],ring:&[[f64;2]])->bool{
@@ -144,7 +210,8 @@ impl PlacementBudget{
 /// vertices) avoids disconnected floating spheres and gives a coherent roof
 /// silhouette from nadir. Mild correlated lobes and species proportions are
 /// seeded per global placement; no photographic textures or real tree claims.
-fn natural_foliage(id:&str,p:[f64;2],elevation:f64,h:f64,hash:u64,detail:u8,order:u32,tint:Option<[u8;3]>,mesh:&mut Mesh)->anyhow::Result<()>{
+fn natural_foliage(id:&str,p:[f64;2],elevation:f64,h:f64,hash:u64,detail:u8,order:u32,tint:Option<[u8;3]>,mesh:&mut Mesh)->anyhow::Result<()>{natural_foliage_scaled(id,p,elevation,h,hash,detail,order,tint,mesh,1.)}
+fn natural_foliage_scaled(id:&str,p:[f64;2],elevation:f64,h:f64,hash:u64,detail:u8,order:u32,tint:Option<[u8;3]>,mesh:&mut Mesh,crown_scale:f64)->anyhow::Result<()>{
  let rand=|key:u64|unit(mix(hash^key));
  let tone=|base:[u8;3],factor:f64|{
   let c=if let Some(t)=tint{std::array::from_fn(|i|((u16::from(base[i])+u16::from(t[i]))/2)as u8)}else{base};
@@ -170,7 +237,7 @@ fn natural_foliage(id:&str,p:[f64;2],elevation:f64,h:f64,hash:u64,detail:u8,orde
  let tree=id!="bush";
  // h remains the configured model height (converted to projected metres).
  // Individual width, eccentricity and lean vary mildly, but are bounded.
- let scale=0.88+0.24*rand(0x765d);let rx=h*radius*scale;let ry=rx*(0.83+0.26*rand(0x15df));
+ let scale=0.88+0.24*rand(0x765d);let rx=h*radius*scale*crown_scale;let ry=rx*(0.83+0.26*rand(0x15df));
  let lean=[h*(rand(0x7183)-0.5)*0.16,h*(rand(0x1af4)-0.5)*0.16];
  let individual=0.85+0.25*rand(0x7b10);
  let n=if detail>=2&&tree{10}else if detail>=1{8}else{7};
@@ -208,6 +275,41 @@ fn natural_foliage(id:&str,p:[f64;2],elevation:f64,h:f64,hash:u64,detail:u8,orde
  }
  Ok(())
 }
+/// Alpha-tested cards within an irregular solid inner canopy. Horizontal
+/// and differently inclined planes stay visible from nadir and oblique views;
+/// atlas region, orientation, offset and tint depend only on placement seed.
+/// No additional world-space instances; triangles replace outer shell detail.
+fn cutout_foliage(id:&str,p:[f64;2],elevation:f64,h:f64,hash:u64,detail:u8,order:u32,tint:Option<[u8;3]>,mesh:&mut Mesh)->anyhow::Result<()>{
+ // Preserve a substantial polygon crown beneath the actual alpha texture
+ // rather than replacing crown volume with a sparse crossed billboard.
+ natural_foliage_scaled(id,p,elevation,h,hash,detail.saturating_sub(1),order,tint,mesh,0.88)?;
+ leaf_cards(id,p,elevation,h,hash,detail,if detail>=2{5}else{4},order,tint,mesh)
+}
+fn leaf_cards(id:&str,p:[f64;2],elevation:f64,h:f64,hash:u64,detail:u8,cards:u8,order:u32,tint:Option<[u8;3]>,mesh:&mut Mesh)->anyhow::Result<()>{
+ let rand=|key:u64|unit(mix(hash^key));
+ let radius=if id=="bush"{0.80}else if id=="broadleaf"{0.46}else{0.43};
+ let phase=rand(0x10ac)*std::f64::consts::TAU;
+ let light=(215.+40.*rand(0x5ba9)).round()as u8;
+ // Source leaves are olive. A restrained green-biased vertex tint
+ // preserves photographic variation without turning crowns ochre.
+ let neutral=[(f64::from(light)*0.90).round()as u8,light,(f64::from(light)*0.92).round()as u8];
+ let color=tint.map_or(neutral,|t|std::array::from_fn(|i|((u16::from(neutral[i])*3+u16::from(t[i]))/4)as u8));
+ for i in 0..cards{
+  let k=i as u64;let angle=phase+std::f64::consts::TAU*i as f64/cards as f64+0.20*(rand(0xa100+k)-0.5);
+  let (s,c)=angle.sin_cos();let pitch=if i==0{0.10}else{0.42+0.50*rand(0x20ab+k)};let (sp,cp)=pitch.sin_cos();
+  let half_w=h*radius*(1.10+0.24*rand(0x51aa+k));let z=if i==0{0.84}else{0.55+0.13*rand(0x41ab+k)};
+  let half_l=(half_w*(0.82+0.18*rand(0x61aa+k))).min(h*(1.-z)/sp.max(0.05)).min(h*(z-0.21).max(0.02)/sp.max(0.05));
+  let center=[p[0]+h*0.10*(rand(0x81ab+k)-0.5),p[1]+h*0.10*(rand(0x91ab+k)-0.5),elevation+h*z];
+  let u=[c*half_w,s*half_w,0.];let v=[-s*cp*half_l,c*cp*half_l,sp*half_l];
+  let corners=[[-1.,-1.],[1.,-1.],[1.,1.],[-1.,1.]].map(|sgn|std::array::from_fn(|j|center[j]+sgn[0]*u[j]+sgn[1]*v[j]));
+  let variant=if i==0{3}else if detail>=2{(mix(hash^k)%4)as u32}else{((mix(hash^k)%3)+1)as u32};
+  let x=(variant%2)as f32*0.5;let y=(variant/2)as f32*0.5;
+  let gutter=0.5/512.;let uv=[[x+gutter,y+0.5-gutter],[x+0.5-gutter,y+0.5-gutter],[x+0.5-gutter,y+gutter],[x+gutter,y+gutter]];
+  mesh.add_foliage(Triangle{vertices:[corners[0],corners[1],corners[2]],color,order,lit:true,shadow:false},[uv[0],uv[1],uv[2]])?;
+  mesh.add_foliage(Triangle{vertices:[corners[0],corners[2],corners[3]],color,order,lit:true,shadow:false},[uv[0],uv[2],uv[3]])?;
+ }
+ Ok(())
+}
 fn emit(opts:&AssetPlacement,p:[f64;2],z:u8,order:u32,hash:u64,tint:Option<[u8;3]>,mesh:&mut Mesh,scatter:bool,elevation:f64,terrain:bool,heading:Option<f64>)->anyhow::Result<()>{
  let model=model(opts.asset.model(hash));
  let variant=if opts.asset.vegetation(){0.78+unit(mix(hash^0x542a))*0.44}else{1.};
@@ -224,7 +326,19 @@ fn emit(opts:&AssetPlacement,p:[f64;2],z:u8,order:u32,hash:u64,tint:Option<[u8;3
   // zoom. Keep exact mapped-tree high LOD and restore full crowns on closer
   // zooms; low shrubs are small enough to use the medium shell everywhere.
   let detail=if !full{0}else if scatter&&z==opts.detail_zoom{1}else{2};
-  natural_foliage(&model.id,p,elevation,h,hash,detail,order,tint,mesh)?;
+  // Actual broadleaf photo cards only once large enough to resolve at the
+  // selected zoom. Pine remains its solid needle-shaped LOD, not broadleaf.
+  let resolved_leaf=z>=18&&z>=opts.detail_zoom&&h/r::metres_per_pixel(z)>=6.&&matches!(model.id.as_str(),"oak"|"broadleaf"|"bush");
+  if resolved_leaf&&detail>=1{
+   cutout_foliage(&model.id,p,elevation,h,hash,detail,order,tint,mesh)?;
+  }else if resolved_leaf&&scatter&&opts.asset.tree(){
+   // Tight forest spacing deliberately keeps the complete solid polygon
+   // crown. Add only two real upper cards (4 triangles); no extra instance
+   // or growth in core geometry/shadow bounds. At lower zoom or before the
+   // configured detail threshold, this still falls back to pure solid LOD.
+   natural_foliage(&model.id,p,elevation,h,hash,0,order,tint,mesh)?;
+   leaf_cards(&model.id,p,elevation,h,hash,1,2,order,tint,mesh)?;
+  }else{natural_foliage(&model.id,p,elevation,h,hash,detail,order,tint,mesh)?;}
  }else if full{
   for f in &model.faces{let v=[coord(model.vertices[f[0] as usize]),coord(model.vertices[f[1] as usize]),coord(model.vertices[f[2] as usize])];mesh.triangle(v,col(model.colors[f[3] as usize]),order,true)?;}
  }else{
@@ -286,6 +400,39 @@ mod tests{
   assert!(ground_mesh.triangles().iter().all(|t|!t.shadow&&t.vertices.iter().all(|v|v[2]>0.)));
  }
 
+ #[test]fn actual_cc0_leaf_cards_have_alpha_holes_and_solid_far_lod(){
+  let mips=leaf_texture_mips();assert_eq!(mips[0].dimensions(),(512,512));assert_eq!(mips.last().unwrap().dimensions(),(8,8));
+  assert!(mips[0].pixels().any(|v|v[3]==0));assert!(mips[0].pixels().any(|v|v[3]==255&&v[1]>40));
+  for im in mips.iter().take(6){assert!(im.pixels().any(|v|v[3]<100));assert!(im.pixels().any(|v|v[3]>160));}
+  let opts=AssetPlacement{asset:Asset::Oak,placement:Placement::Points,min_zoom:15,detail_zoom:18,..Default::default()};
+  let mut near=Mesh::default();let mut far=Mesh::default();let mut budget=PlacementBudget::default();
+  let sample=|_|Some(42.);
+  budget.point_grounded(&opts,[3.,5.],18,1,None,&mut near,Some(&sample)).unwrap();
+  budget.point_grounded(&opts,[3.,5.],17,1,None,&mut far,Some(&sample)).unwrap();
+  assert_eq!(near.triangles().iter().enumerate().filter(|(i,_)|near.foliage_uv(*i).is_some()).count(),10);
+  assert_eq!(near.triangles().len(),50);assert!(near.triangles().len()<70);
+  assert!((0..far.triangles().len()).all(|i|far.foliage_uv(i).is_none()));
+  assert!(near.triangles().iter().any(|t|t.vertices.iter().any(|p|p[2]==42.)));
+  let max=near.triangles().iter().flat_map(|t|t.vertices).map(|p|p[2]).fold(f64::NEG_INFINITY,f64::max);
+  assert!(max<=42.+opts.height_m*1.23);
+ }
+ #[test]fn dense_scatter_keeps_complete_polygon_and_two_cards_only_at_detail_zoom(){
+  let opts=AssetPlacement{asset:Asset::Oak,placement:Placement::Scatter,spacing_m:5.,height_m:8.,seed:15,min_zoom:15,detail_zoom:18};
+  let bounds=[0.,0.,30.,30.];let rings=vec![vec![[0.,0.],[30.,0.],[30.,30.],[0.,30.]]];let sample=|_|Some(42.);
+  let mut near=Mesh::default();let mut b=PlacementBudget::default();
+  let n=b.scatter_grounded(&opts,&rings,bounds,bounds,18,1,None,&mut near,Some(&sample)).unwrap();assert!(n>0);
+  assert_eq!(near.triangles().len(),26*n);
+  assert_eq!((0..near.triangles().len()).filter(|&i|near.foliage_uv(i).is_some()).count(),4*n);
+  assert_eq!(near.triangles().iter().filter(|t|t.vertices.iter().any(|v|v[2]==42.)).count(),8*n);
+  let far_bounds=[0.,0.,100.,100.];let far_rings=vec![vec![[0.,0.],[100.,0.],[100.,100.],[0.,100.]]];
+  for z in [15,16,17]{let mut far=Mesh::default();let mut b=PlacementBudget::default();let count=b.scatter_grounded(&opts,&far_rings,far_bounds,far_bounds,z,1,None,&mut far,Some(&sample)).unwrap();
+   assert!(count>0);assert_eq!((0..far.triangles().len()).filter(|&i|far.foliage_uv(i).is_some()).count(),0);
+   assert_eq!(far.triangles().len(),22*count);
+  }
+  let mut delayed=Mesh::default();let mut b=PlacementBudget::default();let opts=AssetPlacement{detail_zoom:20,..opts};
+  b.scatter_grounded(&opts,&rings,bounds,bounds,18,1,None,&mut delayed,Some(&sample)).unwrap();
+  assert!((0..delayed.triangles().len()).all(|i|delayed.foliage_uv(i).is_none()));
+ }
  #[test]fn natural_crown_closed_varied_and_lower_triangle_cost(){
   use std::collections::{BTreeMap,BTreeSet};
   let mut m=Mesh::default();natural_foliage("oak",[0.,0.],42.,10.,37,2,1,None,&mut m).unwrap();
@@ -309,7 +456,7 @@ mod tests{
   let l=left.scatter(&opts,&rings,[0.,0.,47.,100.],b,18,1,None,&mut lm).unwrap();
   let r=right.scatter(&opts,&rings,[47.,0.,100.,100.],b,18,1,None,&mut rm).unwrap();
   assert_eq!(l+r,n);assert!(left.seen.is_disjoint(&right.seen));assert_eq!(a.seen,left.seen.union(&right.seen).copied().collect());
-  let signature=|m:&Mesh|{let mut out=m.triangles().iter().map(|t|(t.vertices.map(|p|p.map(f64::to_bits)),t.color,t.shadow)).collect::<Vec<_>>();out.sort();out};
+  let signature=|m:&Mesh|{let mut out=m.triangles().iter().enumerate().map(|(i,t)|(t.vertices.map(|p|p.map(f64::to_bits)),t.color,t.shadow,m.foliage_uv(i).map(|uv|uv.map(|p|p.map(f32::to_bits))))).collect::<Vec<_>>();out.sort();out};
   let mut split=signature(&lm);split.extend(signature(&rm));split.sort();assert_eq!(signature(&mesh),split);
  }
  #[test]fn medium_scatter_crown_reduces_faces_without_moving_tree(){

@@ -3,7 +3,7 @@ import tempfile
 import unittest
 from pathlib import Path
 import struct,zlib
-from regional_sources import (pbf_header_bounds,dem_tiles,bbox_intersection,pbf_url,acquire,sha)
+from regional_sources import (pbf_header_bounds,dem_tiles,bbox_intersection,pbf_url,acquire,sha,building_part_osm_config)
 
 def vi(n):
     out=bytearray()
@@ -34,6 +34,10 @@ class RegionalSources(unittest.TestCase):
     self.assertEqual(pbf_url('https://download.geofabrik.de/europe/monaco-latest.osm.pbf'),'https://download.geofabrik.de/europe/monaco-latest.osm.pbf')
     for u in ['http://download.geofabrik.de/monaco.osm.pbf','https://download.geofabrik.de@localhost/a.osm.pbf','https://localhost/a.osm.pbf','https://download.geofabrik.de/a.osm.pbf?key=secret']:
         self.assertRaises(ValueError,pbf_url,u)
+ def test_building_part_osm_config(self):
+    stock='[general]\nclosed_ways_are_polygons=building,natural\n[points]\nattributes=name\n'
+    custom=building_part_osm_config(stock);self.assertEqual(custom,'[general]\nclosed_ways_are_polygons=building,natural,building:part\n[points]\nattributes=name\n');self.assertEqual(building_part_osm_config(custom),custom)
+    self.assertRaises(ValueError,building_part_osm_config,'missing')
  def test_cache_integrity(self):
     with tempfile.TemporaryDirectory() as d:
         root=Path(d);src=root/'local';dst=root/'cache';src.write_bytes(b'actual fixture bytes');ledger={}

@@ -30,3 +30,6 @@ pub mod scene_assets;
 pub mod building_appearance;
 
 pub mod oblique_road;
+pub mod building_material;
+
+pub mod building_compound;

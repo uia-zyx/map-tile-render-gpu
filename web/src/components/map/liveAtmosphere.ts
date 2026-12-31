@@ -77,7 +77,7 @@ export class LiveAtmosphere{
   if(season!=='summer'&&!this.colors.size){
    // Share decoded original colors by attribute identity; bounded 12MB
    // backup avoids leaks and repeated copies on weather slider changes.
-   this.root.traverse(o=>{if(!(o instanceof THREE.Mesh))return;const mats=Array.isArray(o.material)?o.material:[o.material];if(mats.some(m=>m instanceof THREE.MeshStandardMaterial&&m.map))return;const a=o.geometry.getAttribute('color');if(!a||a.itemSize<3||this.colors.has(a)||this.colorFloats+a.count*3>MAX_COLOR_FLOATS)return;
+   this.root.traverse(o=>{if(!(o instanceof THREE.Mesh))return;const mats=Array.isArray(o.material)?o.material:[o.material];if(mats.some(m=>m instanceof THREE.MeshStandardMaterial&&m.map&&m.userData.rustmapLeafCutout!==true))return;const a=o.geometry.getAttribute('color');if(!a||a.itemSize<3||this.colors.has(a)||this.colorFloats+a.count*3>MAX_COLOR_FLOATS)return;
     const c=new Float32Array(a.count*3);for(let i=0;i<a.count;i++){c[i*3]=a.getX(i);c[i*3+1]=a.getY(i);c[i*3+2]=a.getZ(i);}this.colors.set(a,c);this.colorFloats+=c.length;
    });
   }
