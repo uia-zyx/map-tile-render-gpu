@@ -39,7 +39,13 @@ pub struct Export {pub glb:Vec<u8>,pub tileset:Value,pub triangles:usize}
 pub fn export(mesh:&Mesh,bounds:[f64;4],content_uri:&str)->Result<Export>{
  if bounds.iter().any(|v|!v.is_finite())||bounds[0]>=bounds[2]||bounds[1]>=bounds[3]||(bounds[2]-bounds[0])>50_000.||(bounds[3]-bounds[1])>50_000.{bail!("invalid or oversized live 3D region")}
  let frame=Frame::new(bounds);let mut pos=Vec::new();let mut norms=Vec::new();let mut colors=Vec::new();let(mut lo,mut hi)=([f64::INFINITY;3],[f64::NEG_INFINITY;3]);
- for t in mesh.triangles().iter().filter(|t|!t.shadow){let p=clip(t.vertices,bounds);for i in 1..p.len().saturating_sub(1){let v=[frame.point(p[0]),frame.point(p[i]),frame.point(p[i+1])];let Some(n)=normal(v)else{continue};
+ for t in mesh.triangles().iter().filter(|t|!t.shadow){let p=clip(t.vertices,bounds);for i in 1..p.len().saturating_sub(1){let mut v=[frame.point(p[0]),frame.point(p[i]),frame.point(p[i+1])];
+  // Match renderer layering for coplanar, unlit cartographic fills and road
+  // strips. Offset only those display surfaces (max 2.56 m for 128 layers);
+  // lit building/terrain geometry retains its measured height. A tiny offset
+  // avoids depth ambiguity in standards-compliant 3D Tiles clients.
+  if !t.lit{for q in &mut v{q[1]+=f64::from(t.order.min(128))*0.02;}}
+  let Some(n)=normal(v)else{continue};
   if pos.len()/12+3>MAX_VERTICES{bail!("live 3D vertex budget exceeded; zoom in")}
   for xyz in v{for j in 0..3{let f=xyz[j] as f32;lo[j]=lo[j].min(f as f64);hi[j]=hi[j].max(f as f64);pos.extend(f.to_le_bytes());norms.extend((n[j]as f32).to_le_bytes());colors.extend(linear(t.color[j]).to_le_bytes());}}
  }}

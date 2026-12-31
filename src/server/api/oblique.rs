@@ -183,10 +183,10 @@ pub(super) async fn live(State(app):State<Shared>,AxPath((z,x,y,file)):AxPath<(u
  // No GLB cache is written until a revision-aware cache is introduced; bind
  // the standard tileset to exact content so a changed source cannot silently
  // produce geometry under stale bounds. Clients may access fresh GLBs directly.
- use sha2::{Digest,Sha256};let hash=format!("{:x}",Sha256::digest(&result.glb));
+ use sha2::{Digest,Sha256};let hash=Sha256::digest(&result.glb).iter().map(|b|format!("{b:02x}")).collect::<String>();
  if p.mesh_revision.as_ref().is_some_and(|v|v!=&hash){return Err(ApiError(StatusCode::CONFLICT,"3D mesh revised; reload tileset".into()))}
  if file=="tileset.json"{if let Some(original)=result.tileset["root"]["content"]["uri"].as_str(){result.tileset["root"]["content"]["uri"]=serde_json::Value::String(format!("{original}&mesh_revision={hash}"));}}
- let (mime,bytes)=if file=="model.glb"{("model/gltf-binary",result.glb)}else{("application/json",serde_json::to_vec(&result.tileset).map_err(fail)?)};
+ let (mime,bytes)=if file=="model.glb"{("model/gltf-binary",result.glb)}else{("application/json",serde_json::to_vec(&result.tileset).map_err(|e|fail(e.into()))?)};
  Ok(([(header::CONTENT_TYPE,mime),(header::CACHE_CONTROL,"no-store")],bytes).into_response())
 }
 fn percent_encode_layers(s:&str)->String{let mut o=String::new();for b in s.bytes(){if b.is_ascii_alphanumeric()||b"-_.~".contains(&b){o.push(b as char)}else{o.push_str(&format!("%{b:02X}"))}}o}
