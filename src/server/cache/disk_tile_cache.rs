@@ -51,14 +51,16 @@ fn part(h: &mut Sha256, data: &[u8]) {
 }
 fn digest_file(path: &Path) -> Result<String> {
     let mut file = File::open(path)?;
-    let mut hash = Sha256::new();
+    // Preserve exact cache identity while avoiding unoptimized SHA-256 startup
+    // costs for hundreds of MiB debug executables. ring is already used by rustls.
+    let mut hash = ring::digest::Context::new(&ring::digest::SHA256);
     let mut buf = [0; 65536];
     loop {
         let n = file.read(&mut buf)?;
         if n == 0 { break; }
         hash.update(&buf[..n]);
     }
-    Ok(hex(&hash.finalize()))
+    Ok(hex(hash.finish().as_ref()))
 }
 fn hex64(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
@@ -477,6 +479,16 @@ impl Binding {
 mod tests{
     use super::*;
     use map_tile_render_gpu::tile::Tile;
+    #[test]
+    fn streaming_file_fingerprint_matches_previous_sha256(){
+        let dir=tempfile::tempdir().unwrap();
+        let path=dir.path().join("file");
+        for size in [0,1,55,64,65535,65536,65537,2*65536+137]{
+            let data:Vec<u8>=(0..size).map(|i| (i%251) as u8).collect();
+            fs::write(&path,&data).unwrap();
+            assert_eq!(digest_file(&path).unwrap(),hash(&data));
+        }
+    }
     fn key(x:u32)->Key{
         Key::Composite{tile:Tile::new(4,x,1).unwrap(),gpu:false,layers:vec![0,1],priorities:vec![0,1],buffer_bits:4f64.to_bits(),source_stamp:None}
     }

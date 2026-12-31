@@ -50,6 +50,8 @@ serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
 md-5 = "0.11.0"
 sha2 = "0.11.3"
+# Existing rustls transitive implementation; native optimized streaming SHA-256 for large files.
+ring = "0.17.14"
 sqlparser = "=0.59.0"
 roxmltree = "0.20"
 resvg = { version = "0.45.1", default-features = false }

@@ -1985,6 +1985,7 @@ dependencies = [
  "lru",
  "md-5",
  "reqwest",
+ "ring",
  "resvg",
  "roxmltree",
  "rstar",
