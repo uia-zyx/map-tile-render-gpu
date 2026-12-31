@@ -239,7 +239,7 @@ pub fn init() -> anyhow::Result<()> {
     };
     // Geocoder query parameters are private. Disable dependency wire tracing
     // (including overrides in RUST_LOG) whenever address search is configured.
-    let filter=if std::env::var("MAP_NOMINATIM_ENDPOINT").is_ok_and(|s|!s.trim().is_empty()) {
+    let filter=if ["MAP_NOMINATIM_ENDPOINT","MAP_PHOTON_ENDPOINT"].iter().any(|key|std::env::var(key).is_ok_and(|s|!s.trim().is_empty()))||["MAP_NOMINATIM_PUBLIC","MAP_PHOTON_PUBLIC"].iter().any(|key|std::env::var(key).is_ok_and(|v|v=="1")) {
         // A more specific operator RUST_LOG target could override a broad
         // dependency filter; use the bounded application log level instead.
         EnvFilter::try_new(format!("off,map_tile_render_gpu={level},map_observability={level}"))?

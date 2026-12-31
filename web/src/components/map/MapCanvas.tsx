@@ -1,3 +1,4 @@
+import {MapAttribution} from "./MapAttribution";
 import {StudioToolbarGroup} from "../layout/StudioGlassControls";
 import {useTranslation,translateIssue} from "../../i18n";
 import {PlaceSearch,type Place} from "./PlaceSearch";
@@ -298,7 +299,7 @@ export const MapCanvas=forwardRef<MapApi,Props>(function MapCanvas(props,ref){
   {noLayers&&!props.selecting&&!vectorPlan?.reason&&<div className="map-empty"><Layers3 size={27}/><strong>{props.loading?t("Загрузка каталога"):props.error?t("Каталог недоступен"):t("На этом масштабе нет видимых слоёв")}</strong><span>{(props.error?t(props.error):"")||t("Включите слои или измените масштаб.")}</span></div>}
   {props.aggregate&&props.aggregateStyle&&<div className="maplibre-state" role={vectorStatus==='error'?'alert':'status'} data-vector-state={vectorStatus}>{vectorStatus==='error'?<><strong>{t("Не удалось отрисовать PBF.")}</strong><small>{t(vectorDetail)}</small><button className="secondary" onClick={props.onRaster}>{t("Вернуться к серверному PNG")}</button></>:vectorStatus==='ready'?'MapLibre GL · PBF':t("Загружаем PBF…")}</div>}
   {initializationError&&<div className="map-empty" role="alert"><strong>MapLibre GL</strong><span>WebGL 2</span></div>}
-  {props.attribution&&<div className="map-attribution" aria-label={t("Источники карты")}>{props.attribution.includes('OpenStreetMap')&&props.attribution.includes('Copernicus')?<details><summary>© OpenStreetMap contributors · Copernicus DEM</summary><div>{props.attribution}</div></details>:props.attribution}</div>}
+  {props.attribution&&<MapAttribution attribution={props.attribution}/>}
   <div className="map-coords" id="coords">{Math.abs(coords[1]).toFixed(5)}° {coords[1]<0?t("ю.ш."):t("с.ш.")} · {Math.abs(coords[0]).toFixed(5)}° {coords[0]<0?t("з.д."):t("в.д.")}</div>
  </section>;
 });

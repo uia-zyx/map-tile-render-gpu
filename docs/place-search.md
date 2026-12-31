@@ -47,3 +47,16 @@ Manual end-user searches only; at most 1 outbound request per second **for the e
 Set `MAP_NOMINATIM_ENDPOINT=https://geocoder.example.invalid/search` to your own or authorized Nominatim-compatible endpoint. Recreate the renderer. HTTP is allowed only for explicitly configured private/loopback addresses; Docker loopback is the container itself. Remote providers require HTTPS. On Windows Docker Desktop use `http://host.docker.internal:8081/search` with the actual port for your own host service; use the service name on the same Compose network. DNS is pinned at startup. Redirects, browser-selected destinations, proxies and link-local metadata are prohibited. Custom mode keeps a 256-entry one-hour result cache and one outbound request per second per process.
 
 Only the submitted text and UI language are shared; **do not enter personal or confidential data**, as providers may retain it. Studio does not log query text. Up to 8 results, 128 KiB response, 8-second timeout. Maps remain available independently. [Nominatim Search API](https://nominatim.org/release-docs/latest/api/Search/).
+
+## Photon (альтернативный API)
+
+В Settings → «Поиск адресов и мест» можно выбрать Nominatim или Photon; выбор не меняет проект и не отправляет запрос автоматически. Оператор задаёт разрешённые endpoints на сервере.
+
+В локальном example готов выбранный интернет-сервис Photon demo: `MAP_PHOTON_PUBLIC=1`, `MAP_PHOTON_ENDPOINT=`. Это только для редких ручных запросов, без ключа, без гарантии доступности. [Условия демо Photon](https://github.com/komoot/photon#demo-server). Ограничение RustMap: до 10 новых запросов за 24 часа на общее локальное хранилище, интервал 60 секунд, ответы в памяти до 24 часов. Счётчик и время сохраняются без текста запросов в файле блокировки. Для обычного production Compose демонстрационный сервис выключен; для частого поиска используйте свой/авторизованный API:
+
+```dotenv
+MAP_PHOTON_PUBLIC=0
+MAP_PHOTON_ENDPOINT=http://photon:2322/api/
+```
+
+Пересоздайте контейнер рендера после изменения настроек. Сервис не выполняет запросы или fallback при открытии карты; только ручная отправка выбранному провайдеру. Nominatim public по-прежнему требует явного согласия оператора с его политикой.

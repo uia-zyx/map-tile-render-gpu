@@ -521,3 +521,8 @@
  .map-top .map-chip{max-width:100%;font-size:10px;padding:5px 6px;gap:4px;flex-wrap:wrap;justify-content:center}
  .map-output-switch~.maplibre-panel .maplibre-state:not([data-vector-state=ready]),.tegola-map-preparation{top:126px;left:58px;max-width:calc(100% - 116px)}
 }
+/* Compact source credits remain visible and clickable; no full license banner. */
+.map-attribution{right:auto;width:max-content;max-width:calc(100% - 16px);pointer-events:auto}
+.map-attribution a{color:inherit;text-decoration:underline;text-underline-offset:2px}
+
+.map-credit-detail{display:inline-block;margin-left:6px;vertical-align:middle}.map-credit-detail[open]{display:block;margin-left:0}

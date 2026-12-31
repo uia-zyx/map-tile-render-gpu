@@ -329,7 +329,7 @@ remain separate work; this cache does not invent elevation from RGB imagery.
 
 ### Поиск адресов на карте
 
-Опциональный ручной поиск по месту через собственный либо авторизованный Nominatim-совместимый сервис; открытый OSMF Nominatim выключен по умолчанию и допускается только после явного локального решения оператора и чтения [правил](https://operations.osmfoundation.org/policies/nominatim/). [Настройка и ограничения](docs/place-search.md).
+Ручной поиск адресов и мест: Nominatim или Photon, выбор в настройках. Локальный example содержит ограниченный [Photon demo](https://github.com/komoot/photon#demo-server) для редких запросов; для интенсивного поиска подключите собственный API. Открытый OSMF Nominatim выключен по умолчанию и допускается только после явного локального решения оператора и чтения [правил](https://operations.osmfoundation.org/policies/nominatim/). [Настройка и ограничения](docs/place-search.md).
 
 ## HTTPS / SSL
 

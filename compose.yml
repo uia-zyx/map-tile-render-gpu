@@ -111,6 +111,8 @@ x-renderer-common: &renderer-common
     MAP_PATTERNS_DIR: /app/store/symbols
     MAP_NOMINATIM_ENDPOINT: "${MAP_NOMINATIM_ENDPOINT:-}"
     MAP_NOMINATIM_PUBLIC: "${MAP_NOMINATIM_PUBLIC:-0}"
+    MAP_PHOTON_ENDPOINT: "${MAP_PHOTON_ENDPOINT:-}"
+    MAP_PHOTON_PUBLIC: "${MAP_PHOTON_PUBLIC:-0}"
     MAP_AI_ENABLE: "${MAP_AI_ENABLE:-auto}"
     MAP_AI_BASE_URL: "${MAP_AI_BASE_URL:-https://api.openai.com/v1}"
     MAP_AI_MODEL: "${MAP_AI_MODEL:-}"
