@@ -4,6 +4,8 @@ from pathlib import Path
 from datetime import datetime,timezone
 from PIL import Image
 base,source,provenance_file,out=sys.argv[1:5]
+from regional_export_scope import regional_export_scope
+base,regional_gate=regional_export_scope(base,source)
 out=Path(out);out.mkdir(parents=True,exist_ok=True)
 prov=json.load(open(provenance_file))
 def call(path,body=None,timeout=60):
@@ -70,3 +72,6 @@ for template in templates:
         im.thumbnail((1600,1600),Image.Resampling.LANCZOS);im.save(out/(name+"-preview.png"))
         (out/(name+".json")).write_text(json.dumps(m,ensure_ascii=False,indent=2))
     print("ACTUAL civil marginalia",name,size,"bytes",round(time.monotonic()-t,1),"seconds; convergence",o["convergence_deg"],"magnetic",mag.get("declination_deg"),"uncertainty",mag.get("uncertainty_deg"),"PBF header",actual["replication_timestamp"],"text boxes",len(boxes),flush=True)
+
+if regional_gate is not None:
+    regional_gate.verify_no_direct()

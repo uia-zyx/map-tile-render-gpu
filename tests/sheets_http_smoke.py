@@ -3,6 +3,8 @@ import json, math, sys, urllib.request, urllib.error, shutil, time, os, itertool
 from pathlib import Path
 from PIL import Image
 base,source,out=sys.argv[1:4]; out=Path(out);out.mkdir(parents=True,exist_ok=True)
+from regional_export_scope import regional_export_scope
+base,regional_gate=regional_export_scope(base,source)
 Image.MAX_IMAGE_PIXELS=120_000_000  # server cap 100M
 def query(path, body=None, timeout=30):
     r=urllib.request.Request(base+path,data=None if body is None else json.dumps(body).encode(),headers={"Content-Type":"application/json"})
@@ -87,3 +89,6 @@ for invalid in (dict(template="american",scale=12345,pixels=10000),dict(template
     try:obj("/exports/sheets/plan",dict(center=center,dpi=96,layers=layers,renderer="cpu",**invalid))
     except urllib.error.HTTPError as e:assert e.code==400
     else:raise AssertionError("invalid sheet plan accepted")
+
+if regional_gate is not None:
+    regional_gate.verify_no_direct()

@@ -4,6 +4,8 @@ from pathlib import Path
 from PIL import Image,ImageChops
 Image.MAX_IMAGE_PIXELS=120_000_000
 base,source,out=sys.argv[1:4]; out=Path(out);out.mkdir(parents=True,exist_ok=True)
+from regional_export_scope import regional_export_scope
+base,regional_gate=regional_export_scope(base,source)
 def obj(path,body=None):
     req=urllib.request.Request(base+path,data=None if body is None else json.dumps(body).encode(),headers={"Content-Type":"application/json"})
     with urllib.request.urlopen(req,timeout=60) as r:return json.load(r)
@@ -102,3 +104,6 @@ for bad in (dict(params("1.3.0","EPSG:4326",bb,256,256,ids)),params("1.3.0","EPS
     try:get(bad)
     except urllib.error.HTTPError as e:assert e.code==400 and b"ServiceException" in e.read()
     else:raise AssertionError("invalid WMS accepted")
+
+if regional_gate is not None:
+    regional_gate.verify_no_direct()

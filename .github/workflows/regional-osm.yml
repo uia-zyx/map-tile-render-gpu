@@ -16,6 +16,8 @@ on:
       - 'tools/tegola-ipc/**'
       - 'src/server/api/sheet_layout.py'
       - 'tests/sheets_http_smoke.py'
+      - 'tests/regional_export_scope.py'
+      - 'tests/test_regional_export_scope.py'
       - 'tests/collar_http_smoke.py'
       - 'tests/large_wms_http_smoke.py'
       - 'src/server/api/wms.rs'
@@ -38,6 +40,8 @@ jobs:
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends osmium-tool python3-pil
+      - name: Verify regional atlas fixture scope and idempotent project reuse
+        run: /usr/bin/python3 -m unittest discover -s ../tests -p test_regional_export_scope.py -v
       - name: Acquire and verify actual public Tula snapshot
         run: |
           set -euo pipefail
