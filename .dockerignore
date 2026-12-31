@@ -23,9 +23,26 @@ examples/*
 !examples/tests/
 examples/tests/*
 !examples/tests/geometry_preparation_profile.rs
-tests/fixtures/
 
 # Local-only certificate exports / operator PEM keys are never image input.
 **/rustmap-local-root.crt
 **/*.key
 **/*.pem
+
+# Local Python tooling outputs are never Docker build inputs.
+**/.venv
+**/.venv-bench
+**/.pytest_cache
+**/.mypy_cache
+**/.ruff_cache
+**/*.pyc
+**/*.pyo
+
+# Review/CI assets remain in Git but are not consumed by the renderer build.
+# The importer has its own separate, allowlisted examples build context.
+.github
+docs
+tests
+web/tests
+tools/postgis_import_bench
+tools/source_store_bench

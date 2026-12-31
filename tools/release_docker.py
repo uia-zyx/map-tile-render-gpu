@@ -47,9 +47,9 @@ ROOT_PATHS = (
 )
 IMPORT_PATHS = tuple("examples/" + name for name in (
     ".dockerignore", "import/Dockerfile", "import/import.py", "import/regional_data.py",
-    "import/resource-profile.sh", "import/flex.lua", "import/empty-query.sql", "import/config.json",
+    "import/resource-profile.sh", "import/osmium_thematic.py", "import/empty-query.sql", "import/config.json",
     "import/paper-background.geojson", "import/relief-colors.txt", "tests/test_regional_data.py",
-    "tests/test_import_auto.py",
+    "tests/test_import_auto.py", "tests/test_osmium_thematic.py",
 ))
 REVIEWED_EXACT_SHADER = "src/engine/oblique_pbr.wgsl"
 REVIEWED_PBR_MAPS = {

@@ -4,14 +4,13 @@ Spatial home-cell partitions retain complete original WKB; no cell clipping or d
 from __future__ import annotations
 import argparse, collections, hashlib, json, math, os, re, secrets, shutil, struct, subprocess, sys
 from pathlib import Path
-import urllib.parse, urllib.request, zlib
+import urllib.parse, urllib.request, signal
 import pyarrow as pa
 import pyarrow.parquet as pq
 
 HERE=Path(__file__).resolve().parent
-VERSION="osm-storage-v1"
-FAMILY=("point","line","polygon","relation")
-PARQUET_TYPES={"point":["Point","MultiPoint"],"line":["LineString","MultiLineString"],"polygon":["Polygon","MultiPolygon"],"relation":[]}
+VERSION="osm-storage-osmium-v2"
+FAMILY=("point","line","polygon","relation","quarantine")
 def canonical(x):return json.dumps(x,ensure_ascii=False,sort_keys=True,separators=(",",":"),allow_nan=False)
 def digest(path):
     h=hashlib.sha256()
@@ -156,75 +155,57 @@ def create_config(rev,store,stage,bbox,db=None):
     (stage/"style").mkdir();(stage/"vector").mkdir();(stage/"raster").mkdir()
     shutil.copyfile(HERE.parent/"paper-background.geojson",stage/"vector"/"paper-background.geojson")
     write_json(stage/"style"/"config.json",draft);write_json(stage/"dem-registry.json",[])
-def protobuf_fields(data):
-    """Bounded PBF header reader (protobuf wire types from OSM BlobHeader/Blob/HeaderBlock)."""
-    def v(i):
-        n=0
-        for shift in range(0,70,7):
-            if i>=len(data):raise ValueError("truncated protobuf header")
-            b=data[i];i+=1;n|=(b&127)<<shift
-            if b<128:return n,i
-        raise ValueError("overlong protobuf varint")
-    i=0
-    while i<len(data):
-        key,i=v(i);field=key>>3;wire=key&7
-        if not field:raise ValueError("invalid protobuf field")
-        if wire==0:value,i=v(i)
-        elif wire==2:
-            n,i=v(i)
-            if n>len(data)-i:raise ValueError("truncated protobuf field")
-            value=data[i:i+n];i+=n
-        elif wire in (1,5):
-            n=8 if wire==1 else 4
-            if n>len(data)-i:raise ValueError("truncated protobuf field")
-            value=data[i:i+n];i+=n
-        else:raise ValueError("unsupported PBF header wire type")
-        yield field,value
-def validate_header(src):
-    with src.open("rb") as f:
-        n=int.from_bytes(f.read(4),"big")
-        if not 0<n<=64*1024:raise ValueError("invalid PBF BlobHeader")
-        header=dict(protobuf_fields(f.read(n)))
-        if header.get(1)!=b"OSMHeader" or not 0<header.get(3,0)<=32*1024*1024:raise ValueError("invalid OSMHeader")
-        blob=dict(protobuf_fields(f.read(header[3])))
-        if 1 in blob:
-            raw=blob[1]
-        elif 3 in blob:
-            size=blob.get(2,0)
-            if not 0<size<=32*1024*1024:raise ValueError("invalid PBF raw header size")
-            decomp=zlib.decompressobj();raw=decomp.decompress(blob[3],size+1)
-            if len(raw)!=size or not decomp.eof:raise ValueError("invalid compressed PBF header")
-        else:raise ValueError("unsupported OSMHeader compression")
-        features={v for k,v in protobuf_fields(raw) if k==4}
-        if b"OsmSchema-V0.6" not in features or not features<={b"OsmSchema-V0.6",b"DenseNodes"}:
-            raise ValueError("current non-history OSM PBF required")
 def main():
     p=argparse.ArgumentParser(description=__doc__);p.add_argument("--pbf",type=Path,required=True);p.add_argument("--root",type=Path,required=True)
     p.add_argument("--storage",choices=("geoparquet","clickhouse"),required=True);p.add_argument("--partition-zoom",type=int,default=8,choices=range(13));p.add_argument("--sha256");p.add_argument("--max-gib",type=int,default=1024)
-    p.add_argument("--gdal-python",default="/usr/bin/python3");a=p.parse_args()
+    p.add_argument("--gdal-python",default="/usr/bin/python3",help="system Python for standard WKB validation only")
+    p.add_argument("--osmium",default="osmium",help="pinned Osmium Tool 1.18.0 executable")
+    p.add_argument("--error-policy",choices=("report","fail"),default=os.environ.get("OSM_OSMIUM_ERROR_POLICY","report"))
+    p.add_argument("--cache-mb",type=int,default=int(os.environ.get("OSM_ALT_OSMIUM_CACHE_MB","1024")))
+    p.add_argument("--max-flat-gib",type=int,default=int(os.environ.get("OSM_MAX_FLAT_NODES_GIB","256")))
+    p.add_argument("--job-timeout-secs",type=int,default=int(os.environ.get("OSM_JOB_TIMEOUT_SECS","10800")))
+    p.add_argument("--inspect-timeout-secs",type=int,default=int(os.environ.get("OSM_INSPECT_TIMEOUT_SECS","900")))
+    p.add_argument("--threads",type=int,default=int(os.environ.get("OSM_ALT_OSMIUM_THREADS","2")))
+    p.add_argument("--reserve-gib",type=int,default=int(os.environ.get("OSM_STORE_RESERVE_GIB","1")))
+    a=p.parse_args()
+    if a.error_policy not in ("report","fail"):raise ValueError("invalid Osmium error policy")
     src=a.pbf.resolve(strict=True);root=a.root.resolve(strict=True)
     if a.pbf.is_symlink() or not src.is_file() or src.stat().st_size>a.max_gib*1024**3 or a.max_gib<1:raise ValueError("invalid PBF input/size")
     sha=digest(src)
     if a.sha256 and sha.lower()!=a.sha256.lower():raise ValueError("PBF SHA256 mismatch")
-    # Full non-history PBF source only; cheap header check before conversion. Exact counts recorded for decoded features.
-    validate_header(src)
-    rev=hashlib.sha256(canonical([VERSION,sha,a.storage,a.partition_zoom,digest(HERE/"pbf_rows.py"),digest(HERE/"osmconf.ini"),digest(HERE/"import_storage.py"),digest(HERE.parent/"config.json")]).encode()).hexdigest()[:16]
+    # A new generation identity binds the pinned Osmium profile and error policy.
+    # Existing GDAL generations remain immutable/readable; never reinterpret or overwrite.
+    rev=hashlib.sha256(canonical([VERSION,"osmium-1.18.0",sha,a.storage,a.partition_zoom,a.error_policy,digest(HERE/"pbf_rows.py"),digest(HERE/"import_storage.py"),digest(HERE.parent/"config.json")]).encode()).hexdigest()[:16]
     target=root/rev
     if target.exists() or target.is_symlink():raise FileExistsError(f"Existing immutable generation {rev}; no overwrite")
     stage=root/(".stage-"+rev+"-"+secrets.token_hex(4));stage.mkdir(mode=0o700)
     try:
-        # Use a distinct GDAL runtime so Arrow doesn't depend on a matching GDAL wheel.
+        # Separate system Python process invokes real Osmium Tool, parses WKB
+        # and verifies geometry. GDAL is not used to open raw PBF.
         rows=PartWriter(stage/"geoparquet",a.partition_zoom)
-        bounds=[180,90,-180,-90];proc=subprocess.Popen([a.gdal_python,str(HERE/"pbf_rows.py"),str(src)],stdout=subprocess.PIPE,text=True,encoding="utf-8")
+        command=[a.gdal_python,str(HERE/"pbf_rows.py"),str(src),"--stage",str(stage),
+                 "--osmium",a.osmium,"--error-policy",a.error_policy,"--cache-mb",str(a.cache_mb),
+                 "--max-flat-gib",str(a.max_flat_gib),"--timeout",str(a.job_timeout_secs),"--inspect-timeout",str(a.inspect_timeout_secs),"--threads",str(a.threads),"--reserve-gib",str(a.reserve_gib)]
+        # Linux/container process group prevents an orphaned Osmium child if
+        # partition writing fails. Other platforms terminate direct child.
+        bounds=[180,90,-180,-90];proc=subprocess.Popen(command,stdout=subprocess.PIPE,text=True,encoding="utf-8",start_new_session=os.name!="nt")
         try:
             while line:=proc.stdout.readline(128*1024*1024+1):
                 if len(line)>128*1024*1024:raise ValueError("one PBF feature exceeds 128 MiB transfer limit; no publication")
                 f,b,r=row_of(json.loads(line));rows.feed(f,b,r)
-                bounds=[min(bounds[0],b[0]),min(bounds[1],b[1]),max(bounds[2],b[2]),max(bounds[3],b[3])]
-            if proc.wait()!=0:raise RuntimeError("GDAL PBF feature stream failed")
+                if f in ("point","line","polygon"):bounds=[min(bounds[0],b[0]),min(bounds[1],b[1]),max(bounds[2],b[2]),max(bounds[3],b[3])]
+            if proc.wait()!=0:raise RuntimeError("Osmium PBF feature stream failed; active generation preserved")
         finally:
-            if proc.poll() is None:proc.kill();proc.wait()
-        if sum(rows.count.values())==0:raise ValueError("empty feature stream")
+            if proc.poll() is None:
+                try:
+                    if os.name!="nt":os.killpg(proc.pid,signal.SIGKILL)
+                    else:proc.kill()
+                except ProcessLookupError:pass
+                proc.wait()
+        diagnostics=json.loads((stage/"osmium-diagnostics.json").read_text())
+        if sum(rows.count[f] for f in ("point","line","polygon"))==0:raise ValueError("empty renderable feature stream")
+        if any(rows.count[f]!=diagnostics["render_rows"][f] for f in ("point","line","polygon")):raise ValueError("Osmium render feature accounting mismatch")
+        if rows.count["quarantine"]+diagnostics["unbounded_quarantine"]!=sum(diagnostics["quarantined_geometry"].values()):raise ValueError("Osmium quarantine accounting mismatch")
         files=rows.finish()
         if digest(src)!=sha:raise ValueError("PBF changed during conversion; no publication")
         database=None
@@ -233,8 +214,18 @@ def main():
             database=ch.load(stage/"geoparquet",files,rows.count)
             # Retain exact same immutable GeoParquet source as independent backup, explicitly documented.
         create_config(rev,a.storage,stage,bounds,database["database"] if database else None)
-        source={"sha256":sha,"pbf_bytes":src.stat().st_size,"bbox":bounds}
-        manifest={"format":VERSION,"generation":rev,"storage":a.storage,"partition_zoom":a.partition_zoom,"snapshot":source,"feature_counts":dict(rows.count),"files":files,"clickhouse":database,"geometry":"WKB EPSG:4326; original OGR features, no clipping","antimeridian":"conservative numeric bbox reaches common ancestor; no wrapping/reconstruction","relation_policy":"mixed relations retained separately, not rendered"}
+        source={"sha256":sha,"pbf_bytes":src.stat().st_size,"bbox":bounds,"import_method":"Osmium Tool 1.18.0 PG export / spatial home-cell partitions"}
+        diagnostic_artifacts={}
+        for name in ("osmium-diagnostics.json","osmium-export.log","osmium-unbounded-quarantine.jsonl"):
+            path=stage/name
+            if path.exists():
+                with path.open("rb") as f:os.fsync(f.fileno())
+                diagnostic_artifacts[name]={"sha256":digest(path),"bytes":path.stat().st_size}
+        manifest={"format":VERSION,"generation":rev,"storage":a.storage,"partition_zoom":a.partition_zoom,"snapshot":source,
+          "feature_counts":{f:rows.count[f] for f in FAMILY},"files":files,"clickhouse":database,
+          "geometry":"WKB EPSG:4326; complete Osmium geometry, no clipping", "osm_export":diagnostics,"diagnostic_artifacts":diagnostic_artifacts,
+          "antimeridian":"conservative numeric bbox reaches common ancestor; no wrapping/reconstruction",
+          "relation_policy":diagnostics["relation_policy"]}
         write_json(stage/"manifest.json",manifest);write_json(stage/"source.json",source)
         with (stage/"source.sha256").open("x") as f:f.write(sha+"\n");f.flush();os.fsync(f.fileno())
         with (stage/"vector"/"paper-background.geojson").open("rb") as f:os.fsync(f.fileno())

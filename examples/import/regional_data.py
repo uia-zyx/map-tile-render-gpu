@@ -26,7 +26,6 @@ GIB = 1024**3
 MAX_PBF_GIB = 512
 DEFAULT_JOB_SECS = 10800
 MAX_JOB_SECS = 604800
-FLAT_AUTO_THRESHOLD = 16 * GIB
 DEM_TILE_MAX_BYTES = 128 * 1024**2
 DEM_TOTAL_MAX_BYTES = 2 * 1024**3
 DEM_MAX_CELLS = 16_777_216
@@ -248,18 +247,6 @@ def merge_snapshots(old: Path, new: Path, output: Path,max_bytes=PBF_MAX_BYTES,d
     regular(output,max_bytes)
     return stats
 
-
-
-def flat_node_plan(snapshot, mode, max_flat_bytes):
-    if mode not in ("auto","postgres","flat"):
-        raise ValueError("OSM_NODE_STORE must be auto, postgres or flat")
-    selected="flat" if mode=="flat" or (mode=="auto" and snapshot["pbf_bytes"]>=FLAT_AUTO_THRESHOLD) else "postgres"
-    # osm2pgsql 2.1.1 uses ~8 bytes per highest OSM node ID in a flat-node
-    # location file, regardless of compressed input size. Conservatively allow
-    # 64 MiB more for metadata/alignment rather than assume sparse allocation.
-    logical=(snapshot["max_node_id"]+1)*8+64*1024**2 if selected=="flat" else 0
-    if logical>max_flat_bytes:raise ValueError("Flat-node estimate exceeds OSM_MAX_FLAT_NODES_GIB")
-    return selected,logical
 
 
 def required_pg_bytes(pbf_bytes, factor, floor_gib):

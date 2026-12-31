@@ -13,12 +13,12 @@ import urllib.request
 from pathlib import Path
 import xml.etree.ElementTree as ET
 
-FAMILIES=("point","line","polygon","relation")
+FAMILIES=("point","line","polygon","relation","quarantine")
 # A test tile covers lon [0, .00549], lat [44.999767,45.003651].
 Z,X,Y=16,32768,23574
 
 
-def fixture(path:Path):
+def fixture(path:Path,incomplete=False):
     root=ET.Element("osm",{"version":"0.6","generator":"rustmap-authored-ci"})
     ET.SubElement(root,"bounds",{"minlat":"44.998","minlon":"-0.004","maxlat":"45.006","maxlon":"0.006"})
     coords=[
@@ -49,6 +49,10 @@ def fixture(path:Path):
     ET.SubElement(r,"member",{"type":"way","ref":"101","role":"road"})
     ET.SubElement(r,"member",{"type":"node","ref":"16","role":"place"})
     tags(r,{"type":"site","name":"Authored mixed relationship"})
+    if incomplete:
+        r=ET.SubElement(root,"relation",attrs(202))
+        ET.SubElement(r,"member",{"type":"way","ref":"999","role":"outer"})
+        tags(r,{"type":"multipolygon","natural":"water","name":"Authored deliberately incomplete area"})
     ET.indent(root,space="  ")
     raw=ET.tostring(root,encoding="utf-8",xml_declaration=True)+b"\n"
     path.write_bytes(raw)
@@ -156,8 +160,18 @@ def manifest(root,storage,expected):
     rev=(root/"active").read_text().strip();assert re.fullmatch(r"[a-f0-9]{16}",rev)
     path=root/rev;m=json.loads((path/"manifest.json").read_text())
     assert m["generation"]==rev and m["storage"]==storage and m["snapshot"]["sha256"]==expected
-    for family in FAMILIES:
-        assert m["feature_counts"].get(family,0)>0,(family,m["feature_counts"])
+    # This fixture has two tagged points, one line, three full areas and
+    # one unsupported mixed relation. New Osmium never invents relation geometry.
+    assert m["format"]=="osm-storage-osmium-v2"
+    assert m["feature_counts"]=={"point":2,"line":1,"polygon":3,"relation":0,"quarantine":0},m["feature_counts"]
+    d=m["osm_export"]
+    assert d["tool_version"]=="1.18.0" and d["export_geometry_errors"]==0 and d["source_relation_count"]==1
+    assert d["represented_relation_ids"]==0 and d["relations_not_rendered"]==1
+    assert d["exported_features"]==sum(d["render_rows"].values())+d["suppressed_alternate_representations"]
+    assert d["suppressed_alternate_representations"]==3 and not d["quarantined_geometry"]
+    for name,meta in m["diagnostic_artifacts"].items():
+        diagnostic=(path/name).resolve();assert diagnostic.is_relative_to(path.resolve())
+        assert diagnostic.stat().st_size==meta["bytes"] and sha(diagnostic)==meta["sha256"]
     assert any(p["cell"]==[0,0,0] for p in m["files"] if p["path"].startswith("polygon/") and p["rows"]>0), "cross-boundary full polygon must live at ancestor"
     for f in m["files"]:
         part=(path/"geoparquet"/f["path"]).resolve()
@@ -203,13 +217,13 @@ def offline(root,expected):
 
 def main():
     p=argparse.ArgumentParser(description=__doc__);sub=p.add_subparsers(dest="cmd",required=True)
-    a=sub.add_parser("fixture");a.add_argument("path",type=Path)
+    a=sub.add_parser("fixture");a.add_argument("path",type=Path);a.add_argument("--incomplete",action="store_true")
     a=sub.add_parser("http");a.add_argument("base");a.add_argument("storage");a.add_argument("revision");a.add_argument("output",type=Path)
     a=sub.add_parser("manifest");a.add_argument("root",type=Path);a.add_argument("storage");a.add_argument("expected")
     a=sub.add_parser("compare");a.add_argument("geo",type=Path);a.add_argument("click",type=Path);a.add_argument("rows",type=Path);a.add_argument("expected")
     a=sub.add_parser("offline");a.add_argument("root",type=Path);a.add_argument("expected")
     a=p.parse_args()
-    if a.cmd=="fixture":fixture(a.path)
+    if a.cmd=="fixture":fixture(a.path,a.incomplete)
     elif a.cmd=="http":http(a.base,a.storage,a.revision,a.output)
     elif a.cmd=="manifest":manifest(a.root,a.storage,a.expected)
     elif a.cmd=="compare":compare(a.geo,a.click,a.rows,a.expected)

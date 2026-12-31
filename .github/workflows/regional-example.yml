@@ -113,13 +113,13 @@ jobs:
           docker compose stop renderer
           # AUTO on actual imported city + real DEM: unchanged PBF does not
           # rescan or reimport; SQL relation identity and active manifest stay.
-          auto_identity() { docker compose exec -T db psql -XAt -U postgres -d regional -c "SELECT oid FROM pg_class WHERE relnamespace='map_region_$first'::regnamespace AND relname LIKE 'planet_osm_%' AND relkind='r' ORDER BY relname"; }
+          auto_identity() { docker compose exec -T db psql -XAt -U postgres -d regional -c "SELECT oid FROM pg_class WHERE relnamespace='map_region_$first'::regnamespace AND relname LIKE 'planet_osm_%' AND relkind='p' ORDER BY relname"; }
           auto_oid=$(auto_identity)
           auto_manifest=$(sha256sum "store/generations/$first/manifest.json" | cut -d' ' -f1)
           IMPORT_MODE=auto docker compose --project-directory . -f import/compose.yml run --rm -T importer | tee "$dir/auto-unchanged.log"
           grep -q 'reused committed PBF metadata, no osmium rescan' "$dir/auto-unchanged.log"
           grep -q 'AUTO SKIP:' "$dir/auto-unchanged.log"
-          if grep -q 'Starting osm2pgsql' "$dir/auto-unchanged.log"; then exit 1; fi
+          if grep -q 'Starting native Osmium' "$dir/auto-unchanged.log"; then exit 1; fi
           test "$(generation)" = "$first"
           test "$(auto_identity)" = "$auto_oid"
           # Delete fixture artifacts only, never tables. Restore exact bytes
@@ -136,7 +136,7 @@ jobs:
           grep -q 'restored managed reader access planet_osm_point' "$dir/auto-repair.log"
           docker compose exec -T db psql -XAt -U postgres -d regional -c "SELECT has_table_privilege('region_reader','map_region_$first.planet_osm_point','SELECT')" | grep -qx t
           grep -q 'repaired only missing managed files; no PostGIS reimport' "$dir/auto-repair.log"
-          if grep -q 'Starting osm2pgsql' "$dir/auto-repair.log"; then exit 1; fi
+          if grep -q 'Starting native Osmium' "$dir/auto-repair.log"; then exit 1; fi
           for name in style/config.json vector/heights.geojson source.sha256; do cmp "$auto_dir/$name" "$dir/auto-original/$name"; done
           test "$(auto_identity)" = "$auto_oid"
           test "$(sha256sum "$auto_dir/manifest.json" | cut -d' ' -f1)" = "$auto_manifest"
@@ -177,7 +177,7 @@ jobs:
             test "$(cat "$MAP_GENERATIONS_HOST_DIR/active")" = "$auto_first"
             export OSM_PBF="$dir/second.osm.pbf"
             docker compose --project-directory . -f import/compose.yml run --rm -T importer | tee "$dir/auto-new.log"
-            grep -q 'Starting osm2pgsql' "$dir/auto-new.log"
+            grep -q 'Starting native Osmium' "$dir/auto-new.log"
             grep -q 'previous active generation preserved' "$dir/auto-new.log"
             auto_second=$(docker compose --project-directory . -f import/compose.yml exec -T db psql -XAt -U postgres -d regional -c "SELECT manifest->>'generation' FROM region_control.active")
             test "$auto_second" != "$auto_first"
@@ -187,7 +187,7 @@ jobs:
             docker compose --project-directory . -f import/compose.yml exec -T db psql -XAt -U postgres -d regional -c 'SELECT manifest FROM region_control.active' | python3 -c 'import json,sys; p=json.load(sys.stdin); assert len(p["inputs"])==2 and p["merge"]["new_only"]>0'
             IMPORT_MODE=auto docker compose --project-directory . -f import/compose.yml run --rm -T importer | tee "$dir/auto-repeat.log"
             grep -q 'AUTO SKIP:' "$dir/auto-repeat.log"
-            if grep -q 'Starting osm2pgsql' "$dir/auto-repeat.log"; then exit 1; fi
+            if grep -q 'Starting native Osmium' "$dir/auto-repeat.log"; then exit 1; fi
             test "$(cat "$MAP_GENERATIONS_HOST_DIR/active")" = "$auto_second"
             echo 'AUTO NEW SOURCE PASS: real append, previous schema/store retained, repeat no import.'
           )
@@ -212,14 +212,12 @@ jobs:
           if OSM_SHA256=0000000000000000000000000000000000000000000000000000000000000000 docker compose --project-directory . -f import/compose.yml run --rm -T importer; then exit 1; fi
           if DEM_MODE=manual DEM_FILE=missing.tif DEM_MANUAL_ATTRIBUTION=Fixture docker compose --project-directory . -f import/compose.yml run --rm -T importer; then exit 1; fi
           test "$(generation)" = "$append"
-          # A trusted test-only Flex mount deliberately fails AFTER real
-          # osm2pgsql commits staging. This proves activation rollback and
-          # cleanup of the newly allocated schema, not just early validation.
-          # Copy only trusted definitions; no geometry is emitted, so the
-          # importer fails after osm2pgsql completes and must clean staging.
-          sed '/^function osm2pgsql.process_node(o)/,$d' import/flex.lua > "$dir/failing-flex.lua"
-          printf '%s\n' 'function osm2pgsql.process_node(o) end' 'function osm2pgsql.process_way(o) end' 'function osm2pgsql.process_relation(o) end' >> "$dir/failing-flex.lua"
-          if IMPORT_MODE=replace DEM_MODE=off docker compose --project-directory . -f import/compose.yml run --rm -T -v "$dir/failing-flex.lua:/app/flex.lua:ro" importer; then exit 1; fi
+          # Trusted test-only wrapper fails AFTER actual native Osmium
+          # COPY, thematic classification and partition/index creation.
+          # This exercises staging rollback rather than early validation.
+          cp import/osmium_thematic.py "$dir/failing-osmium.py"
+          printf '%s\n' '_actual_run = run' 'def run(*args, **kwargs):' '    _actual_run(*args, **kwargs)' '    raise RuntimeError("intentional post-Osmium staging failure")' >> "$dir/failing-osmium.py"
+          if IMPORT_MODE=replace DEM_MODE=off docker compose --project-directory . -f import/compose.yml run --rm -T -v "$dir/failing-osmium.py:/app/osmium_thematic.py:ro" importer; then exit 1; fi
           test "$(generation)" = "$append"
           docker compose exec -T db psql -XAt -U postgres -d regional -c 'SELECT count(*) FROM region_control.staged' | grep -qx 0
           # Explicit override must be bounded by actual node extent.
@@ -335,8 +333,8 @@ jobs:
           /usr/bin/python3 ../tools/start_renderer.py --example --mode cpu --skip-build --project-name "$COMPOSE_PROJECT_NAME"
           flat=$(generation)
           test "$flat" != "$bounded"
-          state | python3 -c 'import json,sys; p=json.load(sys.stdin); r=p["resources"]; assert r["node_store"]=="flat" and r["pbf_limit_bytes"]==4*1024**3 and r["pg_measured_free_bytes"]>=r["pg_required_estimate_bytes"] and r["flat_nodes_estimate_bytes"]>0'
-          test ! -e "store/generations/$flat/flat-nodes.bin"
+          state | python3 -c 'import json,sys; p=json.load(sys.stdin); r=p["resources"]; assert r["node_store"]=="sparse_file_array" and r["pbf_limit_bytes"]==4*1024**3 and r["pg_measured_free_bytes"]>=r["pg_required_estimate_bytes"] and r["flat_nodes_estimate_bytes"]>0'
+          test ! -e "store/generations/$flat/osmium-nodes.bin"
           cmp "$dir/flat.osm.pbf" "store/generations/$flat/vector/source.osm.pbf"
           docker compose exec -T db psql -XAt -U postgres -d regional -c "SELECT count(*) FROM map_region_$flat.planet_osm_polygon WHERE id='w100' AND kind='building'" | grep -qx 1
           /usr/bin/python3 - "$RUNNER_TEMP/region-result" <<'PY'
@@ -355,7 +353,7 @@ jobs:
           # Full real Tula oblast (not the small city extract or synthetic data):
           # compare actual SQL execution plans and retained output at coarse zoom.
           /usr/bin/python3 ../tools/start_renderer.py --example --stop --project-name "$COMPOSE_PROJECT_NAME"
-          export OSM_PBF="$dir/tula.osm.pbf" DEM_MODE=off IMPORT_MODE=replace OSM_NODE_STORE=postgres
+          export OSM_PBF="$dir/tula.osm.pbf" DEM_MODE=off IMPORT_MODE=replace OSM_NODE_STORE=auto
           # Large-mode configuration from the earlier flat-node fixture still
           # requires the launcher's measured PostgreSQL free-space preflight.
           /usr/bin/python3 ../tools/start_renderer.py --example --import-only --skip-build --project-name "$COMPOSE_PROJECT_NAME"

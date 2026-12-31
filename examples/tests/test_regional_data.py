@@ -7,7 +7,8 @@ from unittest.mock import patch
 import tempfile
 import unittest
 import osmium
-from regional_data import checked_bbox,checked_dem_bbox,plan_terrain,dem_tiles,inspect_pbf,merge_snapshots,prepare_dem,sha256,union_bbox,flat_node_plan,required_pg_bytes,require_store_space,GIB,remaining,copy_snapshot
+from osmium_thematic import node_index_plan
+from regional_data import checked_bbox,checked_dem_bbox,plan_terrain,dem_tiles,inspect_pbf,merge_snapshots,prepare_dem,sha256,union_bbox,required_pg_bytes,require_store_space,GIB,remaining,copy_snapshot
 from osmium.osm.mutable import Node
 
 class Data(unittest.TestCase):
@@ -83,13 +84,14 @@ class Data(unittest.TestCase):
         self.assertEqual(meta["max_node_id"],2)
         with self.assertRaises(ValueError):
             merge_snapshots(p,p,self.root/"limited.osm.pbf",max_bytes=1)
-        self.assertEqual(flat_node_plan(meta,"auto",GIB),("postgres",0))
-        mode,bytes_=flat_node_plan(meta,"flat",GIB)
-        self.assertEqual(mode,"flat")
-        self.assertEqual(bytes_,3*8+64*1024**2)
-        self.assertEqual(flat_node_plan({**meta,"pbf_bytes":16*GIB},"auto",GIB)[0],"flat")
-        with self.assertRaisesRegex(ValueError,"OSM_MAX_FLAT_NODES_GIB"):
-            flat_node_plan({**meta,"max_node_id":15_000_000_000},"flat",GIB)
+        self.assertEqual(node_index_plan(meta,128,GIB),("sparse_mmap_array",0))
+        mode,bytes_=node_index_plan(meta,0,GIB)
+        self.assertEqual(mode,"sparse_file_array")
+        self.assertEqual(bytes_,meta["counts"]["nodes"]*32+64*1024**2)
+        # Sparse node storage depends on count, not the highest OSM ID.
+        self.assertEqual(node_index_plan({**meta,"max_node_id":15_000_000_000},0,GIB),(mode,bytes_))
+        with self.assertRaisesRegex(ValueError,"flat-node budget"):
+            node_index_plan({**meta,"counts":{"nodes":100_000_000}},0,GIB)
         self.assertEqual(required_pg_bytes(90*GIB,32,4),2880*GIB)
         with patch("regional_data.shutil.disk_usage") as disk:
             disk.return_value=type("Usage",(),{"free":1024})()

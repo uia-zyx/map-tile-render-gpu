@@ -23,3 +23,11 @@
 # Keep operator key files out of the repository.
 *.key
 *.pem
+
+# Local tooling outputs and benchmark virtual environments, not source fixtures.
+**/.venv/
+**/.venv-bench/
+**/.pytest_cache/
+**/.mypy_cache/
+**/.ruff_cache/
+*.pyo

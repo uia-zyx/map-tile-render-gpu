@@ -2,6 +2,3 @@
 *.sh text eol=lf
 *.sql text eol=lf
 Dockerfile* text eol=lf
-
-# Byte-for-byte pinned data: SHA256SUMS also covers text GeoJSON assets.
-examples/osm-postgis/data/** -text

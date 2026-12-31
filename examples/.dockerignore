@@ -7,7 +7,6 @@ import/*
 !import/osmium_thematic.py
 !import/regional_data.py
 !import/resource-profile.sh
-!import/flex.lua
 !import/empty-query.sql
 !import/config.json
 !import/paper-background.geojson
@@ -24,4 +23,3 @@ import/storage/*
 !import/storage/Dockerfile
 !import/storage/import_storage.py
 !import/storage/pbf_rows.py
-!import/storage/osmconf.ini

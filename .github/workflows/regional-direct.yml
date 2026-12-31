@@ -113,7 +113,10 @@ jobs:
           assert a["snapshot"]["sha256"]==b["snapshot"]["sha256"]
           assert b["render_mode"]=="direct"
           physical=[(s,t) for s,t,k in b["inventory"]["relations"] if k=="r"]
-          assert sorted(t for s,t in physical)==["planet_osm_line","planet_osm_point","planet_osm_polygon"],physical
+          parents=[t for _,t,k in b["inventory"]["relations"] if k=="p"]
+          assert b["settings"]["import_profile"]=="osmium"
+          assert {"planet_osm_line","planet_osm_point","planet_osm_polygon"}<=set(parents),parents
+          assert {"osm_buildings","osm_roads_major","osm_forests"}<={t for _,t in physical},physical
           print("Actual direct stage seconds",b["stage_seconds"])
           for mode in ("legacy","direct"):
               print(mode,"real import ms",(p/(mode+"-import-ms.txt")).read_text().strip(),
@@ -252,7 +255,10 @@ jobs:
           # Independent genuine classic default.style import (not custom Flex
           # compatibility columns). Leave its planet_osm_roads untouched.
           docker compose exec -T db psql -X -U postgres -d regional -v ON_ERROR_STOP=1 -c 'CREATE EXTENSION IF NOT EXISTS hstore; CREATE SCHEMA classic_fixture; CREATE SCHEMA classic_middle;'
-          docker compose --project-directory . -f import/compose.yml run --rm -T --entrypoint osm2pgsql importer --create --slim --drop --output=pgsql --hstore --multi-geometry --output-pgsql-schema=classic_fixture --middle-schema=classic_middle --style=/usr/share/osm2pgsql/default.style --cache=128 --number-processes=2 /data/source.osm.pbf
+          # Explicit CI-only image, not the managed importer runtime.
+          classic_image="rms-classic-fixture:${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          docker build --target legacy-classic-test -t "$classic_image" -f import/Dockerfile .
+          MAP_IMPORTER_IMAGE="$classic_image" docker compose --project-directory . -f import/compose.yml run --rm -T --entrypoint osm2pgsql importer --create --slim --drop --output=pgsql --hstore --multi-geometry --output-pgsql-schema=classic_fixture --middle-schema=classic_middle --style=/usr/share/osm2pgsql/default.style --cache=128 --number-processes=2 /data/source.osm.pbf
           docker compose exec -T db psql -X -U postgres -d regional -v ON_ERROR_STOP=1 -c 'GRANT USAGE ON SCHEMA classic_fixture TO region_reader; GRANT SELECT ON classic_fixture.planet_osm_point, classic_fixture.planet_osm_line, classic_fixture.planet_osm_polygon TO region_reader;'
           # The renderer cannot query roads, even if it mistakenly tried.
           if docker compose exec -T -e PGPASSWORD="$MAP_READER_PASSWORD" db psql -X -h 127.0.0.1 -U region_reader -d regional -v ON_ERROR_STOP=1 -c 'SELECT 1 FROM classic_fixture.planet_osm_roads LIMIT 1'; then exit 1; fi

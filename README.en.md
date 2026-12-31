@@ -84,7 +84,7 @@ There is one root Compose. The regional example has two separate files: `example
 
 ## Regional example
 
-The example uses a current **complete OSM PBF snapshot**, PostgreSQL/PostGIS, osm2pgsql Flex and the same Rust engine. There is no fixed region.
+The example uses a current **complete OSM PBF snapshot**, PostgreSQL/PostGIS, Osmium Tool and the same Rust engine. New managed imports use Osmium thematic physical partitions; previously imported Flex generations and saved projects remain readable without automatic reimport. There is no fixed region.
 
 1. Put your PBF in `examples/store/vector/region.osm.pbf`, or set `OSM_PBF` in the ignored `examples/.env.local` (absolute Windows paths use forward slashes).
 2. The compact tracked `examples/.env` contains only essential public demo settings. Automatic and tuned defaults are loaded from `examples/config/*.env` by Compose; the commented [advanced reference](examples/config/.env.advanced) is not loaded. Keep existing custom settings in the optional ignored `.env.local`; see [configuration and migration](docs/configuration.md). Set your own strong `POSTGRES_PASSWORD` and random `MAP_READER_PASSWORD` in the ignored `.env.local`; do not commit secrets. Docker Desktop must be allowed to read the PBF directory.

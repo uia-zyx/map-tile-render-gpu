@@ -67,14 +67,20 @@ jobs:
           push: false
           platforms: linux/amd64
           cache-from: type=gha,scope=rustmap-default-linux-amd64-v1,version=2
-      - name: Build and verify actual alternate importer
+      - name: Build and verify actual pinned Osmium alternate importer
         shell: bash
         run: |
           set -euo pipefail
           docker build -t rms-source-importer-ci:local -f examples/import/storage/Dockerfile examples
+          docker run --rm --network none --entrypoint osmium rms-source-importer-ci:local --version | grep 'osmium version 1.18.0'
           docker run --rm --network none \
             -v "$PWD/examples/import/storage/test_import_storage.py:/test_import_storage.py:ro" \
             -e PYTHONPATH=/app/storage --entrypoint /opt/storage/bin/python rms-source-importer-ci:local /test_import_storage.py -v
+          docker run --rm --network none \
+            -v "$PWD/examples/import/storage/test_osmium_rows.py:/test_osmium_rows.py:ro" \
+            -v "$PWD/examples/import/osmium_thematic.py:/managed_osmium_thematic.py:ro" \
+            -e PYTHONPATH=/app/storage -e RMS_MANAGED_OSMIUM_SOURCE=/managed_osmium_thematic.py \
+            --entrypoint /usr/bin/python3 rms-source-importer-ci:local /test_osmium_rows.py -v
       - name: Actual GeoParquet and ClickHouse Compose imports and HTTP routes
         shell: bash
         run: |
@@ -88,7 +94,7 @@ jobs:
           test "$(stat -c %s "$root/fixture.osm.pbf")" -lt 1048576
           export OSM_PBF="$root/fixture.osm.pbf"
           export OSM_SHA256="$(sha256sum "$OSM_PBF" | cut -d' ' -f1)"
-          export OSM_PARTITION_ZOOM=12 OSM_MAX_STORAGE_PBF_GIB=1
+          export OSM_PARTITION_ZOOM=12 OSM_MAX_STORAGE_PBF_GIB=1 OSM_OSMIUM_ERROR_POLICY=report
           export MAP_UID="$(id -u)" MAP_GID="$(id -g)"
           export MAP_STORAGE_IMPORTER_IMAGE=rms-source-importer-ci:local MAP_CPU_IMAGE=rms-source-storage-ci:local MAP_WGPU_IMAGE=rms-source-storage-ci:local
           export MAP_RENDERER=cpu MAP_OBLIQUE_BACKEND=cpu MAP_MVT_ENABLE=1 MAP_EXAMPLE_PORT=18084 MAP_DISK_TILE_CACHE_MODE=off
@@ -125,6 +131,18 @@ jobs:
             rev=$(cat "$MAP_GENERATIONS_HOST_DIR/active")
             [[ "$rev" =~ ^[0-9a-f]{16}$ ]]
             python3 "$helper" manifest "$MAP_GENERATIONS_HOST_DIR" "$mode" "$OSM_SHA256"
+            if [ "$mode" = geoparquet ]; then
+              # Strict mode must refuse a deliberately incomplete area relation
+              # and must never replace a previously published valid generation.
+              python3 "$helper" fixture "$root/incomplete.osm" --incomplete
+              osmium cat "$root/incomplete.osm" -o "$root/incomplete.osm.pbf"
+              incomplete_sha=$(sha256sum "$root/incomplete.osm.pbf" | cut -d' ' -f1)
+              if OSM_PBF="$root/incomplete.osm.pbf" OSM_SHA256="$incomplete_sha" OSM_OSMIUM_ERROR_POLICY=fail                 "${importer[@]}" run --rm -T --pull never "$mode-importer" >"$root/strict-refusal.txt" 2>&1; then
+                echo "Osmium strict mode unexpectedly accepted incomplete relation" >&2; exit 1
+              fi
+              grep -Fq 'Osmium strict rejected 1 incomplete relations' "$root/strict-refusal.txt"
+              test "$(cat "$MAP_GENERATIONS_HOST_DIR/active")" = "$rev"
+            fi
             test -z "$(docker ps -aq --filter "label=com.docker.compose.project=$COMPOSE_PROJECT_NAME" --filter "label=com.docker.compose.service=db")"
             mv "$OSM_PBF" "$OSM_PBF.saved"
             test ! -e "$OSM_PBF"
@@ -137,7 +155,7 @@ jobs:
             else
               "${renderer[@]}" up -d --no-build clickhouse renderer-cpu
               db="rms_$rev"
-              for family in point line polygon relation; do
+              for family in point line polygon relation quarantine; do
                 "${renderer[@]}" exec -T clickhouse sh -c 'clickhouse-client --user storage_reader --password "$MAP_CLICKHOUSE_READ_PASSWORD" --query "$1"' sh "SELECT feature_id, lower(hex(geometry_wkb)) AS geom, properties_json, xmin,ymin,xmax,ymax FROM $db.$family FORMAT JSONEachRow" >"$root/rows/$family.jsonl"
               done
               # Non-mutating zero-row INSERT must still be rejected by SQL permissions.
@@ -189,7 +207,8 @@ jobs:
           export COMPOSE_PROJECT_NAME="rms-postgis-default-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
           export POSTGRES_PASSWORD="$(openssl rand -hex 16)" MAP_READER_PASSWORD="$(openssl rand -hex 16)"
           echo "::add-mask::$POSTGRES_PASSWORD"; echo "::add-mask::$MAP_READER_PASSWORD"
-          export DEM_MODE=off IMPORT_MODE=auto OSM_CACHE_MB=128 OSM_THREADS=2 OSM_NODE_STORE=postgres
+          export DEM_MODE=off IMPORT_MODE=auto OSM_CACHE_MB=128 OSM_THREADS=2 OSM_NODE_STORE=auto
+          unset OSM_IMPORT_PROFILE
           export OSM_MAX_PBF_GIB=1 OSM_PG_MIN_FREE_GIB=1 OSM_STORE_RESERVE_GIB=1
           cd examples
           compose=(docker compose --project-directory . -f import/compose.yml)
@@ -201,7 +220,7 @@ jobs:
           [[ "$rev" =~ ^[0-9a-f]{16}$ ]]
           python3 - "$MAP_GENERATIONS_HOST_DIR/$rev/manifest.json" "$OSM_SHA256" <<'PY'
           import json,sys
-          m=json.load(open(sys.argv[1]));assert m["snapshot"]["sha256"]==sys.argv[2];assert m.get("storage","postgis")=="postgis"
+          m=json.load(open(sys.argv[1]));assert m["snapshot"]["sha256"]==sys.argv[2];assert m.get("storage","postgis")=="postgis";assert m["settings"]["import_profile"]=="osmium";assert m["osmium"]["style_routes"]
           PY
           for table in planet_osm_point planet_osm_line planet_osm_polygon; do
             count=$("${compose[@]}" exec -T -e PGPASSWORD="$MAP_READER_PASSWORD" db psql -XAt -h 127.0.0.1 -U region_reader -d regional -v ON_ERROR_STOP=1 -c "SELECT count(*) FROM map_region_$rev.$table")
@@ -210,27 +229,19 @@ jobs:
           if "${compose[@]}" exec -T -e PGPASSWORD="$MAP_READER_PASSWORD" db psql -XAt -h 127.0.0.1 -U region_reader -d regional -v ON_ERROR_STOP=1 -c "DELETE FROM map_region_$rev.planet_osm_polygon WHERE false" >/dev/null 2>&1; then
             echo 'Restricted PostGIS role unexpectedly allowed DELETE' >&2; exit 1
           fi
-          echo 'Default managed PostGIS import, original tables and restricted reader verified separately'
-          # Explicit profile change publishes a separate immutable generation;
-          # the default Flex generation and its canonical bindings remain intact.
-          export OSM_IMPORT_PROFILE=osmium OSM_OSMIUM_ERROR_POLICY=report OSM_NODE_STORE=auto IMPORT_MODE=replace
-          "${compose[@]}" run --rm -T importer
-          osmium_rev=$(cat "$MAP_GENERATIONS_HOST_DIR/active")
-          [[ "$osmium_rev" =~ ^[0-9a-f]{16}$ && "$osmium_rev" != "$rev" ]]
-          test -f "$MAP_GENERATIONS_HOST_DIR/$rev/manifest.json"
-          python3 - "$MAP_GENERATIONS_HOST_DIR/$osmium_rev/manifest.json" "$OSM_SHA256" <<'PY'
-          import json,sys
-          m=json.load(open(sys.argv[1]));assert m["snapshot"]["sha256"]==sys.argv[2];assert m["settings"]["import_profile"]=="osmium";assert m["osmium"]["style_routes"]
-          PY
-          for table in planet_osm_point planet_osm_line planet_osm_polygon osm_buildings osm_roads_local osm_water; do
-            count=$("${compose[@]}" exec -T -e PGPASSWORD="$MAP_READER_PASSWORD" db psql -XAt -h 127.0.0.1 -U region_reader -d regional -v ON_ERROR_STOP=1 -c "SELECT count(*) FROM map_region_$osmium_rev.$table")
+          # New managed imports are Osmium-only, retaining legacy parent
+          # bindings and read-only grants. A stale legacy env may AUTO reuse
+          # the same verified generation but must not initiate a new Flex import.
+          for table in osm_buildings osm_roads_local osm_water; do
+            count=$("${compose[@]}" exec -T -e PGPASSWORD="$MAP_READER_PASSWORD" db psql -XAt -h 127.0.0.1 -U region_reader -d regional -v ON_ERROR_STOP=1 -c "SELECT count(*) FROM map_region_$rev.$table")
             test "$count" -gt 0
           done
-          if "${compose[@]}" exec -T -e PGPASSWORD="$MAP_READER_PASSWORD" db psql -XAt -h 127.0.0.1 -U region_reader -d regional -v ON_ERROR_STOP=1 -c "DELETE FROM map_region_$osmium_rev.osm_buildings WHERE false" >/dev/null 2>&1; then
-            echo 'Restricted Osmium reader unexpectedly allowed DELETE' >&2
-            exit 1
+          if OSM_IMPORT_PROFILE=flex IMPORT_MODE=replace "${compose[@]}" run --rm -T importer; then
+            echo 'Retired new Flex import unexpectedly succeeded' >&2; exit 1
           fi
-          export IMPORT_MODE=auto
-          "${compose[@]}" run --rm -T importer
-          test "$(cat "$MAP_GENERATIONS_HOST_DIR/active")" = "$osmium_rev"
-          echo 'Osmium physical thematic tables, reader and immutable reuse verified'
+          test "$(cat "$MAP_GENERATIONS_HOST_DIR/active")" = "$rev"
+          IMPORT_MODE=auto "${compose[@]}" run --rm -T importer
+          test "$(cat "$MAP_GENERATIONS_HOST_DIR/active")" = "$rev"
+          OSM_IMPORT_PROFILE=flex OSM_NODE_STORE=postgres IMPORT_MODE=auto "${compose[@]}" run --rm -T importer
+          test "$(cat "$MAP_GENERATIONS_HOST_DIR/active")" = "$rev"
+          echo 'Osmium-only default, physical thematic tables, reader and immutable AUTO reuse verified'

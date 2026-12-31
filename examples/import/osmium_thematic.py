@@ -137,12 +137,14 @@ def create_tables(cur,schema):
 
 def node_index_plan(snapshot,cache_mb,max_file_bytes):
     # Sparse arrays use 16 bytes/node; memory arrays can use twice that.
+    # Actual small sparse_file_array preallocates 16 MiB; reserve 64 MiB
+    # extra for growth/alignment, and a 16 MiB memory floor.
     # Choose the sparse type explicitly rather than a dense high-ID array.
     n=snapshot["counts"]["nodes"]
-    memory_bytes=n*32
+    memory_bytes=max(n*32,16*1024**2)
     if memory_bytes<=cache_mb*1024**2:
         return "sparse_mmap_array",0
-    file_bytes=n*32
+    file_bytes=n*32+64*1024**2
     if file_bytes>max_file_bytes:raise ValueError("Osmium sparse location index exceeds configured flat-node budget")
     return "sparse_file_array",file_bytes
 

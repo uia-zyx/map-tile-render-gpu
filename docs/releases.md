@@ -36,7 +36,7 @@ The workflow creates `linux/amd64` images in the GHCR package
 - `cpu-v1.2.3` and `wgpu-v1.2.3`: separate Compose tags for the same
   standard runtime digest (both CPU and WGPU are supported).
 - `cuda-v1.2.3`: CUDA target including compiled PTX and sm_89 CUBIN.
-- `importer-v1.2.3`: regional osm2pgsql/PostGIS importer.
+- `importer-v1.2.3`: regional Osmium Tool/PostGIS importer.
 
 New GHCR packages are private by default. The workflow never changes
 visibility or sharing; if access is restricted, authenticate with
