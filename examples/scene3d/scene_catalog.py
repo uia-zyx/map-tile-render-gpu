@@ -6,7 +6,7 @@ from regional_sources import atomic_json
 
 HERE=Path(__file__).resolve().parent
 # Allowlisted current native camera keys. No arbitrary request/url or file fields.
-PARAMS={'renderer','ray_relief','tilt','azimuth','lighting','fallback_height','sensor','gsd_cm','blur','haze','noise','noise_kind','motion','motion_angle','quality','light_quality','ambient','ao','shadow','shadow_softness','imagery','imagery_opacity','imagery_blend','imagery_roofs','weather','weather_intensity','weather_seed','season','contrast','exposure','saturation'}
+PARAMS={'renderer','ray_relief','geometry_relief_cm','cloud_type','tilt','azimuth','lighting','fallback_height','sensor','gsd_cm','blur','haze','noise','noise_kind','motion','motion_angle','quality','light_quality','ambient','ao','shadow','shadow_softness','imagery','imagery_opacity','imagery_blend','imagery_roofs','weather','weather_intensity','weather_seed','season','contrast','exposure','saturation'}
 
 
 def profiles():
@@ -32,7 +32,14 @@ def catalog(imagery_layer=None):
             or not isinstance(needs,bool)):raise ValueError(f'Invalid scene preset {i}')
         if needs!=(params.get('imagery')=='$imagery'):raise ValueError(f'Invalid imagery binding in {i}')
         if params.get('renderer')=='raytrace' and (not row['experimental'] or row['mode']!='png' or params.get('light_quality')!=0):raise ValueError('Raytrace must be explicit, experimental and PNG-only')
-        if row['mode']=='live' and any(k in params for k in ('renderer','sensor','gsd_cm','motion','blur','noise')):raise ValueError('Server PNG sensor/ray controls are not Live presets')
+        if row['mode']=='live' and any(k in params for k in ('renderer','sensor','gsd_cm','motion','blur','noise','cloud_type','geometry_relief_cm')):raise ValueError('Server PNG sensor/ray/cloud/relief controls are not Live presets')
+        if 'cloud_type' in params and (params['cloud_type'] not in ('auto','cumulus','stratus','cirrus','cumulonimbus') or row['mode']!='png' or params.get('weather') not in ('cloudy','rain','snow')):raise ValueError('Cloud profile requires PNG cloud weather')
+        for k in ('recommended_zoom','min_zoom','max_zoom'):
+            if k in row and (type(row[k]) is not int or not 1<=row[k]<=22):raise ValueError('Invalid preset zoom')
+        if row.get('min_zoom',1)>row.get('max_zoom',22) or 'recommended_zoom' in row and not row.get('min_zoom',1)<=row['recommended_zoom']<=row.get('max_zoom',22):raise ValueError('Inconsistent preset zoom limits')
+        if 'geometry_relief_cm' in params and (type(params['geometry_relief_cm']) is not int or not 0<=params['geometry_relief_cm']<=30 or row['mode']!='png' or row.get('min_zoom',1)<19 or not row.get('gallery_opt_in')):raise ValueError('Roof geometry relief is an opt-in PNG-only z19+ comparison')
+        if 'gallery_opt_in' in row and type(row['gallery_opt_in']) is not bool:raise ValueError('Invalid gallery opt-in')
+        if row.get('requires_geometry_visibility') and (params.get('renderer')!='raytrace' or not row.get('experimental')):raise ValueError('Geometry sunlight visibility proof requires experimental CPU BVH')
         if needs:params['imagery']=imagery_layer or 'none'
         ids.add(i);items.append(dict(row,params=params,available=not needs or bool(imagery_layer)))
     return {'version':1,'synthetic':True,'items':items,'projects':[{'id':r['id'],'title':r['title'],'description':r['description'],'description_ru':r['description_ru']} for r in profiles()]}

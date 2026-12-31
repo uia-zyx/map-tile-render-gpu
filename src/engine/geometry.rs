@@ -1449,7 +1449,7 @@ impl Scene {
             let rad=h*1.5+0.01;dem.contribution([p[0]-rad,p[1]-rad,p[0]+rad,p[1]+rad],[elevation,elevation+h+0.01])
         };
         for item in visible {
-            let start=mesh.triangles().len();
+            let start=mesh.triangles().len();let mut relief_clearance_m=None;
             let paint=style.resolved_for_properties(&item.properties,tile.z);
             let is_building=options.role==Role::Building||(options.role==Role::Auto&&(item.building||building_hint));
             // An explicit strict DSM already represents elevated surfaces.
@@ -1508,6 +1508,14 @@ impl Scene {
                     let color=options.color.unwrap_or_else(||rgb(paint.fill));
                     if is_building {
                         let Some(dim)=building_dimensions(item) else{stats.invalid_building_dimensions+=1;continue};
+                        // Texture geometry is synthetic, never substitute unknown
+                        // building height. Leave a conservative room margin under
+                        // roofs even for thin raised parts and explicit high ridges.
+                        if mesh.roof_relief_enabled()&&dim.source==TopSource::Supplied&&!dim.capped{
+                            let volume=dim.top_m-dim.base_m;
+                            let clearance=volume-dim.roof_m.unwrap_or(volume*0.33).max(volume*0.33);
+                            if clearance>0.{relief_clearance_m=Some((clearance*0.20).min(0.30));}
+                        }
                         match dim.source{TopSource::Supplied=>stats.supplied_height+=1,TopSource::Levels=>stats.inferred_levels+=1,TopSource::Estimated=>stats.estimated_height+=1}
                         if dim.capped{stats.height_capped+=1;}
                         let north=(item.bounds.lower()[1]+item.bounds.upper()[1])*0.5;
@@ -1574,6 +1582,7 @@ impl Scene {
                     }
                 }
             }
+            if let Some(depth)=relief_clearance_m{mesh.mark_known_roof_faces(start,depth);}
             // Instance geometry is rigidly placed at its own DEM pivot AFTER
             // draping the source, so crowns/vehicles are never flattened twice.
             if let Some(assets)=options.assets.as_ref().filter(|_|terrain.is_none_or(|d|d.allows_grounding())) {

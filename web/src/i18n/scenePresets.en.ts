@@ -1,4 +1,5 @@
 export default {
+ 'Рекомендуемый масштаб':'Recommended zoom',
  'Пример':'Example',
  'Экспериментально':'Experimental',
  'Готовые примеры рендера':'Ready render examples',

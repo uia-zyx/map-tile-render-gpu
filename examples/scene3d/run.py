@@ -2,6 +2,7 @@
 """Prepare one isolated regional scene, launch native or Compose, optionally render the gallery."""
 import argparse
 import json
+import math
 import os
 import shutil
 import socket
@@ -36,7 +37,7 @@ def parse_args():
     p.add_argument('--project-style',choices=['scene-natural','scene-aerial','scene-cartographic','scene-night','scene-terrain'],default='scene-natural',help='Suggested saved project and optional gallery render style')
     p.add_argument('--gallery-include-raytrace',action='store_true',help='Opt in to slow experimental CPU BVH variants')
     p.add_argument('--gallery',action='store_true',help='After readiness, generate native gallery in the prepared fixture')
-    p.add_argument('--gallery-allow-partial-imagery',action='store_true');p.add_argument('--gallery-zoom',type=int,choices=range(1,23));p.add_argument('--gallery-span',type=int,choices=[2,4],default=2);p.add_argument('--gallery-variants')
+    p.add_argument('--gallery-allow-partial-imagery',action='store_true');p.add_argument('--gallery-lon',type=float);p.add_argument('--gallery-lat',type=float);p.add_argument('--gallery-zoom',type=int,choices=range(1,23));p.add_argument('--gallery-span',type=int,choices=[2,4],default=2);p.add_argument('--gallery-variants')
     a=p.parse_args()
     if not a.accept_dem_license:p.error('Read the README and DEM license; explicit --accept-dem-license is required.')
     if not 1024<=a.port<=65535:p.error('port must be 1024..65535')
@@ -45,6 +46,13 @@ def parse_args():
     if a.docker and a.work.resolve()!=(HERE/'work').resolve():p.error('Docker uses an isolated named volume, not --work; use --compose-project to select a separate region')
     if not a.docker and (a.nvidia_auto or a.skip_build):p.error('--nvidia-auto and --skip-build require --docker')
     if a.nvidia_auto and a.backend!='auto':p.error('--nvidia-auto is only valid with --backend auto')
+    if (a.gallery_lon is None)!=(a.gallery_lat is None) or a.gallery_lon is not None and not (math.isfinite(a.gallery_lon) and math.isfinite(a.gallery_lat) and -180<=a.gallery_lon<=180 and -85<=a.gallery_lat<=85):p.error('Provide both valid --gallery-lon and --gallery-lat')
+    if not a.gallery and (a.gallery_include_raytrace or a.gallery_variants or a.gallery_zoom or a.gallery_lon is not None or a.gallery_allow_partial_imagery):p.error('Gallery settings require --gallery')
+    if a.backend=='gpu' and a.gallery_include_raytrace:p.error('Strict GPU mode cannot include CPU ray tracing; choose --backend cpu or auto')
+    if a.backend=='gpu' and a.gallery_variants:
+        from scene_catalog import catalog
+        chosen=set(a.gallery_variants.split(','))
+        if any(x['id'] in chosen and x['params'].get('renderer')=='raytrace' for x in catalog()['items']):p.error('Strict GPU mode cannot select experimental CPU ray trace variants')
     with socket.socket() as sock:
         try:sock.bind(('127.0.0.1',a.port))
         except OSError:p.error(f'Port {a.port} is occupied. Stop the previous example or choose another --port; no existing server stopped.')
@@ -91,6 +99,7 @@ def native(a,p):
         if a.gallery:
             gallery=[sys.executable,str(HERE/'gallery.py'),base,str(work/'gallery'),'--manifest',str(work/'manifest.json'),'--span',str(a.gallery_span),'--imagery-layer','auto','--project-style',a.project_style]
             if a.gallery_zoom:gallery+=['--zoom',str(a.gallery_zoom)]
+            if a.gallery_lon is not None:gallery+=['--lon',str(a.gallery_lon),'--lat',str(a.gallery_lat)]
             if a.gallery_variants:gallery+=['--variants',a.gallery_variants]
             if a.gallery_allow_partial_imagery:gallery+=['--allow-partial-imagery']
             if a.gallery_include_raytrace:gallery+=['--include-raytrace']

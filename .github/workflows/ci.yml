@@ -14,11 +14,16 @@ jobs:
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
       - uses: dtolnay/rust-toolchain@e7034d06f556bc56f6786eea364de027532b4da5
+      - uses: Swatinem/rust-cache@98c8021b550208e191a6a3145459bfc9fb29c4c0 # v2.8.0
+        with:
+          cache-on-failure: false
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
           node-version: 22
+          cache: npm
+          cache-dependency-path: web/package-lock.json
       - run: npm ci --prefix web && npm test --prefix web && npm run build --prefix web
-      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends gdal-bin libvulkan1 mesa-vulkan-drivers libegl1 libgl1-mesa-dri fonts-dejavu-core fonts-dejavu-extra fonts-liberation2 poppler-utils python3-pil libsqlite3-0 strace
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends gdal-bin python3-gdal libvulkan1 mesa-vulkan-drivers libegl1 libgl1-mesa-dri fonts-dejavu-core fonts-dejavu-extra fonts-liberation2 poppler-utils python3-pil libsqlite3-0 strace
       - name: Deterministic software WebGL for actual Studio browser smoke
         run: echo "CHROME_PATH=$GITHUB_WORKSPACE/tests/chromium_webgl.sh" >> "$GITHUB_ENV"
       - run: /usr/bin/python3 tests/react_update_depth_mock.py "$RUNNER_TEMP/workspace-browser"
@@ -35,6 +40,8 @@ jobs:
           rustc --edition=2021 -O --test tools/bench_cpu_raster.rs -o "$RUNNER_TEMP/cpu-raster-bench"
           "$RUNNER_TEMP/cpu-raster-bench" --ignored --nocapture
       - run: cd tests/fixtures/regional && /usr/bin/python3 -m unittest -q test_presets
+      - name: Real-source schema and ready regional 3D demo contracts
+        run: cd examples/scene3d && /usr/bin/python3 -m unittest -q test_regional_sources.py test_synthetic_vehicles.py test_complete_example.py test_ready_projects.py test_gallery_v17.py
       - name: PostGIS read-only integration fixture
         shell: bash
         run: |
@@ -340,10 +347,14 @@ jobs:
           /usr/bin/python3 tests/https_compose_smoke.py docker compose
       - name: Validate the single root Compose for all profiles
         run: docker compose --profile '*' config --quiet
-      - run: MAP_UID=$(id -u) MAP_GID=$(id -g) docker compose up --build -d
+      - run: MAP_UID=$(id -u) MAP_GID=$(id -g) MAP_OBLIQUE_BACKEND=cpu docker compose up --build -d
       - run: |
           for i in {1..30}; do curl -fsS localhost:8080/healthz && break; sleep 1; done
           curl -fsS localhost:8080/healthz | python3 -c 'import json,sys; x=json.load(sys.stdin); assert x["backend"]=="cpu" and not x["hardware_confirmed"]'
+          # Build-context and runtime asset proof from the actual packaged server.
+          /usr/bin/python3 -m unittest discover -s tests -p test_release_docker.py -q
+          /usr/bin/python3 -c 'from tools.release_docker import smoke_3d; smoke_3d("http://localhost:8080")'
+          docker compose exec -T renderer sh -ec 'test -s /usr/share/doc/rustmap-studio/material-assets.json && test -s /usr/share/doc/rustmap-studio/scene-assets/leaf_cutout_provenance.json'
           curl -fsS localhost:8080/healthz | python3 -c 'import json,sys; p=json.load(sys.stdin); assert "postgis_query_cache" not in p and not p["tegola_cache"]["available"]; assert p["postgis_source"]["provider"]=="direct_or_tegola"'
           curl -fsS localhost:8080/ai/style/status | python3 -c 'import json,sys; x=json.load(sys.stdin); assert x["feature_compiled"] and not x["enabled"]'
           docker compose exec -T renderer sh -c 'test -w /app/projects && test -w /app/store/symbols && test -w /app/store/cache && command -v glxinfo'

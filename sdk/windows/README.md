@@ -56,9 +56,9 @@ The sample uses `php/NativeRenderer.php` directly. FFI is for trusted PHP applic
 
 ### Rust and C/C++
 
-Use the provided versioned C header plus the DLL and appropriate import library. The native Rust crate source archive lives in `rust/`; from the extracted directory run `tar -xzf .\rust\rustmap-studio-0.1.0.crate -C .\rust` and depend on the resulting directory with
+Use the provided versioned C header plus the DLL and appropriate import library. The native Rust crate source archive lives in `rust/`; from the extracted directory run `tar -xzf .\rust\rustmap-studio-0.2.0.crate -C .\rust` and depend on the resulting directory with
 ```toml
-map_tile_render_gpu = { package = "rustmap-studio", path = "C:/dev/rustmap-sdk/rust/rustmap-studio-0.1.0" }
+map_tile_render_gpu = { package = "rustmap-studio", path = "C:/dev/rustmap-sdk/rust/rustmap-studio-0.2.0" }
 ```
 Use its `map_tile_render_gpu::sdk` module directly, see `rust/render_vector.rs`. Rust source builds require Rust 1.89+ and locked third-party dependencies installed/cached; this archive does not vendor the Cargo registry or compiler. The included executable demonstrates the engine without requiring a compiler.
 

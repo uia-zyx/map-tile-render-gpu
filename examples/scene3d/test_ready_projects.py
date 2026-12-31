@@ -12,14 +12,14 @@ from regional_sources import sha
 class ReadyProjectTests(unittest.TestCase):
  def test_camera_presets_ray_and_imagery(self):
     empty=catalog();full=catalog('real-imagery');items=full['items'];ids={i['id'] for i in items}
-    self.assertEqual(len(ids),len(items));self.assertEqual(len(items),59)
+    self.assertEqual(len(ids),len(items));self.assertEqual(len(items),69)
     self.assertEqual(len(profiles()),5)
     self.assertTrue(all(not i['available'] for i in empty['items'] if i['requires_imagery']))
     self.assertTrue(all(i['available'] and i['params']['imagery']=='real-imagery' for i in items if i['requires_imagery']))
     for i in [i for i in items if i['params'].get('renderer')=='raytrace']:
         self.assertTrue(i['experimental']);self.assertEqual(i['mode'],'png');self.assertEqual(i['params']['light_quality'],0)
     self.assertTrue({'43-dawn','44-sunset','45-bright','13-mono','14-pan-070','15-pan-143'}<=ids)
-    self.assertTrue(any(i['mode']=='live' for i in items));self.assertTrue(all('sensor' not in i['params'] for i in items if i['mode']=='live'))
+    self.assertTrue(any(i['mode']=='live' for i in items));self.assertEqual({i['params']['cloud_type'] for i in items if 'cloud_type' in i['params']},{'cumulus','stratus','cirrus','cumulonimbus'});self.assertTrue(all(i.get('gallery_opt_in') and i.get('min_zoom')==19 and i['mode']=='png' for i in items if 'geometry_relief_cm' in i['params']));self.assertTrue(all('sensor' not in i['params'] for i in items if i['mode']=='live'))
 
  def test_group_order_and_style_definitions(self):
     ids=['land','sea','forest','major-roads','streams','buildings','trees','lamps','real-imagery']

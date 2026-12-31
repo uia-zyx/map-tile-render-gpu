@@ -171,6 +171,7 @@ services:
     environment:
       <<: *renderer-environment
       MAP_RENDERER: cpu
+      MAP_OBLIQUE_BACKEND: cpu
       MAP_GPU_BACKEND: auto
       MAP_GPU_VENDOR: any
       MAP_REQUIRE_HARDWARE_GPU: "0"
@@ -182,6 +183,7 @@ services:
     environment:
       <<: *renderer-environment
       MAP_RENDERER: gpu
+      MAP_OBLIQUE_BACKEND: wgpu
       MAP_GPU_BACKEND: "${MAP_GPU_BACKEND:-auto}"
       MAP_GPU_VENDOR: nvidia
       MAP_REQUIRE_HARDWARE_GPU: "1"
@@ -207,10 +209,11 @@ services:
     environment:
       <<: *renderer-environment
       MAP_RENDERER: cuda
+      MAP_OBLIQUE_BACKEND: wgpu
       MAP_GPU_VENDOR: nvidia
       MAP_REQUIRE_HARDWARE_GPU: "1"
       MAP_CUDA_DEVICE: "${MAP_CUDA_DEVICE:-0}"
-      NVIDIA_DRIVER_CAPABILITIES: compute,utility
+      NVIDIA_DRIVER_CAPABILITIES: compute,graphics,utility
     deploy:
       resources:
         reservations:
@@ -230,6 +233,7 @@ services:
     environment:
       <<: *renderer-environment
       MAP_RENDERER: gpu
+      MAP_OBLIQUE_BACKEND: wgpu
       MAP_GPU_BACKEND: "${MAP_GPU_BACKEND:-auto}"
       MAP_GPU_VENDOR: "${MAP_AUTO_DRM_VENDOR:-any}"
       MAP_REQUIRE_HARDWARE_GPU: "1"
@@ -262,6 +266,7 @@ services:
     environment:
       <<: *renderer-environment
       MAP_RENDERER: gpu
+      MAP_OBLIQUE_BACKEND: wgpu
       MAP_GPU_BACKEND: gl
       MAP_GPU_VENDOR: nvidia
       MAP_REQUIRE_HARDWARE_GPU: "1"
@@ -269,7 +274,7 @@ services:
       GALLIUM_DRIVER: d3d12
       MESA_D3D12_DEFAULT_ADAPTER_NAME: "${MAP_WSLG_GPU_NAME:-NVIDIA}"
       LD_LIBRARY_PATH: /usr/lib/wsl/lib
-      NVIDIA_DRIVER_CAPABILITIES: compute,utility
+      NVIDIA_DRIVER_CAPABILITIES: compute,graphics,utility
     deploy:
       resources:
         reservations:

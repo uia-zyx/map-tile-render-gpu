@@ -1,5 +1,6 @@
 name: Windows native SDK portable bundle
 on:
+  workflow_call:
   workflow_dispatch:
   push:
     paths:
@@ -33,6 +34,7 @@ jobs:
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
       - uses: dtolnay/rust-toolchain@e7034d06f556bc56f6786eea364de027532b4da5
+      - uses: Swatinem/rust-cache@98c8021b550208e191a6a3145459bfc9fb29c4c0 # v2.8.0
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
         with:
           python-version: '3.12'
@@ -82,7 +84,9 @@ jobs:
           Copy-Item sdk/native/rustmap_sdk.h,sdk/native/fixture.json,sdk/native/python_smoke.py "$out/native/"
           Copy-Item -Recurse sdk/go "$out/go"
           Copy-Item -Recurse sdk/php "$out/php"
-          Copy-Item target/package/rustmap-studio-0.1.0.crate,sdk/examples/render_vector.rs "$out/rust/"
+          $version = python -c "import tomllib; print(tomllib.load(open('Cargo.toml','rb'))['package']['version'])"
+          if ($LASTEXITCODE -ne 0) { throw 'SDK version read failed' }
+          Copy-Item "target/package/rustmap-studio-$version.crate",sdk/examples/render_vector.rs "$out/rust/"
           Copy-Item sdk/windows/README.md "$out/README.md"
           Copy-Item sdk/windows/smoke.ps1,LICENSE "$out/"
           (Get-Content sdk/README.md -Raw).Replace('../docs/cog-preparation.md',"https://github.com/uia-zyx/rust-map-studio/blob/$env:GITHUB_SHA/docs/cog-preparation.md") | Set-Content -Encoding utf8 "$out/SDK-REFERENCE.md"
@@ -118,4 +122,9 @@ jobs:
         with:
           name: rustmap-sdk-windows-x64-internal
           path: ${{ runner.temp }}/native-sdk-windows-extracted/
+          if-no-files-found: error
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: rustmap-sdk-windows-x64-archive
+          path: ${{ runner.temp }}/rustmap-sdk-windows-x64.zip
           if-no-files-found: error

@@ -25,12 +25,30 @@ with (OUT/'native-server.log').open('wb') as log:
    time.sleep(.1)
   else:raise AssertionError('native server readiness')
   cap=json.loads(get(base,'/tiles3d/capabilities')[0]);assert cap['enabled'] and cap['renderer']=='cpu-reference'
+  assert {'day','bright','dawn','sunset','night'}<=set(cap['lighting'])
+  assert {'auto','cumulus','stratus','cirrus','cumulonimbus'}<=set(cap['weather']['cloud_types'])
+  assert cap['raytrace']['backend']=='cpu-bvh' and cap['raytrace']['available'] and not cap['raytrace']['hardware']
   z=17;n=1<<z;lon,lat=37.596,55.746;x=int((lon+180)/360*n);y=int((1-math.asinh(math.tan(math.radians(lat)))/math.pi)/2*n)
   path=f'/tiles3d/{z}/{x}/{y}.png';day,head,cold=get(base,path+'?tilt=45&azimuth=135&lighting=day');assert day[:8]==b'\x89PNG\r\n\x1a\n' and head['x-map-3d-cache']=='rendered'
   warm,header,warm_ms=get(base,path+'?tilt=45&azimuth=135&lighting=day');assert day==warm and header['x-map-3d-cache']=='hit'
   sibling_path=f'/tiles3d/{z}/{x^1}/{y}.png';sib,header,sibling_ms=get(base,sibling_path+'?tilt=45&azimuth=135&lighting=day');assert header['x-map-3d-cache']=='hit'
   night,header,night_ms=get(base,path+'?tilt=45&azimuth=135&lighting=night');assert night!=day and header['x-map-3d-cache']=='rendered'
   top,_,_=get(base,path+'?tilt=0&azimuth=135&lighting=day');assert top!=day
+  # Actual distinct V17 sun directions and bounded cloud profile; verify the
+  # PNG route and profile cache keys, not only advertised capability strings.
+  solar=[]
+  for mode in ('bright','dawn','sunset'):
+   pth=path+'?tilt=30&lighting='+mode+'&quality=performance'
+   png,h,_=get(base,pth);assert png[:8]==b'\x89PNG\r\n\x1a\n' and h['x-map-3d-backend']=='cpu-reference' and h['x-map-3d-cache']=='rendered'
+   assert get(base,pth)[0]==png
+   solar.append(png);(OUT/f'solar-{mode}.png').write_bytes(png)
+  assert len(set(solar))==3
+  clouds=[]
+  for cloud in ('cumulus','cirrus'):
+   pth=path+'?tilt=30&weather=cloudy&weather_intensity=75&cloud_type='+cloud+'&quality=performance'
+   png,h,_=get(base,pth);assert h['x-map-3d-cloud-type']==cloud and h['x-map-3d-cache']=='rendered'
+   clouds.append(png);(OUT/f'cloud-{cloud}.png').write_bytes(png)
+  assert clouds[0]!=clouds[1]
   # Sensor output is marked synthetic, parameter-specific and cacheable.
   assert 'x-map-imagery' not in head
   # Actual enhanced geometry lighting, independent cache identity.

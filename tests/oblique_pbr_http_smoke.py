@@ -55,6 +55,11 @@ with tempfile.TemporaryDirectory(prefix="rustmap-pbr-http-") as tmp,(OUT/"server
         warm,h,warm_ms=get(base,path);assert day==warm and h["x-map-3d-cache"]=="hit"
         sib=project+f"/tiles3d/{z}/{x^1}/{y}.png?tilt=45&azimuth=135&lighting=day";_,h,sibling_ms=get(base,sib);assert h["x-map-3d-cache"]=="hit"
         night,h,night_ms=get(base,path.replace("lighting=day","lighting=night"));assert night!=day and h["x-map-3d-cache"]=="rendered"
+        dawn,h,_=get(base,path.replace("lighting=day","lighting=dawn")+"&quality=performance")
+        assert h["x-map-3d-backend"]==cap["renderer"] and h["x-map-3d-cache"]=="rendered" and dawn!=day
+        sunset,h,_=get(base,path.replace("lighting=day","lighting=sunset")+"&quality=performance")
+        assert h["x-map-3d-backend"]==cap["renderer"] and h["x-map-3d-cache"]=="rendered" and sunset!=dawn
+        (OUT/"gpu-dawn.png").write_bytes(dawn);(OUT/"gpu-sunset.png").write_bytes(sunset)
         draft=saved["active"];building=next(v for v in draft["nodes"] if v["id"]=="buildings");building["style"]["scene3d"]["material"]=mat("unlit",.95)
         revision=send(base,project,"PUT",draft);assert revision["revision"]!=saved["revision"]
         changed,h,changed_ms=get(base,path);assert changed!=day and h["x-map-3d-cache"]=="rendered"

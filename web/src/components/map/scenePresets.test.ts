@@ -20,4 +20,13 @@ describe('ready example camera presets',()=>{
   expect(presetUsable({...p,requires_imagery:true},ctx)).toBe(false);
   expect(presetUsable(p,{...ctx,live:true})).toBe(false);
  });
+ it('gates shafts, high-zoom relief and cloud profile metadata on runtime capabilities',()=>{
+  const shafts={...p,requires_geometry_visibility:true};expect(presetUsable(shafts,ctx)).toBe(false);expect(presetUsable(shafts,{...ctx,volumeGeometryVisibility:true})).toBe(true);
+  const relief={...p,min_zoom:19,max_zoom:22,recommended_zoom:20,params:{...p.params,geometry_relief_cm:15}};
+  expect(presetUsable(relief,{...ctx,geometryRelief:true,zoom:17})).toBe(false);
+  expect(presetCamera(relief,defaultObliqueCamera,{...ctx,geometryRelief:true,zoom:20})?.geometryReliefCm).toBe(15);
+  const cloud={...p,params:{...p.params,cloud_type:'cirrus'}};
+  expect(presetUsable(cloud,ctx)).toBe(false);
+  expect(presetCamera(cloud,defaultObliqueCamera,{...ctx,cloudTypes:['cirrus']})?.cloudType).toBe('cirrus');
+ });
 });

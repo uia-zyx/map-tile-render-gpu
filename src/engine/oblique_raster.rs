@@ -69,7 +69,7 @@ pub struct Triangle {
     pub shadow:bool,
 }
 #[derive(Default)]
-pub struct Mesh { triangles:Vec<Triangle>, draped:Vec<bool>, roofs:Vec<bool>, material_surfaces:Vec<Option<super::building_material::MaterialSurface>>, foliage:Vec<Option<[[f32;2];3]>>, dem_surface:bool, imagery:Option<super::oblique_imagery::ImageryGrid>, imagery_roofs:bool }
+pub struct Mesh { triangles:Vec<Triangle>, draped:Vec<bool>, roofs:Vec<bool>, material_surfaces:Vec<Option<super::building_material::MaterialSurface>>, foliage:Vec<Option<[[f32;2];3]>>, dem_surface:bool, imagery:Option<super::oblique_imagery::ImageryGrid>, imagery_roofs:bool, roof_relief_requested:bool, roof_relief_known:std::collections::BTreeMap<usize,f64> }
 impl Mesh {
     pub fn triangles(&self)->&[Triangle]{&self.triangles}
     pub fn dem_surface(&self)->bool{self.dem_surface}
@@ -85,6 +85,15 @@ impl Mesh {
     /// building roofs. Defaults to ground-only; not a facade texture.
     pub fn set_imagery_roofs(&mut self,enabled:bool){self.imagery_roofs=enabled;}
     pub fn imagery_roofs(&self)->bool{self.imagery_roofs&&self.imagery.is_some()&&self.dem_surface}
+    /// Optional synthetic geometry relief is collected only for explicitly
+    /// supplied-height source roofs, after physical DEM grounding.
+    pub fn enable_roof_relief(&mut self){self.roof_relief_requested=true;}
+    pub fn roof_relief_enabled(&self)->bool{self.roof_relief_requested}
+    pub fn mark_known_roof_faces(&mut self,start:usize,max_depth_m:f64){
+        if !self.roof_relief_requested||!max_depth_m.is_finite()||max_depth_m<=0.{return}
+        for i in start..self.triangles.len(){if self.is_roof(i)&&self.material_surface(i).is_some(){self.roof_relief_known.insert(i,max_depth_m.min(0.30));}}
+    }
+    pub(super) fn roof_relief_depth(&self,index:usize)->Option<f64>{self.roof_relief_known.get(&index).copied()}
     pub fn is_roof(&self,index:usize)->bool{self.roofs.get(index).copied().unwrap_or(false)}
     pub fn material_surface(&self,index:usize)->Option<&super::building_material::MaterialSurface>{self.material_surfaces.get(index).and_then(Option::as_ref)}
     pub(super) fn set_material_surface(&mut self,index:usize,surface:Option<super::building_material::MaterialSurface>){
@@ -100,6 +109,11 @@ impl Mesh {
     }
     pub fn uses_imagery(&self,index:usize)->bool{self.imagery.is_some()&&self.dem_surface&&self.foliage_uv(index).is_none()&&self.triangles.get(index).is_some_and(|t|!t.shadow&&(t.order==0||self.is_draped(index)||(self.imagery_roofs&&self.is_roof(index))))}
     pub fn clear_flat_shadow_geometry(&mut self){
+        if !self.roof_relief_known.is_empty(){
+            let mut next=std::collections::BTreeMap::new();let mut j=0;
+            for (i,t) in self.triangles.iter().enumerate(){if !t.shadow{if let Some(v)=self.roof_relief_known.get(&i){next.insert(j,*v);}j+=1;}}
+            self.roof_relief_known=next;
+        }
         let mut i=0;
         self.draped.retain(|_|{let keep=!self.triangles[i].shadow;i+=1;keep});
         let mut j=0;self.roofs.retain(|_|{let keep=!self.triangles[j].shadow;j+=1;keep});
@@ -111,11 +125,11 @@ impl Mesh {
     pub fn is_draped(&self,index:usize)->bool{self.draped.get(index).copied().unwrap_or(false)}
     pub(super) fn add_draped(&mut self,t:Triangle)->Result<(),Error>{self.add(t)?;if let Some(v)=self.draped.last_mut(){*v=true;}Ok(())}
     pub fn set_dem_surface(&mut self,v:bool){self.dem_surface=v}
-    pub(super) fn truncate(&mut self,start:usize){self.triangles.truncate(start);self.draped.truncate(start);self.roofs.truncate(start);self.material_surfaces.truncate(start);self.foliage.truncate(start)}
-    pub(super) fn take_tail(&mut self,start:usize)->Vec<Triangle>{self.draped.truncate(start);self.roofs.truncate(start);self.material_surfaces.truncate(start);self.foliage.truncate(start);self.triangles.split_off(start)}
+    pub(super) fn truncate(&mut self,start:usize){self.triangles.truncate(start);self.draped.truncate(start);self.roofs.truncate(start);self.material_surfaces.truncate(start);self.foliage.truncate(start);self.roof_relief_known.retain(|i,_|*i<start)}
+    pub(super) fn take_tail(&mut self,start:usize)->Vec<Triangle>{self.draped.truncate(start);self.roofs.truncate(start);self.material_surfaces.truncate(start);self.foliage.truncate(start);self.roof_relief_known.retain(|i,_|*i<start);self.triangles.split_off(start)}
     pub(super) fn translate_nonshadow_from(&mut self,start:usize,dz:f64)->Result<(),Error>{
-        let tags:Vec<_>=(start..self.triangles.len()).map(|i|(self.is_roof(i),self.material_surface(i).copied(),self.foliage_uv(i))).collect();
-        let tail=self.take_tail(start);for (mut t,(roof,surface,leaf)) in tail.into_iter().zip(tags).filter(|(t,_)|!t.shadow){for p in &mut t.vertices{p[2]+=dz}if let Some(uv)=leaf{self.add_foliage(t,uv)?}else if roof{self.add_roof(t)?}else{self.add(t)?}self.set_material_surface(self.triangles.len()-1,surface);}Ok(())
+        let tags:Vec<_>=(start..self.triangles.len()).map(|i|(self.is_roof(i),self.material_surface(i).copied(),self.foliage_uv(i),self.roof_relief_depth(i))).collect();
+        let tail=self.take_tail(start);for (mut t,(roof,surface,leaf,relief)) in tail.into_iter().zip(tags).filter(|(t,_)|!t.shadow){for p in &mut t.vertices{p[2]+=dz}if let Some(uv)=leaf{self.add_foliage(t,uv)?}else if roof{self.add_roof(t)?}else{self.add(t)?}self.set_material_surface(self.triangles.len()-1,surface);if let Some(depth)=relief{self.roof_relief_known.insert(self.triangles.len()-1,depth);}}Ok(())
     }
     pub fn add(&mut self, t:Triangle)->Result<(),Error>{
         if self.triangles.len()>=MAX_TRIANGLES{return Err(Error("3D triangle budget exceeded; zoom in"));}

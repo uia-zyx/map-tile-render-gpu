@@ -21,22 +21,33 @@ impl Bounds{
  fn empty()->Self{Self{lo:[f64::INFINITY;3],hi:[f64::NEG_INFINITY;3]}}
  fn add(self,p:V)->Self{Self{lo:std::array::from_fn(|i|self.lo[i].min(p[i])),hi:std::array::from_fn(|i|self.hi[i].max(p[i]))}}
  fn merge(self,b:Self)->Self{self.add(b.lo).add(b.hi)}
- fn intersects(self,ray:Ray,mut lo:f64,mut hi:f64)->bool{
+ // Slab interval starts at the positive ray epsilon and is clipped to
+ // current maximum distance. Precomputed reciprocal avoids three divisions
+ // per visited node, including shadow rays. Parallel axes retain exact
+ // conservative bounds checks and never multiply infinity by zero.
+ fn entry(self,ray:Ray,inv:V,mut lo:f64,mut hi:f64)->Option<f64>{
   for i in 0..3{
-   if ray.dir[i].abs()<1e-15{if ray.origin[i]<self.lo[i]-EPS||ray.origin[i]>self.hi[i]+EPS{return false}}
-   else{let a=(self.lo[i]-ray.origin[i]-EPS)/ray.dir[i];let b=(self.hi[i]-ray.origin[i]+EPS)/ray.dir[i];lo=lo.max(a.min(b));hi=hi.min(a.max(b));if lo>hi{return false}}
-  }true
+   if inv[i]==0.{if ray.origin[i]<self.lo[i]-EPS||ray.origin[i]>self.hi[i]+EPS{return None}}
+   else{let a=(self.lo[i]-ray.origin[i]-EPS)*inv[i];let b=(self.hi[i]-ray.origin[i]+EPS)*inv[i];lo=lo.max(a.min(b));hi=hi.min(a.max(b));if lo>hi{return None}}
+  }Some(lo)
  }
 }
-#[derive(Clone,Copy)]struct Face{index:usize,bounds:Bounds,center:V,normal:V,leaf_mip:usize,uv_footprint:f64}
-#[derive(Clone,Copy)]struct Node{bounds:Bounds,children:Option<[usize;2]>,start:usize,len:usize}
-struct Bvh<'a>{mesh:&'a Mesh,faces:Vec<Face>,nodes:Vec<Node>}
+#[derive(Clone,Copy)]struct BuildFace{index:usize,bounds:Bounds,center:V,normal:V,leaf_mip:usize,uv_footprint:f64}
+// Traversal leaves are contiguous. Bounds and centroids are construction-only;
+// store exact precomputed edge vectors instead of reloading source triangles
+// and subtracting the same endpoints for every ray.
+#[derive(Clone,Copy)]struct Face{index:usize,v0:V,e1:V,e2:V}
+#[derive(Clone,Copy)]struct FaceMeta{normal:V,leaf_mip:usize,uv_footprint:f64}
+// A compact 64-byte node: nonzero len denotes a leaf, otherwise children.
+// Total node count is bounded by 2*MAX_TRIANGLES, well below u32::MAX.
+#[derive(Clone,Copy)]struct Node{bounds:Bounds,left:u32,right:u32,start:u32,len:u32}
+struct Bvh<'a>{mesh:&'a Mesh,faces:Vec<Face>,meta:Vec<FaceMeta>,nodes:Vec<Node>}
 #[derive(Clone,Copy,Debug)]struct Hit{index:usize,t:f64,w:[f64;3],normal:V,leaf_mip:usize,uv_footprint:f64}
-fn intersection(ray:Ray,v:[V;3])->Option<(f64,[f64;3])>{
- let e1=sub(v[1],v[0]);let e2=sub(v[2],v[0]);let p=cross(ray.dir,e2);let det=dot(e1,p);
+fn intersection(ray:Ray,f:&Face)->Option<(f64,[f64;3])>{
+ let p=cross(ray.dir,f.e2);let det=dot(f.e1,p);
  if det.abs()<1e-12{return None}
- let inv=det.recip();let s=sub(ray.origin,v[0]);let u=dot(s,p)*inv;
- let q=cross(s,e1);let w=dot(ray.dir,q)*inv;let t=dot(e2,q)*inv;
+ let inv=det.recip();let s=sub(ray.origin,f.v0);let u=dot(s,p)*inv;
+ let q=cross(s,f.e1);let w=dot(ray.dir,q)*inv;let t=dot(f.e2,q)*inv;
  (u>=-1e-10&&w>=-1e-10&&u+w<=1.+1e-10&&t>=EPS&&t.is_finite()).then_some((t,[1.-u-w,u,w]))
 }
 fn camera_dir(camera:Camera)->V{let a=f64::from(camera.azimuth).to_radians();let t=f64::from(camera.tilt).to_radians();[-a.sin()*t.sin(),-a.cos()*t.sin(),-t.cos()]}
@@ -47,9 +58,46 @@ fn uv_gradient(v:[[f64;2];3],uv:[[f32;2];3])->f64{
  let g=|i:usize|{let a=f64::from(uv[1][i]-uv[0][i]);let b=f64::from(uv[2][i]-uv[0][i]);[(a*y2-b*y1)/d,(x1*b-x2*a)/d]};
  let a=g(0);let b=g(1);a[0].hypot(b[0]).max(a[1].hypot(b[1]))
 }
+const BINS:usize=12;
+fn area(b:Bounds)->f64{
+ let x=(b.hi[0]-b.lo[0]).max(0.);let y=(b.hi[1]-b.lo[1]).max(0.);let z=(b.hi[2]-b.lo[2]).max(0.);2.*(x*y+y*z+z*x)
+}
+#[derive(Clone,Copy)]struct Bin{bounds:Bounds,count:usize}
+impl Bin{
+ fn empty()->Self{Self{bounds:Bounds::empty(),count:0}}
+ fn append(self,b:Self)->Self{if b.count==0{self}else if self.count==0{b}else{Self{bounds:self.bounds.merge(b.bounds),count:self.count+b.count}}}
+}
+fn bin_at(center:f64,lo:f64,scale:f64)->usize{(((center-lo)*scale)as usize).min(BINS-1)}
+/// Bounded binned surface-area heuristic. Keep each side at least a
+/// quarter of the primitives, so a pathological overlapping scene cannot
+/// exhaust the fixed traversal-stack depth. A median remains the fallback.
+fn sah_partition(faces:&mut[BuildFace],bounds:Bounds)->usize{
+ let len=faces.len();let center=faces.iter().fold(Bounds::empty(),|b,f|b.add(f.center));
+ let minimum=(len/4).max(1);let mut best:Option<(f64,usize,usize,f64,f64)>=None;
+ if len>=LEAF*2{for axis in 0..3{
+  let lo=center.lo[axis];let width=center.hi[axis]-lo;
+  if !width.is_finite()||width<=EPS{continue}
+  let scale=BINS as f64/width;let mut bins=[Bin::empty();BINS];
+  for f in faces.iter(){let i=bin_at(f.center[axis],lo,scale);bins[i]=bins[i].append(Bin{bounds:f.bounds,count:1});}
+  let mut prefix=[Bin::empty();BINS];let mut suffix=[Bin::empty();BINS];let mut a=Bin::empty();let mut b=Bin::empty();
+  for i in 0..BINS{a=a.append(bins[i]);prefix[i]=a;b=b.append(bins[BINS-1-i]);suffix[BINS-1-i]=b;}
+  for i in 0..BINS-1{let used=prefix[i];let rest=suffix[i+1];
+   if used.count<minimum||rest.count<minimum{continue}
+   let cost=area(used.bounds)*used.count as f64+area(rest.bounds)*rest.count as f64;
+   if best.is_none_or(|v|cost<v.0){best=Some((cost,axis,i,lo,scale));}
+  }
+ }}
+ if let Some((_,axis,split,lo,scale))=best{
+  let mut i=0;let mut j=len;
+  while i<j{if bin_at(faces[i].center[axis],lo,scale)<=split{i+=1}else{j-=1;faces.swap(i,j);}}
+  if i>=minimum&&len-i>=minimum{return i}
+ }
+ let axis=(0..3).max_by(|a,b|(bounds.hi[*a]-bounds.lo[*a]).total_cmp(&(bounds.hi[*b]-bounds.lo[*b]))).unwrap();
+ let mid=len/2;faces.select_nth_unstable_by(mid,|a,b|a.center[axis].total_cmp(&b.center[axis]).then(a.index.cmp(&b.index)));mid
+}
 impl<'a>Bvh<'a>{
  fn new(mesh:&'a Mesh,camera:Camera,m:f64)->Self{
-  let mut faces=Vec::new();
+  let mut build_faces=Vec::new();
   for (index,t) in mesh.triangles().iter().enumerate(){if t.shadow{continue}
    let bounds=t.vertices.into_iter().fold(Bounds::empty(),Bounds::add);
    let normal=unit(cross(sub(t.vertices[1],t.vertices[0]),sub(t.vertices[2],t.vertices[0])));
@@ -57,39 +105,56 @@ impl<'a>Bvh<'a>{
    let projected=t.vertices.map(|v|screen(v,camera,m));
    let leaf_mip=mesh.foliage_uv(index).map_or(0,|uv|super::scene_assets::leaf_mip_for_projection(projected,uv));
    let uv_footprint=mesh.material_surface(index).map_or(0.,|s|uv_gradient(projected,s.uv));
-   faces.push(Face{index,bounds,center:mul(add(bounds.lo,bounds.hi),0.5),normal,leaf_mip,uv_footprint});
+   build_faces.push(BuildFace{index,bounds,center:mul(add(bounds.lo,bounds.hi),0.5),normal,leaf_mip,uv_footprint});
   }
-  let mut s=Self{mesh,faces,nodes:Vec::new()};if !s.faces.is_empty(){s.build(0,s.faces.len());}s
+  let mut nodes=Vec::new();
+  let count=build_faces.len();if count>0{Self::build(&mut build_faces,&mut nodes,0,count);}
+  let mut faces=Vec::with_capacity(count);let mut meta=Vec::with_capacity(count);
+  for f in build_faces{let v=mesh.triangles()[f.index].vertices;faces.push(Face{index:f.index,v0:v[0],e1:sub(v[1],v[0]),e2:sub(v[2],v[0])});meta.push(FaceMeta{normal:f.normal,leaf_mip:f.leaf_mip,uv_footprint:f.uv_footprint});}
+  Self{mesh,faces,meta,nodes}
  }
- fn build(&mut self,start:usize,len:usize)->usize{
-  let bounds=self.faces[start..start+len].iter().fold(Bounds::empty(),|b,f|b.merge(f.bounds));
-  let index=self.nodes.len();self.nodes.push(Node{bounds,children:None,start,len});
+ fn build(faces:&mut[BuildFace],nodes:&mut Vec<Node>,start:usize,len:usize)->u32{
+  let bounds=faces[start..start+len].iter().fold(Bounds::empty(),|b,f|b.merge(f.bounds));
+  let index=nodes.len();nodes.push(Node{bounds,left:0,right:0,start:start as u32,len:len as u32});
   if len>LEAF{
-   let axis=(0..3).max_by(|a,b|(bounds.hi[*a]-bounds.lo[*a]).total_cmp(&(bounds.hi[*b]-bounds.lo[*b]))).unwrap();
-   let mid=len/2;self.faces[start..start+len].select_nth_unstable_by(mid,|a,b|a.center[axis].total_cmp(&b.center[axis]).then(a.index.cmp(&b.index)));
-   let l=self.build(start,mid);let r=self.build(start+mid,len-mid);self.nodes[index].children=Some([l,r]);
-  }index
+   let mid=sah_partition(&mut faces[start..start+len],bounds);
+   let l=Self::build(faces,nodes,start,mid);let r=Self::build(faces,nodes,start+mid,len-mid);nodes[index].left=l;nodes[index].right=r;nodes[index].len=0;
+  }index as u32
  }
  fn trace(&self,ray:Ray,max_t:f64,ignore:Option<usize>,shadow:bool,work:&mut u64)->Result<Option<Hit>,Error>{
   if self.nodes.is_empty(){return Ok(None)}
-  let mut stack=[0usize;64];let mut len=1;let mut best:Option<Hit>=None;
+  let inv=ray.dir.map(|d|if d.abs()<1e-15{0.}else{d.recip()});
+  let charge=|work:&mut u64,n:u64|->Result<(),Error>{*work+=n;if *work>MAX_WORK{Err(Error("3D CPU ray tracing work budget exceeded; zoom in or switch to raster"))}else{Ok(())}};
+  charge(work,1)?;
+  let Some(entry)=self.nodes[0].bounds.entry(ray,inv,EPS,max_t)else{return Ok(None)};
+  // Entry distances are calculated once on push. Pop nearest child first
+  // so the closest hit can discard farther queued nodes without retesting
+  // their AABB. AABB tests and primitive tests remain individually budgeted.
+  let mut stack=[(0u32,0f64);64];stack[0]=(0,entry);let mut len=1;let mut best:Option<Hit>=None;
   while len>0{
-   len-=1;let node=self.nodes[stack[len]];
-   *work+=1;if *work>MAX_WORK{return Err(Error("3D CPU ray tracing work budget exceeded; zoom in or switch to raster"))}
+   len-=1;let(index,entry)=stack[len];
    let limit=best.map_or(max_t,|h|(h.t+EPS).min(max_t));
-   if !node.bounds.intersects(ray,EPS,limit){continue}
-   if let Some([a,b])=node.children{stack[len]=a;stack[len+1]=b;len+=2;continue}
-   for f in &self.faces[node.start..node.start+node.len]{
-    *work+=1;if *work>MAX_WORK{return Err(Error("3D CPU ray tracing work budget exceeded; zoom in or switch to raster"))}
+   if entry>limit{continue}
+   let node=&self.nodes[index as usize];
+   if node.len==0{
+    charge(work,2)?;
+    let a=self.nodes[node.left as usize].bounds.entry(ray,inv,EPS,limit);let b=self.nodes[node.right as usize].bounds.entry(ray,inv,EPS,limit);
+    match(a,b){
+     (Some(a),Some(b))=>{let (first,second)=if a<b{((node.left,a),(node.right,b))}else{((node.right,b),(node.left,a))};stack[len]=second;stack[len+1]=first;len+=2;},
+     (Some(a),None)=>{stack[len]=(node.left,a);len+=1;},(None,Some(b))=>{stack[len]=(node.right,b);len+=1;},(None,None)=>{}
+    }continue
+   }
+   for fi in node.start as usize..(node.start+node.len)as usize{let f=&self.faces[fi];
+    charge(work,1)?;
     if ignore==Some(f.index){continue}
-    let t=&self.mesh.triangles()[f.index];
-    let Some((dist,w))=intersection(ray,t.vertices)else{continue};
+    let Some((dist,w))=intersection(ray,f)else{continue};
     if dist>limit{continue}
+    let t=&self.mesh.triangles()[f.index];let meta=&self.meta[fi];
     if let Some(uv)=self.mesh.foliage_uv(f.index){
-     let leaf=super::scene_assets::leaf_sample(super::scene_assets::leaf_uv_at(uv,w),f.leaf_mip);
+     let leaf=super::scene_assets::leaf_sample(super::scene_assets::leaf_uv_at(uv,w),meta.leaf_mip);
      if leaf[3]<super::scene_assets::LEAF_ALPHA_CUTOFF{continue}
     }
-    let h=Hit{index:f.index,t:dist,w,normal:f.normal,leaf_mip:f.leaf_mip,uv_footprint:f.uv_footprint};
+    let h=Hit{index:f.index,t:dist,w,normal:meta.normal,leaf_mip:meta.leaf_mip,uv_footprint:meta.uv_footprint};
     if shadow{return Ok(Some(h))}
     let replace=best.is_none_or(|old|dist<old.t-EPS||((dist-old.t).abs()<=EPS&&(t.order,t.color,f.index)>(self.mesh.triangles()[old.index].order,self.mesh.triangles()[old.index].color,old.index)));
     if replace{best=Some(h)}
@@ -284,6 +349,20 @@ fn cone_dir(axis:V,radius:f64,phase:f64)->V{let [a,b]=basis(axis);unit(add(axis,
 /// bounded sampled sun disc and one rough reflection ray. Atmosphere hook
 /// receives linear color and actual world hit position before AA averaging.
 pub fn render_pbr(mesh:&Mesh,rect:TileRect,camera:Camera,background:[u8;3],light:Lighting,samples:u32,options:RayOptions,material:&dyn Fn(u32)->Option<RayMaterial>,atmosphere:&dyn Fn(V,V)->V)->Result<Rendered,Error>{
+ render_pbr_inner(mesh,rect,camera,background,light,samples,options,material,AtmospherePass::Simple(atmosphere))
+}
+/// Hit-aware atmospheric scattering may request actual geometry visibility
+/// from a participating-medium sample, independent of surface shadow rays.
+/// The same per-render work cap applies. No callback or additional ray work
+/// is performed by the ordinary clear/simple atmosphere entry point.
+pub fn render_pbr_with_volume_visibility(mesh:&Mesh,rect:TileRect,camera:Camera,background:[u8;3],light:Lighting,samples:u32,options:RayOptions,material:&dyn Fn(u32)->Option<RayMaterial>,atmosphere:&dyn Fn(V,V,&mut dyn FnMut(V,V)->Result<bool,Error>)->Result<V,Error>)->Result<Rendered,Error>{
+ render_pbr_inner(mesh,rect,camera,background,light,samples,options,material,AtmospherePass::Volume(atmosphere))
+}
+enum AtmospherePass<'a>{
+ Simple(&'a dyn Fn(V,V)->V),
+ Volume(&'a dyn Fn(V,V,&mut dyn FnMut(V,V)->Result<bool,Error>)->Result<V,Error>),
+}
+fn render_pbr_inner(mesh:&Mesh,rect:TileRect,camera:Camera,background:[u8;3],light:Lighting,samples:u32,options:RayOptions,material:&dyn Fn(u32)->Option<RayMaterial>,atmosphere:AtmospherePass<'_>)->Result<Rendered,Error>{
  if options.shadow>100||options.softness>8||options.ambient>100||options.relief>200||!matches!(samples,0|1|4){return Err(Error("invalid ray PBR settings"))}
  Camera::new(camera.tilt,camera.azimuth)?;TileRect::new(rect.z,rect.x,rect.y,rect.span)?.with_halo(rect.halo)?;
  let atlas=super::material_assets::cpu_atlas().map_err(|_|Error("built-in CPU PBR material atlas unavailable"))?;
@@ -343,7 +422,22 @@ pub fn render_pbr(mesh:&Mesh,rect:TileRect,camera:Camera,background:[u8;3],light
    // Soft shoulder consistent with the GPU raster PBR path, then actual
    // hit-aware atmosphere supplied by the caller in linear color.
    if surface.kind!=6{rgb=rgb.map(|v|v/(1.+v*0.22));}
-   rgb=atmosphere(point,rgb);
+   rgb=match &atmosphere{
+    AtmospherePass::Simple(shade)=>shade(point,rgb),
+    AtmospherePass::Volume(shade)=>{
+     let mut visible=|origin:V,direction:V|->Result<bool,Error>{
+      let length2=dot(direction,direction);
+      if origin.iter().any(|v|!v.is_finite())||!length2.is_finite()||length2<=1e-20{return Err(Error("invalid 3D atmospheric visibility ray"))}
+      // Charge the dispatch even when the mesh is empty; trace() charges
+      // each actual node/triangle test. The atmospheric integration must
+      // also bound its own density/visibility sample count.
+      work+=1;if work>MAX_WORK{return Err(Error("3D CPU ray tracing work budget exceeded; zoom in or switch to raster"))}
+      let dir=mul(direction,length2.sqrt().recip());let origin=add(origin,mul(dir,EPS*8.));
+      Ok(bvh.trace(Ray{origin,dir},f64::INFINITY,None,true,&mut work)?.is_none())
+     };
+     shade(point,rgb,&mut visible)?
+    }
+   };
    for i in 0..3{sum[i]+=rgb[i].clamp(0.,1.);}covered+=1;
   }
   if covered==0{rgba.extend([0,0,0,0]);}else{rgba.extend(sum.map(|x|srgb(x/f64::from(covered))));rgba.push(((covered*255+spp/2)/spp)as u8);}
@@ -395,6 +489,50 @@ pub fn render_pbr(mesh:&Mesh,rect:TileRect,camera:Camera,background:[u8;3],light
   let h=b.trace(ray,100.,None,false,&mut 0).unwrap().unwrap();
   let s=hit_surface(&m,h,ray.at(h.t),d,0.15,RayOptions::default(),&|_|Some(RayMaterial{kind:3,..Default::default()}),super::super::material_assets::cpu_atlas().unwrap());
   assert_eq!(s.base,[30,180,90].map(linear));
+ }
+ #[test]fn volume_visibility_uses_bvh_and_preserves_clear_path(){
+  let mut m=scene();let cam=Camera::new(0,0).unwrap();
+  m.triangle([[-10.,-10.,5.],[10.,-10.,5.],[0.,10.,5.]],[200;3],2,true).unwrap();
+  let r=TileRect::new(18,1<<17,(1<<17)-1,1).unwrap();
+  let opts=RayOptions{shadow:0,softness:0,..Default::default()};
+  let a=render_pbr(&m,r,cam,[120;3],Lighting::Day,1,opts,&|_|None,&|_,rgb|rgb).unwrap();
+  let clear=render_pbr_with_volume_visibility(&m,r,cam,[120;3],Lighting::Day,1,opts,&|_|None,&|_,rgb,_|Ok(rgb)).unwrap();
+  assert_eq!(a.rgba,clear.rgba);assert_eq!(a.tested_samples,clear.tested_samples);
+  let queries=std::cell::Cell::new(0usize);
+  let volume=render_pbr_with_volume_visibility(&m,r,cam,[120;3],Lighting::Day,1,opts,&|_|None,&|point,rgb,visible|{
+   if point[0].abs()<1.&&point[1].abs()<1.{
+    assert!(!visible([0.,0.,1.],[0.,0.,1.])?,"real triangle blocks overhead volume sample");
+    assert!(visible([30.,30.,1.],[0.,0.,2.])?,"disjoint ray is visible");
+    queries.set(queries.get()+1);Ok(mul(rgb,0.5))
+   }else{Ok(rgb)}
+  }).unwrap();
+  assert!(queries.get()>0);assert_ne!(a.rgba,volume.rgba);assert!(volume.tested_samples>a.tested_samples);
+ }
+ #[test]fn volume_visibility_rejects_invalid_ray_and_propagates_error(){
+  let m=scene();let r=TileRect::new(18,1<<17,(1<<17)-1,1).unwrap();
+  let err=render_pbr_with_volume_visibility(&m,r,Camera::default(),[120;3],Lighting::Day,1,RayOptions::default(),&|_|None,&|_,rgb,visible|{
+   let _=visible([0.,0.,0.],[0.;3])?;Ok(rgb)
+  }).unwrap_err();assert_eq!(err.0,"invalid 3D atmospheric visibility ray");
+ }
+ #[test]fn compact_nodes_and_parallel_slab_entry(){
+  assert_eq!(std::mem::size_of::<Node>(),64);
+  let b=Bounds{lo:[-1.,-1.,0.],hi:[1.,1.,2.]};
+  let ray=Ray{origin:[0.,0.,5.],dir:[0.,0.,-1.]};let inv=[0.,0.,-1.];
+  assert!((b.entry(ray,inv,EPS,100.).unwrap()-3.).abs()<EPS*1.1);
+  assert!(b.entry(Ray{origin:[2.,0.,5.],..ray},inv,EPS,100.).is_none());
+  assert!(b.entry(ray,inv,EPS,2.9).is_none());
+ }
+ #[test]fn nearer_geometry_and_equal_depth_layer_order_across_nodes(){
+  let mut m=Mesh::default();
+  // Multiple branches contain coplanar surfaces of different order and
+  // farther geometry. Traversal ordering must not change the tie winner.
+  for i in 0..24{
+   let z=if i<12{0.}else{5.};
+   m.triangle([[-10.,-10.,z],[10.,-10.,z],[0.,10.,z]],[i as u8;3],i,true).unwrap();
+  }
+  let b=Bvh::new(&m,Camera::default(),1.);let ray=Ray{origin:[0.,0.,20.],dir:[0.,0.,-1.]};
+  let h=b.trace(ray,100.,None,false,&mut 0).unwrap().unwrap();assert_eq!(h.index,23);assert!((h.t-15.).abs()<1e-9);
+  assert!(b.trace(ray,100.,Some(23),true,&mut 0).unwrap().is_some());
  }
  #[test]fn intersection_and_order(){
   let mut m=scene();m.triangle([[-10.,-10.,5.],[10.,-10.,5.],[0.,10.,5.]],[200;3],2,true).unwrap();

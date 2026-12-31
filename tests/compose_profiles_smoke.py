@@ -13,7 +13,7 @@ from tempfile import TemporaryDirectory
 root=Path(__file__).resolve().parents[1]
 cli=sys.argv[1:] or ["docker","compose"]
 env=dict(os.environ,MAP_RENDER_IMAGE="map-profile-smoke:test",MAP_CPU_IMAGE="map-cpu-smoke:test",
-         MAP_RENDERER="auto",MAP_GPU_BACKEND="vulkan",MAP_GPU_VENDOR="any",
+         MAP_RENDERER="auto",MAP_OBLIQUE_BACKEND="cpu",MAP_GPU_BACKEND="vulkan",MAP_GPU_VENDOR="any",
          MAP_REQUIRE_HARDWARE_GPU="0",MAP_GPU_DEVICE="/dev/null:/dev/null",
          MAP_SOURCE_REVISION="compose-proof", MAP_POSTGIS_POOL="0", MAP_MVT_ENABLE="1",
          MAP_TEGOLA_ACTIVATION="1", MAP_TEGOLA_HELPER_WORKERS="2", MAP_TEGOLA_MAX_WORKERS="3", MAP_POSTGIS_AUTO_BATCH="0",
@@ -113,6 +113,8 @@ def validate(root_dir,example):
         assert environment(cuda)["MAP_RENDERER"]=="cuda"
         assert environment(cuda)["MAP_REQUIRE_HARDWARE_GPU"]=="1"
         assert environment(cuda)["MAP_GPU_VENDOR"]=="nvidia"
+        assert environment(cuda)["MAP_OBLIQUE_BACKEND"]=="wgpu"
+        assert "graphics" in environment(cuda)["NVIDIA_DRIVER_CAPABILITIES"].split(",")
         drivers=cuda["deploy"]["resources"]["reservations"]["devices"]
         assert len(drivers)==1 and drivers[0]["driver"]=="nvidia" and drivers[0]["count"] in ("all",-1)
     else:
@@ -126,6 +128,7 @@ def validate(root_dir,example):
         assert renderer["image"]==("map-cpu-smoke:test" if service=="renderer-cpu" else "map-profile-smoke:test")
         assert renderer["ports"]==default["renderer"]["ports"]
         assert renderer.get("pull_policy")=="never"
+        assert environment(renderer)["MAP_OBLIQUE_BACKEND"]==("cpu" if service=="renderer-cpu" else "wgpu")
         assert environment(renderer)["MAP_SOURCE_REVISION"]=="compose-proof"
         assert environment(renderer)["MAP_POSTGIS_POOL"]=="0"
         assert environment(renderer)["MAP_MVT_ENABLE"]=="1"

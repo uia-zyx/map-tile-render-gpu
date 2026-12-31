@@ -246,6 +246,40 @@ def build_digest(context: Path, kind: str, version: str, revision: str, metadata
     return digest
 
 
+def smoke_3d(base: str, backend="cpu-reference"):
+    """Read packaged V17 capabilities and real bytes from native server."""
+    def read(path, timeout=60):
+        with urllib.request.urlopen(base+path, timeout=timeout) as response:
+            return response.read(4*1024*1024), response.headers
+    health=json.loads(read("/healthz")[0])
+    cap=json.loads(read("/tiles3d/capabilities")[0])
+    if not cap.get("enabled") or cap.get("renderer")!=backend:
+        raise ReleaseError("Packaged 3D renderer mismatch: "+backend)
+    if not {"day","bright","dawn","sunset","night"}.issubset(cap["lighting"]):
+        raise ReleaseError("Packaged solar profile support missing.")
+    if not {"auto","cumulus","stratus","cirrus","cumulonimbus"}.issubset(cap["weather"]["cloud_types"]):
+        raise ReleaseError("Packaged volumetric cloud profile support missing.")
+    if backend.startswith("wgpu-"):
+        if not cap.get("pbr") or not backend.endswith("-software"):
+            raise ReleaseError("Packaged hosted WGPU oracle must be software Vulkan.")
+    elif not cap["raytrace"]["available"] or cap["raytrace"]["hardware"]:
+        raise ReleaseError("Packaged CPU BVH capability missing or misclassified.")
+    view=health["view"];z=17;n=1<<z
+    x=int((view["lon"]+180)/360*n)
+    y=int((1-math.asinh(math.tan(math.radians(view["lat"])))/math.pi)/2*n)
+    path=f"/tiles3d/{z}/{x}/{y}.png?quality=performance&tilt=30"
+    day,h=read(path+"&lighting=day")
+    dawn,h2=read(path+"&lighting=dawn")
+    if day==dawn or not all(p.startswith(b"\x89PNG\r\n\x1a\n") for p in (day,dawn)):
+        raise ReleaseError("Packaged solar profile did not return distinct PNGs.")
+    if any(v.get("X-Map-3D-Backend")!=backend for v in (h,h2)):
+        raise ReleaseError("Packaged PNG backend diagnostic mismatch.")
+    if backend=="cpu-reference":
+        cloud,h3=read(path+"&weather=cloudy&cloud_type=cirrus&weather_intensity=75")
+        if not cloud.startswith(b"\x89PNG\r\n\x1a\n") or h3.get("X-Map-3D-Cloud-Type")!="cirrus" or cloud==day:
+            raise ReleaseError("Packaged cloud rendering diagnostic mismatch.")
+    print("Validated packaged 3D profiles:",backend,flush=True)
+
 def smoke_image(kind: str, digest: str, version: str, revision: str):
     name = IMAGE + "@" + digest
     run(["docker", "pull", name])
@@ -269,7 +303,7 @@ def smoke_image(kind: str, digest: str, version: str, revision: str):
         return
     # Real packaged CPU server + synthetic built-in demo, never a user store.
     container = run(["docker", "run", "-d", "-p", "127.0.0.1::8080",
-        "-e", "MAP_RENDERER=cpu", "-e", "MAP_REQUIRE_HARDWARE_GPU=0", name], capture=True).stdout.strip()
+        "-e", "MAP_RENDERER=cpu", "-e", "MAP_REQUIRE_HARDWARE_GPU=0", "-e", "MAP_OBLIQUE_BACKEND=cpu", name], capture=True).stdout.strip()
     if not re.fullmatch(r"[0-9a-f]{12,64}", container):
         raise ReleaseError("Unexpected smoke container ID.")
     try:
@@ -297,8 +331,35 @@ def smoke_image(kind: str, digest: str, version: str, revision: str):
         with urllib.request.urlopen(f"{base}/tiles/roads/{z}/{x}/{y}.png?renderer=cpu",timeout=20) as response:
             if not response.read(2*1024*1024).startswith(b"\x89PNG\r\n\x1a\n"):
                 raise ReleaseError("Packaged demo renderer did not return a PNG.")
+        smoke_3d(base)
+        run(["docker","exec",container,"sh","-ec",
+             "test -s /usr/share/doc/rustmap-studio/material-assets.json && test -s /usr/share/doc/rustmap-studio/scene-assets/leaf_cutout_provenance.json"])
     finally:
         run(["docker", "rm", "-f", container], check=False)
+
+    # The same packaged normal image must initialize its actual WGPU renderer;
+    # explicitly select software Vulkan and never claim physical hardware.
+    container=run(["docker","run","-d","-p","127.0.0.1::8080",
+        "-e","MAP_RENDERER=cpu","-e","MAP_OBLIQUE_BACKEND=wgpu",
+        "-e","MAP_GPU_BACKEND=vulkan","-e","MAP_GPU_VENDOR=any",
+        "-e","MAP_REQUIRE_HARDWARE_GPU=0",name],capture=True).stdout.strip()
+    if not re.fullmatch(r"[0-9a-f]{12,64}",container):
+        raise ReleaseError("Unexpected packaged WGPU container ID.")
+    try:
+        address=run(["docker","port",container,"8080/tcp"],capture=True).stdout.strip()
+        if not re.fullmatch(r"127\.0\.0\.1:[0-9]+",address):
+            raise ReleaseError("Unexpected WGPU smoke port.")
+        base="http://"+address
+        for _ in range(60):
+            try:
+                with urllib.request.urlopen(base+"/healthz",timeout=3) as response:
+                    if json.load(response).get("status")=="ok":break
+            except OSError:pass
+            time.sleep(1)
+        else:raise ReleaseError("Packaged WGPU renderer not ready.")
+        smoke_3d(base,"wgpu-vulkan-software")
+    finally:
+        run(["docker","rm","-f",container],check=False)
 
 
 def publish():

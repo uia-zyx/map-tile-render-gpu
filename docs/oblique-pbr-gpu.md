@@ -20,7 +20,14 @@ The caller may choose the existing independent CPU reference when the
 accelerated renderer is unavailable. GPU and CPU results intentionally differ
 and must not share PNG cache identity.
 
-## Real implemented shader and geometry parameters
+> **Current v0.2.0 update:** the statements in the initial proof below describe the
+> original prototype. The current native renderer has actual light-space shadows,
+> shared photographed CC0 material maps, measured DEM grounding, local imagery
+> drape, leaf cutouts, five solar modes and world-referenced volumetric clouds.
+> See [v0.2.0 release notes](release-v0.2.0.md) for supported Docker profiles
+> and release verification; physical GPU performance remains unmeasured.
+
+## Initial shader and geometry parameters (historical proof)
 
 - Per-layer material palette keyed by existing triangle layer order:
   neutral, water, grass, ground, masonry, asphalt, and unlit.

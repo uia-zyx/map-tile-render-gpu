@@ -40,6 +40,7 @@ def docker_plan(a,here):
     if a.gallery:
         gallery=command+['run','--rm','--no-deps','gallery','--span',str(a.gallery_span),'--imagery-layer','auto','--project-style',a.project_style]
         if a.gallery_zoom:gallery+=['--zoom',str(a.gallery_zoom)]
+        if a.gallery_lon is not None:gallery+=['--lon',str(a.gallery_lon),'--lat',str(a.gallery_lat)]
         if a.gallery_variants:gallery+=['--variants',a.gallery_variants]
         if a.gallery_allow_partial_imagery:gallery+=['--allow-partial-imagery']
         if a.gallery_include_raytrace:gallery+=['--include-raytrace']

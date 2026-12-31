@@ -1,3 +1,4 @@
+# syntax=docker/dockerfile:1.7
 # Persistent pinned Tegola Go library helper; no HTTP server or per-tile process.
 FROM golang:1.23.4-bookworm AS tegola-build
 WORKDIR /app/tools/tegola-ipc
@@ -9,7 +10,7 @@ RUN CGO_ENABLED=0 GOTOOLCHAIN=local go build -mod=readonly -trimpath -o /rms-teg
 FROM node:22-bookworm AS web-build
 WORKDIR /app/web
 COPY web/package.json web/package-lock.json ./
-RUN npm ci
+RUN --mount=type=cache,target=/root/.npm,sharing=locked npm ci --no-audit --no-fund
 COPY web/ ./
 RUN npm run build
 
@@ -18,12 +19,19 @@ WORKDIR /app
 COPY Cargo.toml Cargo.lock LICENSE ./
 COPY sdk/README.md sdk/README.md
 COPY sdk/examples/render_vector.rs sdk/examples/render_vector.rs
+# Dependency acquisition is independent from source/Studio edits. Rust assets
+# are embedded at compile time from the exact complete src tree below.
+RUN cargo fetch --locked
 COPY src src
 COPY examples/presets examples/presets
 COPY examples/tests/geometry_preparation_profile.rs examples/tests/geometry_preparation_profile.rs
-COPY web web
+# Only these checked-in HTML files are embedded by Rust. Vite compiles the
+# independent Studio source above; UI-only edits no longer rebuild native Rust.
+COPY web/legacy.html web/docs.html web/docs.en.html web/
 ARG MAP_FEATURES="ai-provider"
-RUN cargo build --release --locked --features "$MAP_FEATURES"
+RUN --mount=type=cache,id=rustmap-target-rust189,target=/app/target,sharing=locked \
+    cargo build --release --locked --bin map-tile-render-gpu --features "$MAP_FEATURES" \
+    && install -D -m 0755 target/release/map-tile-render-gpu /out/map-tile-render-gpu
 FROM debian:bookworm-slim AS runtime
 RUN apt-get update && apt-get install -y --no-install-recommends libvulkan1 vulkan-tools mesa-vulkan-drivers libegl1 libgl1 libglvnd0 libgl1-mesa-dri mesa-utils fonts-dejavu-core fonts-dejavu-extra fonts-liberation2 fonts-noto-core libsqlite3-0 libwebp7 gdal-bin python3-gdal python3-pil python3-cairo python3-pip poppler-utils ca-certificates curl && rm -rf /var/lib/apt/lists/* && useradd --system --uid 10001 --create-home renderer
 WORKDIR /app
@@ -31,10 +39,14 @@ WORKDIR /app
 RUN printf '%s\n' 'pygeomag==1.1.0 --hash=sha256:b08fc5de7ca545721e511f62a342d415a4d76e695fec28ef9ef255e994e6727b' > /tmp/map-wmm-requirements.txt && /usr/bin/python3 -m pip install --no-deps --only-binary=:all: --require-hashes --no-cache-dir --target /opt/map-python -r /tmp/map-wmm-requirements.txt && rm /tmp/map-wmm-requirements.txt
 ENV PYTHONPATH=/opt/map-python
 RUN install -d -o renderer -g renderer /app/projects
-COPY --from=build /app/target/release/map-tile-render-gpu /usr/local/bin/map-tile-render-gpu
+COPY --from=build /out/map-tile-render-gpu /usr/local/bin/map-tile-render-gpu
 COPY --from=tegola-build /rms-tegola-ipc /usr/local/bin/rms-tegola-ipc
 ENV MAP_TEGOLA_IPC_BINARY=/usr/local/bin/rms-tegola-ipc
 COPY --from=web-build /app/web/dist /app/web/dist
+# Keep actual CC0 asset provenance and MIT notices beside the native binary.
+COPY LICENSE /usr/share/doc/rustmap-studio/LICENSE
+COPY src/engine/material_assets/manifest.json /usr/share/doc/rustmap-studio/material-assets.json
+COPY src/engine/scene_assets/provenance.json src/engine/scene_assets/leaf_cutout_provenance.json src/engine/scene_assets/nature-license.md /usr/share/doc/rustmap-studio/scene-assets/
 COPY config.json config.civil.example.json config.catalog.example.json .
 COPY data data
 ENV MAP_BIND=0.0.0.0:8080 MAP_CONFIG=/app/config.json MAP_RENDERER=auto MAP_WEB_DIST=/app/web/dist
@@ -56,7 +68,7 @@ RUN nvcc --version && nvcc --ptx --gpu-architecture=compute_75 --fmad=false --pr
 
 FROM runtime AS cuda
 COPY --from=cuda-kernel /build/map-raster.ptx /build/map-raster-sm89.cubin /usr/local/share/map-tile-render-gpu/
-ENV MAP_RENDERER=cuda MAP_GPU_VENDOR=nvidia MAP_REQUIRE_HARDWARE_GPU=1 NVIDIA_DRIVER_CAPABILITIES=compute,utility
+ENV MAP_RENDERER=cuda MAP_GPU_VENDOR=nvidia MAP_REQUIRE_HARDWARE_GPU=1 MAP_OBLIQUE_BACKEND=wgpu NVIDIA_DRIVER_CAPABILITIES=compute,graphics,utility
 
 # Default CPU/wgpu image; optional codec is enabled only for eligible sources.
 FROM runtime AS default

@@ -1,4 +1,4 @@
-# RustMap Studio Python SDK (0.1.0)
+# RustMap Studio Python SDK (0.2.0)
 
 This package exposes **in-process rendering** via NativeRenderer, plus the optional typed HTTP client for server/project management.
 Install from the repository:

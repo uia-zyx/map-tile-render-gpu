@@ -15,4 +15,13 @@ describe('3D render settings',()=>{
   const old=obliqueParams({...defaultObliqueCamera,renderer:'raster',lightQuality:3},[]);
   expect(old.has('renderer')).toBe(false);expect(old.get('light_quality')).toBe('3');
  });
+ it('sends explicit cloud types only for active synthetic weather',()=>{
+  const active=obliqueParams({...defaultObliqueCamera,weather:'cloudy',cloudType:'cirrus',weatherIntensity:70},[]);
+  const clear=obliqueParams({...defaultObliqueCamera,weather:'clear',cloudType:'cirrus'},[]);
+  expect(active.get('cloud_type')).toBe('cirrus');expect(clear.has('cloud_type')).toBe(false);
+ });
+ it('sends roof geometry relief only when explicitly selected',()=>{
+  expect(obliqueParams({...defaultObliqueCamera,geometryReliefCm:20},[]).get('geometry_relief_cm')).toBe('20');
+  expect(obliqueParams(defaultObliqueCamera,[]).has('geometry_relief_cm')).toBe(false);
+ });
 });

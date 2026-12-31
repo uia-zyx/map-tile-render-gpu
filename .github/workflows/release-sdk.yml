@@ -1,0 +1,94 @@
+name: Publish versioned SDK release assets
+on:
+  release:
+    types: [published]
+permissions:
+  contents: read
+concurrency:
+  group: rustmap-sdk-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  gate:
+    if: github.repository == 'uia-zyx/rust-map-studio'
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify canonical released main commit and synchronized package versions
+        id: version
+        run: |
+          python3 - <<'PY'
+          import os, tomllib
+          from tools.release_docker import validate_ref
+          tag, sha = validate_ref()
+          version=tomllib.load(open("Cargo.toml","rb"))["package"]["version"]
+          python=tomllib.load(open("sdk/python/pyproject.toml","rb"))["project"]["version"]
+          assert tag=="v"+version and python==version
+          assert version in open("sdk/python/src/rustmap_studio/__init__.py").read()
+          with open(os.environ["GITHUB_OUTPUT"],"a") as out:
+              print("version="+version,file=out)
+          PY
+  sdk:
+    needs: gate
+    uses: ./.github/workflows/sdk.yml
+    permissions:
+      contents: read
+  windows:
+    needs: gate
+    uses: ./.github/workflows/sdk-windows-native.yml
+    permissions:
+      contents: read
+  attach:
+    needs: [gate, sdk, windows]
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: write
+    steps:
+      - name: Collect only verified artifacts from this exact release run
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.gate.outputs.version }}
+          GH_REPO: ${{ github.repository }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/sdk-release"
+          mkdir -p "$root"/{python,rust,linux,windows,upload}
+          gh run download "$GITHUB_RUN_ID" --name python-sdk-internal --dir "$root/python"
+          gh run download "$GITHUB_RUN_ID" --name rust-sdk-internal --dir "$root/rust"
+          gh run download "$GITHUB_RUN_ID" --name native-sdk-linux-internal --dir "$root/linux"
+          gh run download "$GITHUB_RUN_ID" --name rustmap-sdk-windows-x64-archive --dir "$root/windows"
+          test "$(cat "$root/linux/SOURCE-COMMIT")" = "$GITHUB_SHA"
+          test "$(cat "$root/linux/BUILD-PROFILE")" = release
+          (cd "$root/linux" && sha256sum --check SHA256SUMS)
+          python3 - "$root/windows/rustmap-sdk-windows-x64.zip" <<'PY'
+          import os,sys,zipfile
+          with zipfile.ZipFile(sys.argv[1]) as archive:
+              names={name.replace(chr(92),"/"):name for name in archive.namelist()}
+              assert "SOURCE-COMMIT" in names
+              assert archive.read(names["SOURCE-COMMIT"]).decode().strip()==os.environ["GITHUB_SHA"]
+              assert "bin/map_tile_render_gpu.dll" in names
+          PY
+          test -s "$root/rust/rustmap-studio-$VERSION.crate"
+          cp "$root/rust/rustmap-studio-$VERSION.crate" "$root/upload/"
+          cp "$root/python/"*"$VERSION"* "$root/upload/"
+          tar -czf "$root/upload/rustmap-sdk-$VERSION-linux-x64.tar.gz" -C "$root/linux" .
+          cp "$root/windows/rustmap-sdk-windows-x64.zip" "$root/upload/rustmap-sdk-$VERSION-windows-x64.zip"
+          (cd "$root/upload" && sha256sum * > "rustmap-sdk-$VERSION-SHA256SUMS")
+          # Existing release assets are never deleted or overwritten, even on rerun.
+          gh release view "v$VERSION" --json assets --jq '.assets[].name' > "$root/existing"
+          for file in "$root/upload/"*; do
+            if grep -Fxq "$(basename "$file")" "$root/existing"; then
+              echo "Refusing to overwrite existing release SDK asset: $(basename "$file")"; exit 1
+            fi
+          done
+          gh release upload "v$VERSION" "$root/upload/"*
+          gh release view "v$VERSION" --json assets --jq '.assets[].name' > "$root/published"
+          for file in "$root/upload/"*; do grep -Fxq "$(basename "$file")" "$root/published"; done

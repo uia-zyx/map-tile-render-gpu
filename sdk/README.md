@@ -285,7 +285,7 @@ third-party content inventory are verified, and the owner authorizes release. On
 configure PyPI trusted publishing, crates.io owner/authenticated release, and
 a signed versioned GitHub release. Never commit tokens. Build and verify from a
 clean commit before releasing; use TestPyPI first, verify installed wheels
-and crate consumers. Version 0.1.0 is a development SDK with an explicit C ABI v1 contract; public registry releases remain gated.
+and crate consumers. Version 0.2.0 is a development SDK with an explicit C ABI v1 contract; public registry releases remain gated.
 
 **Русский:** Rust SDK встраивается в программу и использует движок напрямую.
 Python, Go и PHP используют нативную библиотеку через C ABI v1. HTTP-клиент доступен отдельно для управления уже развёрнутым сервером. Собственный код и SDK распространяются по MIT; сторонние данные, шрифты и

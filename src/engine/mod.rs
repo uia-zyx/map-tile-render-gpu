@@ -34,3 +34,5 @@ pub mod oblique_road;
 pub mod building_material;
 
 pub mod building_compound;
+
+pub mod oblique_displacement;
