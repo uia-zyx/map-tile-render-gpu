@@ -237,9 +237,13 @@ with sync_playwright() as pw:
   # Explicitly exercise original full-kit components on software WebGL in a
   # bounded Settings view. Ordinary interaction tests above cover the automatic
   # low-cost fallback, which is the intended behavior on software renderers.
-  state=copy.deepcopy(project);c=browser.new_context(viewport={'width':1440,'height':900},color_scheme='light');c.route('**/*',route);p=c.new_page();p.goto(f'{base}/studio?project=audit&lang=ru&workspace=settings&glass=on');p.locator('#health[data-status=ok]').wait_for(state='attached',timeout=120000);p.locator('.studio-liquid-select').wait_for(timeout=120000);p.locator('.studio-liquid-button[data-glass-ready]').first.wait_for(timeout=120000)
+  state=copy.deepcopy(project);c=browser.new_context(viewport={'width':1440,'height':900},color_scheme='light');c.route('**/*',route);p=c.new_page();p.goto(f'{base}/studio?project=audit&lang=ru&workspace=settings&glass=on');p.locator('#health[data-status=ok]').wait_for(state='attached',timeout=120000);p.locator('.studio-liquid-select').wait_for(timeout=120000);p.locator('.studio-liquid-button[data-glass-host]').first.wait_for(timeout=120000)
   assert p.locator('.studio-liquid-card[data-glass-host]').count()>0 and p.locator('.studio-liquid-select [data-glass-host]').count()>0
-  p.screenshot(path=str(out/'1440-liquid-full-kit-settings.png'));print('LIQUID_GLASS_FULL_KIT_READY',p.locator('[data-glass-ready]').count(),flush=True);c.close()
+  assert p.locator('.studio-liquid-button[data-glass-host]>canvas').count()>0
+  p.screenshot(path=str(out/'1440-liquid-full-kit-settings.png'));print('LIQUID_GLASS_FULL_KIT_MOUNTED',p.locator('.studio-liquid-button[data-glass-host]').count(),'GPU_RASTER_READY',p.locator('[data-glass-ready]').count(),flush=True)
+  # The real SDK select and menu open/close without modifying the project. Software
+  # WebGL may use the original kit CSS fallback while its GPU shaders compile.
+  p.locator('.studio-liquid-select [data-glass-host]').click(timeout=90000);p.get_by_role('option',name='Прямой SQL · без кеша').wait_for(timeout=90000);p.keyboard.press('Escape');p.locator('.studio-liquid-action-trigger').wait_for(timeout=90000);p.locator('.studio-liquid-action-trigger').click(timeout=90000);p.get_by_role('menuitem',name='Топография').wait_for(timeout=90000);p.keyboard.press('Escape');c.close()
   # History navigation cannot bypass the unsaved style confirmation.
   state=copy.deepcopy(project);c=browser.new_context(viewport={'width':1440,'height':900});c.route('**/*',route);p=c.new_page();p.goto(f'{base}/studio?project=audit&lang=ru');p.locator('#health[data-status=ok]').wait_for(state='attached',timeout=90000);p.locator('.workspace-nav>button').nth(1).click();p.locator('.sources-workspace').wait_for();p.locator('.workspace-nav>button').nth(2).click();p.locator('[data-node-id="places"] .layer-name').click();p.locator('.style-editor').wait_for()
   p.get_by_text('Подписи объектов',exact=True).click();p.get_by_role('checkbox',name='Показывать подписи').check();p.get_by_text('Черновик',exact=True).wait_for();p.locator('.studio-project-title').get_by_text('Не сохранено',exact=True).wait_for();deny=[]
