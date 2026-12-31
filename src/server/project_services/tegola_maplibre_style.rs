@@ -172,10 +172,20 @@ fn paint_layers(l:&Layer,name:&str,geom:&str,member:Option<&str>,s:&Style,previe
    let text=json!(["case",["has",label.field],["concat",["to-string",["get",label.field]],label.suffix],""]);
    x["layout"]=json!({"text-field":label_text_at_tile_zoom(s,min,max,text),"text-font":label_font_stack(label),"text-size":label.size,"symbol-placement":if line{if label.repeat_distance>0.{"line"}else{"line-center"}}else{"point"},"text-offset":[label.offset_px[0]/f64::from(label.size),label.offset_px[1]/f64::from(label.size)]});
    if line&&label.repeat_distance>0.{x["layout"]["symbol-spacing"]=json!(label.repeat_distance.max(1.));}
+   if line{if let Some(limit)=curved_label_max_angle(label){x["layout"]["text-max-angle"]=limit;}}
    if let Some(paint)=label_paint(label,c.visible,min,max,c.opacity){x["paint"]=paint;out.push(x);}
   }
  }}
  out
+}
+
+/// Preserve the saved bend tolerance for curved road/water labels. Native
+/// PNG compares adjacent glyph tangents; MapLibre measures combined corner
+/// turns in a short line window. This is the closest supported control,
+/// not a claim of identical path placement or glyph metrics.
+fn curved_label_max_angle(label:&map_tile_render_gpu::labels::LabelStyle)->Option<Value>{
+ use map_tile_render_gpu::labels::LineLabelLayout;
+ (label.line_layout==LineLabelLayout::FollowCurve).then(||json!(label.max_turn_deg.unwrap_or(25.)))
 }
 
 /// Suppress inactive labels before MapLibre's symbol layout, not merely
@@ -284,6 +294,17 @@ mod tests{
   alternate.color[3]=0.;
   assert!(!alternate.active(alternate.min_zoom));
   assert!(label_paint(&alternate,true,-1,22,0.8).is_none());
+ }
+ #[test]
+ fn curved_label_preview_honors_saved_bend_tolerance_only_for_curves(){
+  use map_tile_render_gpu::labels::{LabelStyle,LineLabelLayout,Placement};
+  let mut label=LabelStyle::default();
+  assert_eq!(curved_label_max_angle(&label),None);
+  label.placement=Placement::Line;label.line_layout=LineLabelLayout::FollowCurve;
+  assert_eq!(curved_label_max_angle(&label),Some(json!(25.)));
+  for limit in [5.,35.,45.,60.]{label.max_turn_deg=Some(limit);assert_eq!(curved_label_max_angle(&label),Some(json!(limit)));}
+  label.line_layout=LineLabelLayout::Tangent;label.max_turn_deg=None;
+  assert_eq!(curved_label_max_angle(&label),None);
  }
  #[test]
  fn label_layout_scale_gate_uses_native_xyz_and_exact_category_fallback(){
