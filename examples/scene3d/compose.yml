@@ -19,12 +19,18 @@ services:
     <<: *base
     volumes:
       - scene-data:/app/projects:ro
+      - scene-cache:/app/store/cache
     environment:
       MAP_CONFIG: /app/projects/config.json
       MAP_DEM_CONFIG: /app/projects/dem-registry.json
       MAP_RENDERER: cpu
       MAP_OBLIQUE_BACKEND: "${MAP_OBLIQUE_BACKEND:-auto}"
       MAP_BIND: 0.0.0.0:8080
+      MAP_DISK_TILE_CACHE_MODE: "${MAP_DISK_TILE_CACHE_MODE:-read-write}"
+      MAP_DISK_TILE_CACHE_EPOCH: monaco-scene3d-v1
+      MAP_DISK_TILE_CACHE_DIR: /app/store/cache/scene-png
+      MAP_DISK_TILE_CACHE_MAX_MIB: "1024"
+      MAP_DISK_TILE_CACHE_TTL_SECS: "86400"
     ports: ["127.0.0.1:${MAP_SCENE_PORT:-8087}:8080"]
   gallery:
     <<: *base
@@ -34,4 +40,5 @@ services:
       renderer:
         condition: service_healthy
 volumes:
+  scene-cache:
   scene-data:

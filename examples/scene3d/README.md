@@ -12,7 +12,7 @@ docker compose run --rm prepare --accept-dem-license
 docker compose up -d renderer
 ```
 
-Open <http://127.0.0.1:8087>. This uses a dedicated named volume and the current repository build, not a pulled production release. The prepare step is explicit and verifies SHA256. Re-running it reuses verified source bytes and regenerates only this example's generated files; it rejects mismatched input rather than overwriting it. Nothing is imported into your regional data store. No credentials are needed. To stop: `docker compose down` (retains data).
+Open <http://127.0.0.1:8087>. This uses a dedicated named volume and the current repository build, not a pulled production release. The prepare step is explicit and verifies SHA256. Re-running it reuses verified source bytes and regenerates only this example's generated files; it rejects mismatched input rather than overwriting it. Nothing is imported into your regional data store. No credentials are needed. To stop: `docker compose down` (retains data and the dedicated derived PNG cache; no user cache is accessed). The example cache is limited to 1024 MiB; set `MAP_DISK_TILE_CACHE_MODE=off` to disable it.
 
 Create the 12-image gallery from the actual running server; it uses only native PNG tile responses, assembling them into mosaics with no external image manipulation except captions:
 
@@ -39,7 +39,7 @@ On Windows pass the full `.exe` path and use a Python environment that imports `
 python gallery.py http://127.0.0.1:8087 gallery
 ```
 
-The launcher uses `work/` by default, strips inherited `MAP_*` overrides so it cannot attach to your existing application store, and binds only loopback. `--port` sets a different port; `--work` must be a dedicated empty/new directory or a previously initialized demo directory. `--backend cpu` explicitly selects the reference renderer. `--pbf` and `--dem` accept exact pinned local inputs for offline preparation. The pinned Geofabrik download may cease to be published in future: keep the original file locally; silently substituting latest would not reproduce this fixture.
+The launcher uses `work/` by default, strips inherited `MAP_*` overrides so it cannot attach to your existing application store, and binds only loopback. `--port` sets a different port; `--work` must be a dedicated empty/new directory or a previously initialized demo directory. `--backend cpu` explicitly selects the reference renderer. `--cache off` disables the isolated derived PNG disk cache. `--pbf` and `--dem` accept exact pinned local inputs for offline preparation. The pinned Geofabrik download may cease to be published in future: keep the original file locally; silently substituting latest would not reproduce this fixture.
 
 ## Provenance and visual limitations
 

@@ -14,6 +14,7 @@ p.add_argument('--binary',default='map-tile-render-gpu',help='Path to integrated
 p.add_argument('--work',type=Path,default=here/'work')
 p.add_argument('--port',type=int,default=8087)
 p.add_argument('--backend',choices=['auto','cpu','wgpu'],default='auto')
+p.add_argument('--cache',choices=['off','write','read-write'],default='read-write')
 p.add_argument('--accept-dem-license',action='store_true')
 p.add_argument('--pbf',type=Path)
 p.add_argument('--dem',type=Path)
@@ -32,7 +33,7 @@ subprocess.run(args,check=True)
 # Explicitly pass only executable environment plus known renderer values; don't
 # inherit MAP_* project, DB, cache, source or credential overrides.
 env={k:v for k,v in os.environ.items() if not k.startswith('MAP_')}
-env.update(MAP_CONFIG=str(work/'config.json'),MAP_DEM_CONFIG=str(work/'dem-registry.json'),MAP_BIND=f'127.0.0.1:{a.port}',MAP_RENDERER='cpu',MAP_OBLIQUE_BACKEND=a.backend)
+env.update(MAP_CONFIG=str(work/'config.json'),MAP_DEM_CONFIG=str(work/'dem-registry.json'),MAP_BIND=f'127.0.0.1:{a.port}',MAP_RENDERER='cpu',MAP_OBLIQUE_BACKEND=a.backend,MAP_DISK_TILE_CACHE_MODE=a.cache,MAP_DISK_TILE_CACHE_EPOCH='monaco-scene3d-v1',MAP_DISK_TILE_CACHE_DIR=str(work/'cache'),MAP_DISK_TILE_CACHE_MAX_MIB='1024',MAP_DISK_TILE_CACHE_TTL_SECS='86400')
 web=here.parent.parent/'web'/'dist'
 if web.is_dir():env['MAP_WEB_DIST']=str(web)
 print(f'RustMap synthetic Monaco scene: http://127.0.0.1:{a.port}',flush=True)
