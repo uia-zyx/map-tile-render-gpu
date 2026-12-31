@@ -16,24 +16,24 @@ BEGIN
  SELECT manifest INTO STRICT m FROM region_control.active;
  IF m#>>'{settings,import_profile}' IS DISTINCT FROM 'osmium' THEN RAISE EXCEPTION 'new import not Osmium'; END IF;
  IF EXISTS (SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname IN ('region_raw','region_middle','region_meta')) THEN RAISE EXCEPTION 'unexpected scratch relations retained'; END IF;
- SELECT array_agg(c.relname::text ORDER BY c.relname::text) INTO actual_names
+ SELECT array_agg(c.relname::text ORDER BY c.relname::text COLLATE "C") INTO actual_names
  FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='map_region' AND c.relkind='p';
  IF actual_names IS DISTINCT FROM expected_parents THEN RAISE EXCEPTION 'unexpected thematic parents: %',actual_names; END IF;
- SELECT array_agg(c.relname::text ORDER BY c.relname::text) INTO actual_names
+ SELECT array_agg(c.relname::text ORDER BY c.relname::text COLLATE "C") INTO actual_names
  FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='map_region' AND c.relkind='r';
  IF actual_names IS DISTINCT FROM expected_leaves THEN RAISE EXCEPTION 'unexpected thematic physical tables: %',actual_names; END IF;
- SELECT array_agg(name ORDER BY name) INTO expected_indexes FROM (
+ SELECT array_agg(name ORDER BY name COLLATE "C") INTO expected_indexes FROM (
    SELECT 'ix_'||name||suffix AS name FROM unnest(expected_leaves) name
    CROSS JOIN unnest(ARRAY['_way','_kind_category','_overview']) suffix WHERE name<>'osm_invalid_geometry'
    UNION ALL SELECT 'osm_invalid_geometry_pkey'
  ) q;
- SELECT array_agg(c.relname::text ORDER BY c.relname::text) INTO actual_names
+ SELECT array_agg(c.relname::text ORDER BY c.relname::text COLLATE "C") INTO actual_names
  FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='map_region' AND c.relkind='i';
  IF actual_names IS DISTINCT FROM expected_indexes THEN RAISE EXCEPTION 'unexpected thematic indexes: %',actual_names; END IF;
  -- Independently compare actual schema objects with committed inventory.
- IF (SELECT jsonb_agg(jsonb_build_array(n.nspname,c.relname,c.relkind) ORDER BY n.nspname,c.relname,c.relkind)
+ IF (SELECT jsonb_agg(jsonb_build_array(n.nspname,c.relname,c.relkind) ORDER BY n.nspname::text COLLATE "C",c.relname::text COLLATE "C",c.relkind)
  FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='map_region')
- IS DISTINCT FROM (SELECT jsonb_agg(r ORDER BY r->>0,r->>1,r->>2) FROM jsonb_array_elements(m#>'{inventory,relations}') r)
+ IS DISTINCT FROM (SELECT jsonb_agg(r ORDER BY (r->>0) COLLATE "C",(r->>1) COLLATE "C",(r->>2) COLLATE "C") FROM jsonb_array_elements(m#>'{inventory,relations}') r)
  OR m#>'{inventory,functions}' IS DISTINCT FROM '[]'::jsonb THEN RAISE EXCEPTION 'manifest inventory mismatch'; END IF;
  IF EXISTS (
    SELECT 1 FROM pg_inherits i JOIN pg_class c ON c.oid=i.inhrelid JOIN pg_namespace n ON n.oid=c.relnamespace

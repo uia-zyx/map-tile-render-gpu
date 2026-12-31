@@ -91,6 +91,7 @@ try{
  await screenshot('guide-desktop');
  await clickText('.studio-guide-lesson button','Открыть экспорт');
  await until('!('+guideOpen+') && '+activeTab('Атлас'),'guide opens real export inspector');
+ await until('!!document.querySelector("#selectRegion") && !!document.querySelector("#export-sheet-panel")','lazy Atlas export inspector mounted');
  assert.equal(await evaluate('new URLSearchParams(location.search).has("guide")'),false);
  assert.ok(await evaluate('!!document.querySelector("#selectRegion") && !!document.querySelector("#export-sheet-panel") && !document.querySelector("#exportWms")'));
  await click(guideButton);
@@ -394,6 +395,7 @@ try{
  }
  await viewport(1440,900);await clickText('.workspace-nav>button','Карта');
  await click('.topbar button[aria-label="Создать тайлы и PNG"]');
+ await until('!!document.querySelector("#export-technical-panel") && !!document.querySelector("#exportWms")','technical export inspector mounted');
  assert.ok(await evaluate('!document.querySelector("#export-technical-panel").hidden && !!document.querySelector("#exportWms")'));
  // WMS remains standard one-BBOX GetMap, not a sheet or a ZIP. The actual
  // native capability must authorize any dimension above 2048.

@@ -38,7 +38,7 @@ def query(z,layer,optimized,oracle=False):
         categories="'sea','ocean'"+(",'bay'" if z>=5 else "")+(",'water','riverbank'" if z>=7 else "")
         field="t.category" if optimized else "(CASE WHEN jsonb_typeof(to_jsonb(t.category))='string' THEN to_jsonb(t.category)#>>'{}' END)"
         predicate="t.kind='water' AND "+field+" COLLATE \"C\" IN ("+categories+")"
-    props="(SELECT to_jsonb(props.*) FROM (SELECT t.osm_id,t.osm_type,t.id,t.name,t.kind,t.category,t.tags,t.label_priority,t.overview) props)" if optimized else "to_jsonb(t)-'way'"
+    props=projected_props if optimized else "to_jsonb(t)-'way'"
     extent=f" AND {native_area}>={threshold}" if optimized else ""
     matched=f"""WITH matched AS MATERIALIZED (
         SELECT t.id, {native_area} as box_area,
@@ -50,6 +50,13 @@ def query(z,layer,optimized,oracle=False):
         # exact IDs + simplified geometry + attributes of all retained rows.
         return matched+f" SELECT json_build_object('n',count(*),'digest',md5(COALESCE(string_agg(feature::text,'' ORDER BY id),''))) FROM matched WHERE box_area>={threshold}"
     return matched+" SELECT json_build_object('n',count(*),'bytes',COALESCE(sum(octet_length(feature::text)),0)) FROM matched"
+# The runtime catalog projects every non-geometry attribute, including the
+# Osmium collision metadata. Discover it once, outside the query timings;
+# keep the independent legacy full-row JSON oracle unchanged.
+columns=sql(f"SELECT json_agg(attname ORDER BY attnum) FROM pg_attribute WHERE attrelid='{table}'::regclass AND attnum>0 AND NOT attisdropped AND attname<>'way'")
+required={'osm_id','osm_type','id','name','kind','category','tags','label_priority','overview'}
+assert isinstance(columns,list) and required<=set(columns) and len(columns)==len(set(columns)),columns
+projected_props='(SELECT to_jsonb(props.*) FROM (SELECT '+','.join('t."'+c.replace('"','""')+'"' for c in columns)+') props)'
 count=sql(f'SELECT json_build_object(\'polygons\',count(*)) FROM {table}')
 assert count['polygons']>10000,count
 results={'dataset':count,'plans':{},'http':{}}
