@@ -1,0 +1,79 @@
+/* Experimental Liquid Glass visual system. The native GIS controls, map and
+   editor state are unchanged. Only five upstream WebGL lenses can be active
+   at once. The rest are efficient CSS surfaces, with no DOM texture reads. */
+:root{
+ --bg:#e9eff7;--panel:#f8fbff;--surface:#eaf1f9;--hover:#dcecff;
+ --text:#152a42;--muted:#4b617a;--line:#cbd9e7;--accent:#165ac8;
+ --accent-strong:#124aab;--accent-soft:#dceaff;--green:#10774c;
+ --red:#b64040;--warning:#835615;--warning-bg:#fff3dd;--map:#d9e7e6;
+ --glass-base:rgba(252,253,255,.82);--glass-raised:rgba(255,255,255,.94);
+ --glass-line:rgba(139,162,194,.45);--glass-highlight:rgba(255,255,255,.92);
+ --glass-surface:linear-gradient(145deg,rgba(255,255,255,.92),rgba(226,237,251,.8));
+ --glass-ambient:radial-gradient(ellipse at 2% 2%,#c9ddfa 0,transparent 37%),radial-gradient(ellipse at 100% 0%,#d1e9ef 0,transparent 45%),linear-gradient(140deg,#eff4fc,#e4eaf3);
+ --glass-shadow:0 10px 24px rgba(45,76,121,.12),0 1px 3px rgba(39,70,111,.08),inset 0 1px 0 var(--glass-highlight);
+ --shadow:0 12px 30px rgba(26,52,88,.19);--radius:17px;
+}
+:root[data-theme=dark]{
+ --bg:#111c2c;--panel:#192a3e;--surface:#21354a;--hover:#28445f;
+ --text:#eff6ff;--muted:#b3c5d8;--line:#36516b;--accent:#a9ceff;--accent-strong:#e0edff;--accent-soft:#214979;
+ --green:#7ee0b6;--red:#ffaaa6;--warning:#f5ca82;--warning-bg:#3e3126;--map:#273b46;
+ --glass-base:rgba(22,39,58,.82);--glass-raised:rgba(30,49,71,.94);--glass-line:rgba(139,184,231,.24);--glass-highlight:rgba(198,223,255,.17);
+ --glass-surface:linear-gradient(145deg,#2c4660,#1d354c);--glass-ambient:radial-gradient(ellipse at 8% 0%,#243f64 0,transparent 41%),radial-gradient(ellipse at 97% 4%,#1d4b52 0,transparent 42%),linear-gradient(145deg,#132233,#101a2b);
+ --glass-shadow:0 10px 24px #0005,0 1px 3px #0004,inset 0 1px 0 var(--glass-highlight);--shadow:0 12px 30px #0007;
+}
+@media(prefers-color-scheme:dark){:root:not([data-theme=light]){
+ --bg:#111c2c;--panel:#192a3e;--surface:#21354a;--hover:#28445f;--text:#eff6ff;--muted:#b3c5d8;--line:#36516b;--accent:#a9ceff;--accent-strong:#e0edff;--accent-soft:#214979;--green:#7ee0b6;--red:#ffaaa6;--warning:#f5ca82;--warning-bg:#3e3126;--map:#273b46;
+ --glass-base:rgba(22,39,58,.82);--glass-raised:rgba(30,49,71,.94);--glass-line:rgba(139,184,231,.24);--glass-highlight:rgba(198,223,255,.17);--glass-surface:linear-gradient(145deg,#2c4660,#1d354c);--glass-ambient:radial-gradient(ellipse at 8% 0%,#243f64 0,transparent 41%),radial-gradient(ellipse at 97% 4%,#1d4b52 0,transparent 42%),linear-gradient(145deg,#132233,#101a2b);--glass-shadow:0 10px 24px #0005,0 1px 3px #0004,inset 0 1px 0 var(--glass-highlight);--shadow:0 12px 30px #0007;
+}}
+body,.app-shell{background:var(--glass-ambient)}
+.topbar,.workspace-nav,.statusbar{background:var(--glass-base);border:1px solid var(--glass-line);box-shadow:inset 0 1px 0 var(--glass-highlight)}
+.topbar{margin:5px 8px 0;border-radius:20px;padding-inline:14px;gap:12px;box-shadow:var(--glass-shadow)}
+.brand-icon{border:1px solid #ffffff53;border-radius:13px;background:linear-gradient(145deg,#7bb8ff 0,#3478ed 45%,#174bb3 100%);box-shadow:0 6px 12px #174bb335,inset 0 1px 1px #fff6}
+.brand strong{letter-spacing:-.7px;font-weight:720}
+.workspace-nav{margin:6px 8px 7px;border-radius:19px;padding:5px 10px;gap:5px;box-shadow:var(--glass-shadow)}
+.workspace-nav>button{border-radius:16px;min-height:37px;transition:background .15s,color .15s;color:var(--muted);font-weight:620}
+.workspace-nav>button:hover{background:var(--surface)}
+.workspace-nav>button.active{background-color:var(--accent-soft);border-color:var(--glass-line);color:var(--accent-strong);box-shadow:inset 0 1px 0 var(--glass-highlight),0 2px 6px #154eac13}
+.workspace-nav>button.active[data-glass-tone=dark]{color:#f4f8ff}.workspace-nav>button.active[data-glass-tone=light]{color:#193552}
+.workspace{background:transparent;padding:0 8px 7px;min-height:0}
+.left-dock,.right-dock{border:1px solid var(--glass-line);border-radius:18px;background:var(--glass-base);box-shadow:var(--glass-shadow)}
+.map-main{border-radius:18px;overflow:hidden;border:1px solid var(--glass-line);box-shadow:var(--glass-shadow)}
+.map-viewport,.map-panel,.maplibre-host{border-radius:inherit}
+.dock-separator{opacity:.64}.dock-separator:hover,.dock-separator:focus-visible{opacity:1}
+.pane-head,.inspector-header{border-color:var(--glass-line);background:transparent}
+.tree-source,.tree-group,.layer-row,.structure-row{border-radius:12px}
+.workspace-map .layer-row.selected,.structure-row.selected{background:var(--accent-soft);border:1px solid color-mix(in srgb,var(--accent) 45%,var(--glass-line));box-shadow:inset 0 1px 0 var(--glass-highlight)}
+.layer-row:not(.selected):hover{background:var(--hover)}
+button,.icon-btn,.secondary,.primary,select,input:not([type=checkbox]):not([type=range]):not([type=color]),textarea{border-radius:12px}
+button,.icon-btn,.secondary{background:var(--glass-surface);border-color:var(--glass-line);box-shadow:inset 0 1px 0 var(--glass-highlight)}
+button.primary,.primary{background:linear-gradient(145deg,#4087f0,#1657bf);border:1px solid #164fbb33;color:#fff;box-shadow:inset 0 1px 0 #ffffff60,0 4px 10px #174ca22b}
+button.primary:hover:not(:disabled),.primary:hover:not(:disabled){color:#fff;background:linear-gradient(145deg,#4d90f5,#2067d6);border-color:#5d95e4}
+.icon-btn{border-radius:12px}.text-button,.tree-action,.tree-grip,.layer-name,.tree-group-name{box-shadow:none;background:transparent}
+.health-pill{background:var(--glass-base);border-color:var(--glass-line)}
+.search{background:var(--glass-raised);border-color:var(--glass-line);border-radius:13px;box-shadow:inset 0 1px 0 var(--glass-highlight)}
+.data-workspace{background:transparent}.data-workspace-linear .data-card,.inspector-section,.style-block,.export-pane .sheet-card,.composition-options,.renderer-active{background:var(--glass-base);border-color:var(--glass-line);border-radius:15px;box-shadow:inset 0 1px 0 var(--glass-highlight)}
+.data-workspace-linear .data-card{box-shadow:var(--glass-shadow);border-radius:19px}
+.data-disclosure>summary,.data-advanced>summary{border-radius:12px}.data-disclosure>summary:hover,.data-advanced>summary:hover{background:var(--hover)}
+.dialog,.project-structure-modal,.style-template-modal,.studio-guide,.map-tool-dialog,.tool-help-card,.tree-context-menu,.drawing-flyout,.place-search-panel,.tegola-map-preparation{background:var(--glass-raised);border:1px solid var(--glass-line);border-radius:17px;box-shadow:var(--glass-shadow),var(--shadow)}
+.tool-help-card{border-radius:17px;backdrop-filter:blur(8px);padding:13px}.tool-help-card .tool-help-diagram{border-radius:9px}
+.tool-help-mode-status{background:var(--glass-raised);border-radius:999px}
+.map-output-switch,.tool-stack,.drawing-group,.map-chip,.map-tile-indicator,.map-attribution,.map-coords,.maplibre-scale{background-color:var(--panel);background-color:var(--glass-raised);border-color:var(--glass-line);box-shadow:var(--glass-shadow);border-radius:15px}
+.map-output-switch,.tool-stack,.drawing-group,.map-chip{backdrop-filter:blur(7px) saturate(115%)}
+.map-output-switch{padding:4px;gap:3px;border-radius:18px}
+.map-output-switch>button{background:transparent;box-shadow:none;border-color:transparent;border-radius:13px}
+.map-output-switch>button[aria-pressed=true]{background:var(--accent-soft);color:var(--accent-strong);border-color:var(--glass-line);box-shadow:inset 0 1px 0 var(--glass-highlight)}
+.tool-stack>button,.drawing-group>button{background:transparent;box-shadow:none;border-color:transparent}
+.tool-stack>button:hover:not(:disabled),.drawing-group>button:hover:not(:disabled){background:var(--hover);color:var(--accent)}
+.tool-stack>button+button{border-top:1px solid var(--glass-line)}
+.map-chip,.map-coords,.map-attribution{border:1px solid var(--glass-line);color:var(--text);font-weight:500;box-shadow:0 3px 12px #1e3d5c20}
+.statusbar{border-radius:12px 12px 0 0;margin-inline:8px;box-shadow:none}
+[data-glass-host]{isolation:isolate}.workspace-nav>button[data-glass-host],.guide-launch[data-glass-host],.tool-stack[data-glass-host]{position:relative}
+/* Keep the original media/keyboard layouts and avoid extra clipping at 320px. */
+@media(max-width:850px){.topbar{margin:0;border-radius:0 0 15px 15px;padding-inline:8px;gap:5px}.workspace-nav{margin:5px 5px 6px;border-radius:16px;padding:4px;gap:4px}.workspace-nav>button{min-height:44px;border-radius:13px;padding:6px 2px}.workspace{padding:0 4px 4px}.map-main{border-radius:15px}.left-dock,.right-dock{border-radius:16px}.map-mobile-bottom{border:0;border-top:1px solid var(--glass-line);background:var(--glass-base);border-radius:0 0 14px 14px}.map-mobile-bottom>button{border-radius:14px}.statusbar{margin-inline:4px}.map-output-switch{padding:3px}.tool-stack,.drawing-group{border-radius:14px}}
+@media(max-width:360px){.topbar{padding:0 5px;gap:3px}.workspace-nav{margin-inline:3px}.workspace{padding-inline:3px}.topbar-right{gap:3px}.statusbar{margin-inline:3px}}
+@media(prefers-reduced-motion:reduce),(forced-colors:active){.workspace-nav>button{transition:none}.map-output-switch,.tool-stack,.drawing-group,.map-chip,.tool-help-card{backdrop-filter:none}}
+
+/* A fine upper reflection, with real content remaining crisp above the glass. */
+.topbar,.workspace-nav,.left-dock,.right-dock,.data-workspace-linear .data-card{background-image:linear-gradient(145deg,var(--glass-highlight) -40%,transparent 34%);background-repeat:no-repeat}
+.workspace-nav>button:not(.active){box-shadow:none;background:transparent}
+.workspace-nav>button:not(.active):hover{background:var(--hover)}
