@@ -36,6 +36,26 @@ fn normal(v:[Point3;3])->Option<Point3>{let a=minus(v[1],v[0]);let b=minus(v[2],
 fn linear(v:u8)->f32{let s=v as f32/255.;if s<=0.04045{s/12.92}else{((s+0.055)/1.055).powf(2.4)}}
 fn align(b:&mut Vec<u8>,pad:u8){while b.len()%4!=0{b.push(pad)}}
 fn push32(b:&mut Vec<u8>,n:u32){b.extend_from_slice(&n.to_le_bytes())}
+/// A conservative integral mask for shared normal/opaque roof textures.
+/// With partial alpha, roof colors need the regular per-color baked texture;
+/// never silently paint a NoData cell black. Include a small filter halo.
+struct OpaqueCoverage{n:usize,bounds:[f64;4],prefix:Vec<u32>}
+impl OpaqueCoverage{
+ fn new(im:&super::oblique_imagery::ImageryGrid)->Self{
+  let n=im.window.size as usize;let stride=n+1;let mut prefix=vec![0;stride*stride];
+  for y in 0..n{let mut row=0;for x in 0..n{row+=u32::from(im.rgba()[(y*n+x)*4+3]!=255);prefix[(y+1)*stride+x+1]=prefix[y*stride+x+1]+row;}}
+  Self{n,bounds:im.window.bounds,prefix}
+ }
+ fn covered(&self,t:&super::oblique_raster::Triangle)->bool{
+  let [a,b,c,d]=self.bounds;let [mut lo,mut hi]=[[f64::INFINITY;2],[f64::NEG_INFINITY;2]];
+  for p in t.vertices{let uv=[(p[0]-a)/(c-a),(d-p[1])/(d-b)];for i in 0..2{lo[i]=lo[i].min(uv[i]);hi[i]=hi[i].max(uv[i]);}}
+  if lo.iter().any(|v|*v<0.)||hi.iter().any(|v|*v>1.){return false}
+  let l=lo.map(|v|((v*self.n as f64).floor()as i64-4).max(0)as usize);
+  let h=hi.map(|v|((v*self.n as f64).ceil()as usize+4).min(self.n));
+  let stride=self.n+1;let at=|x:usize,y:usize|self.prefix[y*stride+x]as i64;
+  at(h[0],h[1])-at(l[0],h[1])-at(h[0],l[1])+at(l[0],l[1])==0
+ }
+}
 pub struct Export {pub glb:Vec<u8>,pub tileset:Value,pub triangles:usize}
 pub fn export(mesh:&Mesh,bounds:[f64;4],content_uri:&str)->Result<Export>{export_with_reference(mesh,bounds,content_uri,0.)}
 pub fn export_with_reference(mesh:&Mesh,bounds:[f64;4],content_uri:&str,reference_m:f64)->Result<Export>{
@@ -50,9 +70,24 @@ pub fn export_with_reference(mesh:&Mesh,bounds:[f64;4],content_uri:&str,referenc
  // physical object: DEM draping deliberately marks overlays lit for shading.
  // Standard glTF readers need no proprietary extension to retain layer order.
  let mut groups:BTreeMap<(Option<u32>,Option<[u8;3]>),Vec<_>>=BTreeMap::new();
+ // Existing ground textures take precedence. Roof variants can have hundreds
+ // of paint colors, so share a source texture only for genuinely opaque
+ // normal imagery; otherwise preserve paint with bounded per-color textures.
+ let mut texture_colors:std::collections::BTreeSet<[u8;3]>=mesh.triangles().iter().enumerate()
+  .filter(|(index,t)|!t.shadow&&mesh.uses_imagery(*index)&&!mesh.is_roof(*index)).map(|(_,t)|t.color).collect();
+ let coverage=mesh.imagery().filter(|im|mesh.imagery_roofs()&&im.opacity==100&&im.blend==super::oblique_imagery::ImageryBlend::Normal).map(OpaqueCoverage::new);
+ let(mut roof_imagery_triangles,mut roof_budget_omitted)=(0usize,0usize);
  for (index,t) in mesh.triangles().iter().enumerate(){if !t.shadow{
   let draped=mesh.is_draped(index)||!t.lit;
-  groups.entry((draped.then_some(t.order.min(128)),mesh.uses_imagery(index).then_some(t.color))).or_default().push(t);
+  let mut image_color=mesh.uses_imagery(index).then_some(t.color);
+  if mesh.is_roof(index)&&image_color.is_some(){
+   // Shared normal/opaque texture is independent of fallback paint across
+   // the covered roof. Masked/partial/multiply keeps its original color.
+   let color=if coverage.as_ref().is_some_and(|c|c.covered(t)){[174,168,158]}else{t.color};
+   if texture_colors.contains(&color)||texture_colors.len()<24{texture_colors.insert(color);image_color=Some(color);roof_imagery_triangles+=1;}
+   else{image_color=None;roof_budget_omitted+=1;}
+  }
+  groups.entry((draped.then_some(t.order.min(128)),image_color)).or_default().push(t);
  }}
  let mut buffer=Vec::new();let mut views=Vec::new();let mut accessors=Vec::new();let mut primitives=Vec::new();let mut materials=Vec::new();let mut images=Vec::new();let mut textures=Vec::new();let mut image_by_color:BTreeMap<[u8;3],usize>=BTreeMap::new();let mut image_bytes=0usize;
  let(mut lo,mut hi)=([f64::INFINITY;3],[f64::NEG_INFINITY;3]);let mut count=0usize;
@@ -101,7 +136,8 @@ pub fn export_with_reference(mesh:&Mesh,bounds:[f64;4],content_uri:&str,referenc
  }
  if count==0{bail!("region has no supported 3D geometry")}
  let mut root=json!({"asset":{"version":"2.0","generator":"RustMap Studio · live experimental 3D"},"scene":0,"scenes":[{"nodes":[0]}],"nodes":[{"mesh":0}],"meshes":[{"primitives":primitives}],"materials":materials,"buffers":[{"byteLength":buffer.len()}],"bufferViews":views,"accessors":accessors,"extras":{"verticalReference":"source-relative vertices, source elevation reference restored in tileset; no independent ellipsoid datum correction","referenceMetres":reference_m,"cartographicDisplayBias":"2 centimetres per saved layer rank; none for physical terrain and raised objects"}});
- if !textures.is_empty(){root["images"]=json!(images);root["textures"]=json!(textures);root["samplers"]=json!([{"magFilter":9729,"minFilter":9987,"wrapS":33071,"wrapT":33071}]);root["extras"]["imagery"]=json!("georeferenced raster draped on measured terrain; not synthetic satellite");}
+ if !textures.is_empty(){root["images"]=json!(images);root["textures"]=json!(textures);root["samplers"]=json!([{"magFilter":9729,"minFilter":9987,"wrapS":33071,"wrapT":33071}]);root["extras"]["imagery"]=json!("georeferenced raster projected on measured terrain; optional source-colored roofs; not synthetic satellite");}
+ if mesh.imagery_roofs(){root["extras"]["roofImagery"]=json!({"requested":true,"texturedSourceTriangles":roof_imagery_triangles,"materialBudgetOmittedSourceTriangles":roof_budget_omitted});}
  let mut pos=buffer;
  let mut metadata=serde_json::to_vec(&root)?;align(&mut metadata,b' ');align(&mut pos,0);let mut glb=Vec::with_capacity(28+metadata.len()+pos.len());glb.extend(b"glTF");push32(&mut glb,2);push32(&mut glb,(28+metadata.len()+pos.len())as u32);push32(&mut glb,metadata.len()as u32);glb.extend(b"JSON");glb.extend(metadata);push32(&mut glb,pos.len()as u32);glb.extend(b"BIN\0");glb.extend(pos);
  // glTF Y-up -> 3D Tiles Z-up rotates local South into negative North.

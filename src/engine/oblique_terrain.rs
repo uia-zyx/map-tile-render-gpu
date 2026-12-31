@@ -12,7 +12,17 @@ pub struct TerrainGrid {
     visibility:Option<Visibility>,
 }
 #[derive(Clone,Copy,Debug)]
-struct Visibility { bounds:[f64;4], dx:f64,dy:f64 }
+struct Visibility { bounds:[f64;4], shadow_bounds:[f64;4], dx:f64,dy:f64 }
+/// Camera-visible geometry is never reduced. Offscreen geometry is retained
+/// if its light projection can overlap a potential receiver in the tile.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum Contribution { Visible, ShadowOnly, Outside }
+const LIGHT_SLOPE:[f64;2]=[-0.48/0.794,-0.37/0.794];
+fn extent_with_z(xy:[f64;4],z:[f64;2],slope:[f64;2])->[f64;4]{
+    let x=[-slope[0]*z[0],-slope[0]*z[1]];let y=[-slope[1]*z[0],-slope[1]*z[1]];
+    [xy[0]+x[0].min(x[1]),xy[1]+y[0].min(y[1]),xy[2]+x[0].max(x[1]),xy[3]+y[0].max(y[1])]
+}
+fn overlaps(a:[f64;4],b:[f64;4])->bool{a[2]>=b[0]&&a[3]>=b[1]&&a[0]<=b[2]&&a[1]<=b[3]}
 impl Visibility{
     fn contains(self,face:[Point3;3])->bool{
         let mut a=[f64::INFINITY;2];let mut b=[f64::NEG_INFINITY;2];
@@ -33,8 +43,50 @@ impl TerrainGrid {
         let m=metres_per_pixel(rect.z);let halo=(halo_px.max(0.)+2.)*m;let s=f64::from(rect.span)*256.*m;
         let x=-WORLD+f64::from(rect.x)*256.*m;let y=WORLD-f64::from(rect.y)*256.*m;
         let t=f64::from(camera.tilt).to_radians().tan();let angle=f64::from(camera.azimuth).to_radians();
-        self.visibility=Some(Visibility{bounds:[x-halo,y-s-halo,x+s+halo,y+halo],dx:angle.sin()*t,dy:angle.cos()*t});
+        let bounds=[x-halo,y-s-halo,x+s+halo,y+halo];let dx=angle.sin()*t;let dy=angle.cos()*t;
+        let mut min=f64::INFINITY;let mut max=f64::NEG_INFINITY;
+        for z in self.elevations.iter().flatten(){min=min.min(*z);max=max.max(*z);}
+        let shadow_bounds=if min.is_finite()&&max.is_finite(){
+            // Every terrain-backed receiver lies between measured terrain
+            // extrema and a capped structure above it. Use a conservative
+            // 311m envelope (300m building + native displacement headroom).
+            // The camera/sun project to fixed world XY charts; a receiver's
+            // light XY equals camera XY + (cameraSlope - sunSlope) * Z.
+            let north=self.origin[1].abs().max((self.origin[1]+(self.height-1)as f64*self.step).abs());
+            let z=[min,max+mercator_height(311.,north)];
+            let mut r=extent_with_z(bounds,z,[LIGHT_SLOPE[0]-dx,LIGHT_SLOPE[1]-dy]);
+            // Native depth-map fallback can use 128 cells across the tile.
+            // Allow the largest possible power-of-two texel and a generous
+            // 8-texel footprint, plus post-light PCF's maximum radius.
+            let span=(r[2]-r[0]).max(r[3]-r[1]);
+            let coarse=(span/120.).max(m)*2.;let post=2f64.powi((rect.z as i32-18).max(0))*2.*m;
+            let margin=(coarse*8.).max(post*12.)+m*2.;r[0]-=margin;r[1]-=margin;r[2]+=margin;r[3]+=margin;r
+        }else{[f64::NEG_INFINITY,f64::NEG_INFINITY,f64::INFINITY,f64::INFINITY]};
+        self.visibility=Some(Visibility{bounds,shadow_bounds,dx,dy});
     }
+    /// Local measured elevation envelope. A piecewise planar sample is a
+    /// convex combination of neighboring DEM vertices, so including all
+    /// intersecting lattice cells (plus one for boundary epsilon) bounds
+    /// every valid foundation/anchor vertex. None means unknown, not zero.
+    pub fn height_bounds(&self,xy:[f64;4])->Option<[f64;2]>{
+        if xy.iter().any(|v|!v.is_finite())||xy[0]>xy[2]||xy[1]>xy[3]{return None}
+        let range=|axis:usize,n:usize|{
+            let lo=(xy[axis]-self.origin[axis])/self.step;let hi=(xy[axis+2]-self.origin[axis])/self.step;
+            if hi< -1e-8||lo>(n-1)as f64+1e-8{return None}
+            let first=(lo.floor()-1.).max(0.).min((n-1)as f64)as usize;
+            let last=(hi.ceil()+1.).max(0.).min((n-1)as f64)as usize;Some(first..=last)
+        };
+        let xs=range(0,self.width)?;let ys=range(1,self.height)?;let mut min=f64::INFINITY;let mut max=f64::NEG_INFINITY;
+        for y in ys{for x in xs.clone(){if let Some(z)=self.elevations[y*self.width+x]{min=min.min(z);max=max.max(z);}}}
+        (min.is_finite()&&max.is_finite()).then_some([min,max])
+    }
+    pub fn contribution(&self,xy:[f64;4],z:[f64;2])->Contribution{
+        let Some(v)=self.visibility else{return Contribution::Visible};
+        if xy.iter().chain(z.iter()).any(|x|!x.is_finite())||xy[0]>xy[2]||xy[1]>xy[3]||z[0]>z[1]{return Contribution::Visible}
+        if overlaps(extent_with_z(xy,z,[v.dx,v.dy]),v.bounds){return Contribution::Visible}
+        if overlaps(extent_with_z(xy,z,LIGHT_SLOPE),v.shadow_bounds){Contribution::ShadowOnly}else{Contribution::Outside}
+    }
+    pub fn has_visibility(&self)->bool{self.visibility.is_some()}
     fn visible(&self,face:[Point3;3])->bool{self.visibility.is_none_or(|v|v.contains(face))}
     fn node(&self,x:usize,y:usize)->Option<Point3>{Some([self.origin[0]+x as f64*self.step,self.origin[1]+y as f64*self.step,self.elevations[y*self.width+x]?])}
     /// Split each cell along the same SW–NE diagonal, with CCW winding.
@@ -77,11 +129,12 @@ impl TerrainGrid {
         let Some(mut roof_base)=self.sample(anchor[0],anchor[1]) else{mesh.truncate(start);return Ok(false)};
         let ground=mesh.triangles()[start..].iter().filter(|t|!t.shadow).flat_map(|t|t.vertices.iter()).try_fold(roof_base,|h,p|self.sample(p[0],p[1]).map(|z|h.max(z)));
         let Some(h)=ground else{mesh.truncate(start);return Ok(false)};roof_base=h;
+        let roof_tags:Vec<_>=(start..mesh.triangles().len()).map(|i|mesh.is_roof(i)).collect();
         let tail=mesh.take_tail(start);
-        for mut t in tail.into_iter().filter(|t|!t.shadow){for p in &mut t.vertices{
+        for (mut t,roof) in tail.into_iter().zip(roof_tags).filter(|(t,_)|!t.shadow){for p in &mut t.vertices{
             if p[2].abs()<1e-8{p[2]=self.sample(p[0],p[1]).expect("verified foundation sample")}
             else{p[2]+=roof_base}
-        }mesh.add(t)?}Ok(true)
+        }if roof{mesh.add_roof(t)?}else{mesh.add(t)?}}Ok(true)
     }
     /// Clip existing road or non-building polygon triangles to each valid
     /// terrain facet. Scope is bounded by the triangle budget and clip work.
@@ -149,6 +202,26 @@ mod tests{
   for t in m.triangles(){assert!(!t.shadow);for p in t.vertices{
     let base=g.sample(p[0],p[1]).unwrap();assert!((p[2]-base).abs()<1e-7||(p[2]-(max_ground+3.)).abs()<1e-7);
   }}
+ }
+ #[test]fn contribution_preserves_raised_and_offscreen_sun_occluders(){
+  let mut g=TerrainGrid::from_meters([-500.,-500.],100.,11,11,vec![Some(-30.);121],0.).unwrap();
+  // One z18 tile at the world origin (east/north quadrant). Ground
+  // extent 153m; an elevated feature can visibly project from outside it.
+  let rect=TileRect::new(18,1<<17,(1<<17)-1,1).unwrap();g.set_visibility(rect,Camera::new(60,90).unwrap(),0.);
+  assert_eq!(g.contribution([200.,60.,210.,70.],[55.,60.]),Contribution::Visible);
+  // Light projection of this object intersects a potential receiver but
+  // the camera projection is far outside; it must retain its silhouette.
+  assert_eq!(g.contribution([-90.,60.,-80.,70.],[100.,110.]),Contribution::ShadowOnly);
+  assert_eq!(g.contribution([-10000.,-10000.,-9990.,-9990.],[0.,10.]),Contribution::Outside);
+  // Geodesic height sampling does not depend on camera visibility.
+  assert!(g.height_bounds([100.,100.,110.,110.]).unwrap()[0]< -29.);
+  let g2=TerrainGrid::from_meters([0.,0.],10.,2,2,vec![Some(0.);4],0.).unwrap();
+  assert_eq!(g2.contribution([1e6,1e6,1e6+1.,1e6+1.],[0.,50.]),Contribution::Visible);
+ }
+ #[test]fn local_elevation_envelope_contains_actual_ground_sample(){
+  let g=TerrainGrid::from_meters([0.,0.],10.,4,4,(0..16).map(|i|Some(i as f64*2.-10.)).collect(),0.).unwrap();
+  let b=g.height_bounds([8.,9.,23.,24.]).unwrap();
+  for y in 9..25{for x in 8..24{let z=g.sample(x as f64,y as f64).unwrap();assert!(b[0]<=z&&z<=b[1]);}}
  }
  #[test]fn projection_cull_preserves_measured_sample(){
   let mut g=TerrainGrid::from_meters([0.,0.],10.,2,2,vec![Some(0.);4],0.).unwrap();

@@ -2,7 +2,7 @@
 No imagery synthesis outside the renderer; only assemble returned XYZ tiles.
 Usage: python gallery.py http://127.0.0.1:8082 /tmp/monaco-gallery [--span 2]
 """
-import argparse, io, json, math, time, urllib.parse, urllib.request, hashlib, re
+import argparse, io, json, math, time, urllib.parse, urllib.request, urllib.error, hashlib, re
 from pathlib import Path
 from regional_sources import atomic_json,sha,checked_bbox
 from PIL import Image,ImageDraw,ImageFont
@@ -54,14 +54,22 @@ variants=[
  ('27-rain','Color optics - rain',dict(tilt=30,sensor='optical',gsd_cm=70,weather='rain',weather_intensity=78)),
  ('28-snow','Panchromatic - winter snow',dict(tilt=30,sensor='pan',gsd_cm=70,season='winter',weather='snow',weather_intensity=85)),
  ('29-autumn','Autumn - 3D PNG',dict(tilt=30,season='autumn')),
- ('30-spring','Spring - 3D PNG',dict(tilt=30,season='spring'))]
+ ('30-spring','Spring - 3D PNG',dict(tilt=30,season='spring')),
+ ('35-optical-contrast','Color optics - contrast / exposure',dict(tilt=0,sensor='optical',gsd_cm=70,blur=1,contrast=120,exposure=-10,saturation=85)),
+ ('37-optical-calibrated','Color simulation - 0.7 m/px, mild optics',dict(tilt=0,sensor='optical',gsd_cm=70,blur=1,haze=2,noise=2,noise_kind=2,contrast=128,exposure=-10,saturation=95)),
+ ('41-pan-calibrated','Pan simulation - 0.7 m/px, mild optics',dict(tilt=0,sensor='pan',gsd_cm=70,blur=1,haze=2,noise=2,noise_kind=2,contrast=128,exposure=-10))]
 if args.imagery_layer:
  if not re.fullmatch(r'[A-Za-z0-9_-]{1,80}',args.imagery_layer):p.error('Invalid imagery layer id')
  variants.extend([
-  ('31-hybrid-rgb','Hybrid: actual imagery + generated 3D, RGB',dict(tilt=0,imagery=args.imagery_layer,sensor='optical',gsd_cm=70,blur=1,contrast=105)),
-  ('32-hybrid-mono','Hybrid: actual imagery + generated 3D, monochrome 0.7 m/px',dict(tilt=0,imagery=args.imagery_layer,sensor='pan',gsd_cm=70,blur=1)),
+  ('31-hybrid-rgb','Hybrid: actual imagery + generated 3D, RGB',dict(tilt=0,imagery=args.imagery_layer,sensor='optical',gsd_cm=70,blur=2,haze=8,noise=3,noise_kind=2)),
+  ('32-hybrid-mono','Hybrid: actual imagery + generated 3D, monochrome 0.7 m/px',dict(tilt=0,imagery=args.imagery_layer,sensor='pan',gsd_cm=70)),
   ('33-hybrid-weather','Hybrid: actual imagery + clouds and generated 3D',dict(tilt=0,imagery=args.imagery_layer,sensor='optical',gsd_cm=70,weather='cloudy',weather_intensity=75)),
-  ('34-hybrid-oblique','Hybrid: real imagery under oblique 3D',dict(tilt=45,imagery=args.imagery_layer))])
+  ('34-hybrid-oblique','Hybrid: real imagery under oblique 3D',dict(tilt=45,imagery=args.imagery_layer)),
+  ('36-hybrid-contrast','Hybrid: contrast / exposure, same sensor',dict(tilt=0,imagery=args.imagery_layer,sensor='optical',gsd_cm=70,blur=1,contrast=120,exposure=-10,saturation=85)),
+  ('38-hybrid-calibrated','Hybrid: 0.7 m/px, same mild optics',dict(tilt=0,imagery=args.imagery_layer,sensor='optical',gsd_cm=70,blur=1,haze=2,noise=2,noise_kind=2,contrast=128,exposure=-10,saturation=95)),
+  ('39-hybrid-roof-rgb','Hybrid roof projection, RGB 0.7 m/px',dict(tilt=0,imagery=args.imagery_layer,imagery_roofs='true',sensor='optical',gsd_cm=70,blur=1,haze=2,noise=2,noise_kind=2,contrast=128,exposure=-10,saturation=95)),
+  ('40-hybrid-roof-mono','Hybrid roof projection, pan 0.7 m/px',dict(tilt=0,imagery=args.imagery_layer,imagery_roofs='true',sensor='pan',gsd_cm=70,blur=1,haze=2,noise=2,noise_kind=2,contrast=128,exposure=-10)),
+  ('42-hybrid-roof-paired','Hybrid roof projection, same V10 RGB filter',dict(tilt=0,imagery=args.imagery_layer,imagery_roofs='true',sensor='optical',gsd_cm=70,blur=2,haze=8,noise=3,noise_kind=2))])
 if args.variants:
  selected=set(args.variants.split(','));unknown=selected-{v[0] for v in variants}
  if unknown: p.error('Unknown variants '+', '.join(sorted(unknown)))
@@ -77,7 +85,9 @@ if args.imagery_layer and manifest.get('source',{}).get('imagery',{}).get('attri
 def request(xx,yy,params):
  url=args.base.rstrip('/')+args.prefix+f'/tiles3d/{args.zoom}/{xx}/{yy}.png?'+urllib.parse.urlencode(params)
  start=time.perf_counter()
- with urllib.request.urlopen(url,timeout=180) as r:
+ try: response=urllib.request.urlopen(url,timeout=180)
+ except urllib.error.HTTPError as e:raise RuntimeError(f'HTTP {e.code}: '+e.read(1024).decode('utf-8','replace')) from e
+ with response as r:
   data=r.read(8*1024*1024+1);header={k.lower():v for k,v in r.headers.items()}
   if len(data)>8*1024*1024 or not data.startswith(b'\x89PNG\r\n\x1a\n'):raise RuntimeError('invalid PNG response')
   if header.get('x-map-3d-terrain')!='dem':raise RuntimeError('real DEM not confirmed by server')
@@ -88,7 +98,7 @@ def request(xx,yy,params):
   elif params['sensor']!='none' and header.get('x-map-imagery')!='synthetic-scene-not-satellite':raise RuntimeError('synthetic camera mode not confirmed')
  im=Image.open(io.BytesIO(data)).convert('RGBA')
  if im.size!=(256,256):raise RuntimeError(('invalid tile dimensions',im.size))
- return im,{'x':xx,'y':yy,'ms':(time.perf_counter()-start)*1000,'backend':header.get('x-map-3d-backend'),'cache':header.get('x-map-3d-cache'),'terrain':header.get('x-map-3d-terrain'),'sensor':header.get('x-map-imagery'),'aa_samples':header.get('x-map-3d-aa-samples'),'effective_projected_gsd_m':header.get('x-map-3d-gsd-effective-projected-m'),'effective_ground_gsd_m':header.get('x-map-3d-gsd-effective-ground-m'),'source_ground_gsd_m':header.get('x-map-3d-gsd-source-ground-m'),'gsd_limit':header.get('x-map-3d-gsd-limit'),'sha256':hashlib.sha256(data).hexdigest()}
+ return im,{'x':xx,'y':yy,'ms':(time.perf_counter()-start)*1000,'backend':header.get('x-map-3d-backend'),'cache':header.get('x-map-3d-cache'),'terrain':header.get('x-map-3d-terrain'),'sensor':header.get('x-map-imagery'),'aa_samples':header.get('x-map-3d-aa-samples'),'detail_profile':header.get('x-map-3d-detail-profile'),'effective_projected_gsd_m':header.get('x-map-3d-gsd-effective-projected-m'),'effective_ground_gsd_m':header.get('x-map-3d-gsd-effective-ground-m'),'source_ground_gsd_m':header.get('x-map-3d-gsd-source-ground-m'),'gsd_limit':header.get('x-map-3d-gsd-limit'),'sha256':hashlib.sha256(data).hexdigest()}
 results=[]
 catalog_path=out/'catalog.json';entries={}
 if catalog_path.exists():
@@ -117,7 +127,7 @@ for name,title,variant in variants:
   if mosaic.getchannel('A').getextrema()[1]==0:raise RuntimeError('empty mosaic')
   target=out/filename;tmp=out/(filename+'.tmp');mosaic.save(tmp,format='PNG');tmp.replace(target)
   result={'name':name,'title':title,'params':params,'tiles':metrics,'success':True,'file':filename};results.append(result)
-  entries[entry_id]={'id':entry_id,'title':title,'file':filename,'width':mosaic.width,'height':mosaic.height,'sha256':sha(target),'backend':metrics[0]['backend'],'terrain':metrics[0]['terrain'],'params':dict(params,zoom=args.zoom,lon=args.lon,lat=args.lat),'available':True}
+  entries[entry_id]={'id':entry_id,'title':title,'file':filename,'width':mosaic.width,'height':mosaic.height,'sha256':sha(target),'backend':metrics[0]['backend'],'terrain':metrics[0]['terrain'],'params':dict(params,zoom=args.zoom,lon=args.lon,lat=args.lat),'available':True,'scene_sha256':manifest.get('files',{}).get('config.json',{}).get('sha256'),'renderer_version':caps.get('version'),'source_attribution':NOTICE}
   publish_catalog()
   print('PASS',name,round(sum(m['ms'] for m in metrics),1),metrics[0]['backend'],flush=True)
  except Exception as e:

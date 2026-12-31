@@ -121,9 +121,9 @@
         "scene3d": {
           "role": "ground",
           "color": [
-            168,
-            156,
-            138
+            141,
+            133,
+            122
           ],
           "material": {
             "kind": "ground",
@@ -172,7 +172,7 @@
           "assets": {
             "asset": "forest_mix",
             "placement": "scatter",
-            "spacing_m": 14,
+            "spacing_m": 10,
             "height_m": 8,
             "seed": 1,
             "min_zoom": 15,
@@ -353,7 +353,15 @@
             "roughness": 0.96,
             "normal_strength": 0.15
           },
-          "fallback_height_m": 6
+          "fallback_height_m": 6,
+          "road_appearance": {
+            "width_field": "width",
+            "lanes_field": "lanes",
+            "class_field": "highway",
+            "lane_width_m": 3.2,
+            "markings": "tagged",
+            "marking_min_zoom": 19
+          }
         }
       }
     },
@@ -396,7 +404,15 @@
             "roughness": 0.96,
             "normal_strength": 0.15
           },
-          "fallback_height_m": 6
+          "fallback_height_m": 6,
+          "road_appearance": {
+            "width_field": "width",
+            "lanes_field": "lanes",
+            "class_field": "highway",
+            "lane_width_m": 3.2,
+            "markings": "tagged",
+            "marking_min_zoom": 19
+          }
         }
       }
     },
@@ -515,11 +531,6 @@
         "generalize": false,
         "scene3d": {
           "role": "building",
-          "color": [
-            178,
-            176,
-            166
-          ],
           "material": {
             "kind": "masonry",
             "roughness": 0.78,
@@ -534,6 +545,54 @@
             "facade_windows": true,
             "detail_zoom": 18
           }
+        }
+      }
+    },
+    {
+      "id": "illustrative-park-trees",
+      "title": "Park canopy (illustrative placement, not observed trees)",
+      "kind": "geojson",
+      "path": "data/illustrative-park-trees.geojson",
+      "min_zoom": 17,
+      "style": {
+        "fill": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "stroke": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "point": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "width": 0.5,
+        "radius": 1,
+        "generalize": false,
+        "scene3d": {
+          "role": "ground",
+          "assets": {
+            "asset": "forest_mix",
+            "placement": "scatter",
+            "spacing_m": 16,
+            "height_m": 6,
+            "seed": 173,
+            "min_zoom": 17,
+            "detail_zoom": 18
+          },
+          "material": {
+            "kind": "grass",
+            "roughness": 0.91,
+            "normal_strength": 0.18
+          },
+          "fallback_height_m": 6
         }
       }
     },

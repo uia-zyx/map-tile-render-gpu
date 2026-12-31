@@ -78,7 +78,7 @@ export function StyleEditor(p:Props){
   <div className="style-quick-actions"><StudioButton type="button" className="secondary wide" data-tool-help="template" onClick={()=>setTemplateGalleryOpen(true)}><Save size={16}/> {t("Галерея шаблонов")}</StudioButton>
   {templateGalleryOpen&&<StyleTemplateGallery draft={draft} geometryType={p.layer.geometry_type} templates={p.templates} projectTemplates={p.projectTemplates} capabilities={{symbol:p.symbolSupport,dash:p.dashSupport,casing:p.casingSupport,hatch:p.hatchSupport}} validate={clean} onSave={p.onSaveTemplate} onImport={p.onImportTemplates} onDelete={p.onDeleteTemplate} onChoose={replaceDraft} onClose={()=>setTemplateGalleryOpen(false)}/>}
   <FeatureFilterOptions style={draft} layer={p.layer} prefix={p.patternPrefix} onChange={edit}/></div>
-  {p.scene3dSupport&&<Scene3DOptions style={draft} onChange={edit}/>}
+  {p.scene3dSupport&&<Scene3DOptions style={draft} onChange={edit} geometryType={p.layer.geometry_type}/>}
   {!symbolPassActive&&!polygonFillActive&&!!p.palettes?.length&&<PaletteSwatches palettes={p.palettes} style={draft} onChange={edit} point={point} line={line} polygon={polygon}/>}
   {(symbolPassActive||p.symbolPassSupport&&eligiblePass)&&<SymbolPassOptions style={draft} layer={p.layer} prefix={p.patternPrefix} polygon={polygon} eligible={eligiblePass&&!!p.symbolPassSupport} palettes={p.palettes} onChange={edit}/>}
   {known&&line&&!point&&!polygon&&p.lineGradeSupport&&!draft.road_attributes&&<label className="checkbox-row"><input type="checkbox" checked={!!draft.line_grade} onChange={e=>edit({line_grade:e.target.checked})}/>{t("Учитывать уровни линий")}</label>}

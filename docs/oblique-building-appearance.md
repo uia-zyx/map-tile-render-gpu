@@ -42,3 +42,30 @@ are a separate PBR layer. The global 3D scene triangle limit still applies.
 
 OSM data requires the source attribution, and synthetic visualizations must
 not be represented as actual drone or satellite imagery.
+
+## Rooftop-detail iteration
+
+When `roof_texture` is enabled at/above `detail_zoom`, a sufficiently large
+flat-roof footprint may carry up to ten seeded illustrative equipment forms:
+metal HVAC housings/grilles, vents, skylights, utility boxes, roof-membrane
+patches and a narrow parapet-like strip. The candidate search is limited to 64
+attempts and skips complex footprints over 160 ring coordinates. An oriented
+rectangle must lie wholly inside the original building, with a clearance
+margin; exact segment/rectangle rejection excludes concave edges and internal
+courtyards. Equipment never overlaps other units. Detail visibility and size are
+also limited by projected pixel footprint.
+
+To preserve the existing supplied/estimated maximum building height, the
+illustrative flat deck is lowered by at most 1.35 actual metres (and at most
+12% of the existing height) only if a unit reaches the previous maximum. All
+geometry remains inside the source footprint and below or at the existing
+height. Roof detail disabled leaves the normal flat extrusion. The precise
+equipment position, deck height, roof condition and material are not measured
+by this renderer; never present them as observations.
+
+Large complex roof facets may be split into up to eight groups of four
+subtriangles with small seed-based albedo changes. Explicit valid roof/facade
+colour tags retain priority over the style tint; copper and known vegetated
+roof materials have their own restrained paint palettes. GPU per-layer PBR
+still supplies roughness/texture; the equipment itself is native geometry and
+palette colour, not photographic surface reconstruction.

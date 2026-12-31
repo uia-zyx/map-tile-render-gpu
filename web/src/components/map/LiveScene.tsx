@@ -23,7 +23,7 @@ function release(root:THREE.Object3D){const r=resources(root);r.geometries.forEa
 interface Runtime{update:(camera:Camera)=>void}
 export default function LiveScene({prefix,view,camera,layers}:{prefix:string;view:HomeView;camera:Camera;layers:string[]}){
  const {t}=useTranslation();const host=useRef<HTMLDivElement>(null),runtime=useRef<Runtime|null>(null),settings=useRef(camera),[tile,setTile]=useState(()=>sceneTile(view)),[state,setState]=useState('loading'),[problem,setProblem]=useState(''),[meshCount,setMeshCount]=useState(0);
- const query=new URLSearchParams({fallback_height:String(camera.fallbackHeight),layers:layers.join(',')});if(camera.imagery&&camera.imagery!=='none'){query.set('imagery',camera.imagery);query.set('imagery_opacity',String(camera.imageryOpacity??100));query.set('imagery_blend',camera.imageryBlend??'normal');}const base=`${prefix}/scene3d/${tile.z}/${tile.x}/${tile.y}/`;const model=base+'model.glb?'+query.toString(),tileset=base+'tileset.json?'+query.toString();
+ const query=new URLSearchParams({fallback_height:String(camera.fallbackHeight),layers:layers.join(',')});if(camera.imagery&&camera.imagery!=='none'){query.set('imagery',camera.imagery);query.set('imagery_opacity',String(camera.imageryOpacity??100));query.set('imagery_blend',camera.imageryBlend??'normal');if(camera.imageryRoofs)query.set('imagery_roofs','true');}const base=`${prefix}/scene3d/${tile.z}/${tile.x}/${tile.y}/`;const model=base+'model.glb?'+query.toString(),tileset=base+'tileset.json?'+query.toString();
  // The renderer/model lifetime depends only on source geometry. Lighting,
  // quality or azimuth changes never reload GLB or reset an orbited camera.
  useEffect(()=>{settings.current=camera;runtime.current?.update(camera)},[camera]);

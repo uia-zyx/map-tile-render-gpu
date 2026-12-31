@@ -18,6 +18,8 @@ type RGB=[u8;3];
 const TILES:[RGB;6]=[[145,98,80],[156,111,85],[130,92,76],[168,125,94],[113,88,81],[144,114,103]];
 const METAL:[RGB;6]=[[124,131,129],[155,161,157],[108,119,124],[144,151,154],[167,169,157],[111,120,117]];
 const FLAT:[RGB;6]=[[148,145,131],[163,159,148],[130,131,125],[183,181,165],[116,121,118],[153,151,149]];
+const COPPER:[RGB;6]=[[102,135,118],[115,143,128],[110,142,136],[129,147,128],[88,114,106],[132,149,139]];
+const GREEN_ROOF:[RGB;6]=[[97,119,79],[112,129,86],[83,104,75],[122,133,98],[96,116,85],[130,138,101]];
 const WALL:[RGB;6]=[[187,179,161],[172,163,148],[198,190,174],[155,151,143],[184,171,153],[178,178,171]];
 const BRICK:[RGB;6]=[[166,127,105],[178,144,122],[152,112,96],[181,153,129],[155,126,113],[165,144,131]];
 const WOOD:[RGB;6]=[[140,117,91],[164,146,119],[148,134,112],[128,120,102],[164,153,130],[158,141,120]];
@@ -37,10 +39,10 @@ fn blend(a:RGB,b:RGB,t:f64)->RGB{std::array::from_fn(|i|((a[i]as f64*(1.-t)+b[i]
 fn palette(a:&[RGB;6],h:u64,variation:f64)->RGB{blend(a[0],a[(h%6)as usize],variation)}
 fn shade(c:RGB,f:f64)->RGB{c.map(|v|(v as f64*f).round().clamp(0.,255.)as u8)}
 fn color_for(opts:BuildingAppearance,h:&Hints,seed:u64,large:bool,shape:RoofShape,tint:Option<RGB>)->(RGB,RGB){
- let roof=match h.roof_material.unwrap_or("").to_ascii_lowercase().as_str(){"roof_tiles"|"tiles"|"clay"|"ceramic"|"terracotta"=>&TILES,"metal"|"tin"|"zinc"|"steel"|"copper"|"aluminium"=>&METAL,"slate"|"bitumen"|"concrete"|"asphalt"|"gravel"=>&FLAT,_ if matches!(h.building,Some("industrial"|"warehouse"|"retail"))=>&METAL,_ if shape!=RoofShape::Flat=>&TILES,_ if large&&seed%5==0=>&METAL,_ if seed%7==0=>&TILES,_=>&FLAT};
+ let roof=match h.roof_material.unwrap_or("").to_ascii_lowercase().as_str(){"roof_tiles"|"tiles"|"clay"|"ceramic"|"terracotta"=>&TILES,"copper"=>&COPPER,"grass"|"green"|"living_roof"|"vegetation"|"green_roof"=>&GREEN_ROOF,"metal"|"tin"|"zinc"|"steel"|"aluminium"=>&METAL,"slate"|"bitumen"|"concrete"|"asphalt"|"gravel"=>&FLAT,_ if matches!(h.building,Some("industrial"|"warehouse"|"retail"))=>&METAL,_ if shape!=RoofShape::Flat=>&TILES,_ if large&&seed%5==0=>&METAL,_ if seed%7==0=>&TILES,_=>&FLAT};
  let wall=match h.wall_material.unwrap_or("").to_ascii_lowercase().as_str(){"brick"=>&BRICK,"wood"|"timber"=>&WOOD,"glass"|"metal"=>&GLASS,_=>&WALL};
  let mut r=explicit_color(h.roof_color).unwrap_or(palette(roof,seed,opts.variation));let mut w=explicit_color(h.wall_color).unwrap_or(palette(wall,hash(seed),opts.variation));
- if let Some(t)=tint{r=blend(r,t,0.65);w=blend(w,t,0.65);}
+ if let Some(t)=tint{if explicit_color(h.roof_color).is_none(){r=blend(r,t,0.30);}if explicit_color(h.wall_color).is_none(){w=blend(w,t,0.42);}}
  (r,w)
 }
 fn area(r:&[[f64;2]])->f64{let o=r[0];r.iter().zip(r.iter().cycle().skip(1)).map(|(a,b)|(a[0]-o[0])*(b[1]-o[1])-(b[0]-o[0])*(a[1]-o[1])).sum::<f64>()*0.5}
@@ -69,7 +71,7 @@ fn choose_shape(opts:BuildingAppearance,h:&Hints,seed:u64,large:bool,rect:bool)-
 fn shadow(v:[Point3;3])->[Point3;3]{v.map(|p|[p[0]+0.48/0.794*p[2],p[1]+0.37/0.794*p[2],0.])}
 fn solid(mesh:&mut Mesh,mut v:[Point3;3],color:RGB,order:u32,roof:bool,cast:bool)->anyhow::Result<()>{
  if roof{let a=v[0];let b=v[1];let c=v[2];if (b[0]-a[0])*(c[1]-a[1])-(b[1]-a[1])*(c[0]-a[0])<0.{v.swap(1,2)}}
- mesh.triangle(v,color,order,true)?;
+ if roof{mesh.roof_triangle(v,color,order)?;}else{mesh.triangle(v,color,order,true)?;}
  if cast&&!mesh.dem_surface(){mesh.add(Triangle{vertices:shadow(v),color:[0;3],order:0,lit:false,shadow:true})?;}Ok(())
 }
 fn quad(mesh:&mut Mesh,v:[Point3;4],c:RGB,o:u32,roof:bool,cast:bool)->anyhow::Result<()>{solid(mesh,[v[0],v[1],v[2]],c,o,roof,cast)?;solid(mesh,[v[0],v[2],v[3]],c,o,roof,cast)}
@@ -103,6 +105,141 @@ fn wall(mesh:&mut Mesh,a:[f64;2],b:[f64;2],za:f64,zb:f64,c:RGB,o:u32,windows:boo
  if !mesh.dem_surface(){for t in [[v[0],v[1],v[2]],[v[0],v[2],v[3]]]{mesh.add(Triangle{vertices:shadow(t),color:[0;3],order:0,lit:false,shadow:true})?;}}
  Ok(())
 }
+// These are bounded illustrative features on roofs, not an inventory of
+// equipment observed in imagery. One maximum-elevation unit preserves the
+// existing building height; the inferred deck is a small distance below it.
+const MAX_ROOF_DETAILS:usize=10;
+const MAX_ROOF_CANDIDATES:usize=64;
+const MAX_DETAIL_EDGES:usize=160;
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+enum RooftopKind{Hvac,Skylight,Vent,Utility,Membrane,Parapet}
+#[derive(Clone,Copy,Debug)]
+struct Rooftop{center:[f64;2],axis:[f64;2],half:[f64;2],kind:RooftopKind,ratio:f64,seed:u64}
+impl Rooftop{
+ fn corners(self,margin:f64)->[[f64;2];4]{
+  let u=self.axis;let v=[-u[1],u[0]];let a=self.half[0]+margin;let b=self.half[1]+margin;
+  [(-a,-b),(a,-b),(a,b),(-a,b)].map(|(x,y)|[self.center[0]+u[0]*x+v[0]*y,self.center[1]+u[1]*x+v[1]*y])
+ }
+ fn local(self,p:[f64;2])->[f64;2]{let d=[p[0]-self.center[0],p[1]-self.center[1]];[d[0]*self.axis[0]+d[1]*self.axis[1],-d[0]*self.axis[1]+d[1]*self.axis[0]]}
+ fn radius(self)->f64{self.half[0].hypot(self.half[1])}
+}
+fn ring_contains(p:[f64;2],ring:&[[f64;2]])->bool{
+ if ring.len()<3{return false}
+ let mut inside=false;let mut a=ring[ring.len()-1];
+ for &b in ring{
+  if (a[1]>p[1])!=(b[1]>p[1])&&p[0]<(b[0]-a[0])*(p[1]-a[1])/(b[1]-a[1])+a[0]{inside=!inside;}
+  a=b;
+ }inside
+}
+fn inside_footprint(p:[f64;2],rings:&[Vec<[f64;2]>])->bool{rings.first().is_some_and(|r|ring_contains(p,r))&&!rings.iter().skip(1).any(|r|ring_contains(p,r))}
+/// Exact slab segment/box test. A corner-only point-in-polygon test misses
+/// concavities crossing a unit and a small courtyard entirely within it.
+fn segment_hits_box(a:[f64;2],b:[f64;2],half:[f64;2])->bool{
+ let(mut lo,mut hi)=(0f64,1f64);
+ for k in 0..2{let d=b[k]-a[k];if d.abs()<1e-12{if a[k].abs()>half[k]{return false}}else{let x=(-half[k]-a[k])/d;let y=(half[k]-a[k])/d;lo=lo.max(x.min(y));hi=hi.min(x.max(y));if lo>hi{return false}}}
+ true
+}
+fn fits_roof(q:Rooftop,margin:f64,rings:&[Vec<[f64;2]>])->bool{
+ if !q.corners(margin).iter().all(|p|inside_footprint(*p,rings)){return false}
+ let half=[q.half[0]+margin,q.half[1]+margin];
+ !rings.iter().any(|r|r.iter().zip(r.iter().cycle().skip(1)).any(|(a,b)|segment_hits_box(q.local(*a),q.local(*b),half)))
+}
+fn roof_area(rings:&[Vec<[f64;2]>])->f64{
+ area(&rings[0]).abs()-rings.iter().skip(1).filter(|r|r.len()>=3).map(|r|area(r).abs()).sum::<f64>()
+}
+fn ratio(seed:u64)->f64{(seed>>11)as f64/(1u64<<53)as f64}
+/// Longest exterior edge gives a plausible, source-aligned equipment axis.
+fn roof_axis(ring:&[[f64;2]])->([f64;2],[f64;2],[f64;2]){
+ let mut best=([0f64;2],[0f64;2]);let mut len=0f64;
+ for (&a,&b) in ring.iter().zip(ring.iter().cycle().skip(1)){
+  let (a,b)=if a[0].total_cmp(&b[0]).then(a[1].total_cmp(&b[1])).is_le(){(a,b)}else{(b,a)};
+  let d=dist(a,b);if d>len+1e-7||(d>0.&&(d-len).abs()<1e-7&&(a[0],a[1])<(best.0[0],best.0[1])){best=(a,b);len=d;}
+ }
+ let axis=if len>1e-9{[(best.1[0]-best.0[0])/len,(best.1[1]-best.0[1])/len]}else{[1.,0.]};
+ (axis,best.0,best.1)
+}
+fn plan_rooftop(rings:&[Vec<[f64;2]>],height:f64,scale:f64,mpp:f64,seed:u64,variation:f64)->Vec<Rooftop>{
+ let mut out:Vec<Rooftop>=Vec::new();let a=roof_area(rings)/(scale*scale);
+ let edges=rings.iter().map(Vec::len).sum::<usize>();
+ if a<100.||height<3.*scale||variation<0.05||edges>MAX_DETAIL_EDGES||mpp/scale>2.0{return out}
+ let r=&rings[0];let min=[0,1].map(|i|r.iter().map(|p|p[i]).fold(f64::INFINITY,f64::min));let max=[0,1].map(|i|r.iter().map(|p|p[i]).fold(f64::NEG_INFINITY,f64::max));
+ let (axis,edge_a,edge_b)=roof_axis(r);
+ let want=((a/105.).ceil()*variation.max(0.35)).ceil().clamp(1.,MAX_ROOF_DETAILS as f64)as usize;
+ let clearance=0.25*scale;
+ let no_overlap=|q:Rooftop,other:&[Rooftop]|other.iter().all(|p|dist(q.center,p.center)>q.radius()+p.radius()+clearance);
+ for attempt in 0..MAX_ROOF_CANDIDATES{
+  if out.len()>=want{break}
+  let h=hash(seed^(attempt as u64).wrapping_mul(0x9e3779b97f4a7c15));
+  let center=[min[0]+(max[0]-min[0])*ratio(h),min[1]+(max[1]-min[1])*ratio(hash(h))];
+  let kind=if out.is_empty(){if h%2==0{RooftopKind::Hvac}else{RooftopKind::Utility}}else{match h%8{0|1=>RooftopKind::Hvac,2|3=>RooftopKind::Skylight,4=>RooftopKind::Vent,5=>RooftopKind::Utility,_=>RooftopKind::Membrane}};
+  let (x,y,z)=match kind{RooftopKind::Hvac=>(4.5,2.7,0.78),RooftopKind::Skylight=>(2.8,1.8,0.36),RooftopKind::Vent=>(1.4,1.25,0.7),RooftopKind::Utility=>(5.5,4.0,1.),RooftopKind::Membrane=>(7.2,4.2,0.06),_=>unreachable!()};
+  let size=0.83+ratio(hash(h^0x21))*0.4;
+  let axis=if h%4==0{[-axis[1],axis[0]]}else{axis};
+  let q=Rooftop{center,axis,half:[(x*size*scale).max(mpp*1.6)*0.5,(y*size*scale).max(mpp*1.3)*0.5],kind,ratio:if out.is_empty(){1.}else{z},seed:h};
+  if fits_roof(q,clearance,rings)&&no_overlap(q,&out){out.push(q);}
+ }
+ // An illustrative narrow curb/rim segment parallel to the source roof edge.
+ // Never attempt an approximate full polygon inset that could cross holes.
+ if !out.is_empty()&&out.len()<MAX_ROOF_DETAILS&&a>220.&&dist(edge_a,edge_b)>5.*scale{
+  let mid=midpoint(edge_a,edge_b);let n=[-axis[1],axis[0]];
+  for sign in [1.,-1.]{
+   let q=Rooftop{center:[mid[0]+n[0]*sign*1.2*scale,mid[1]+n[1]*sign*1.2*scale],axis,half:[(dist(edge_a,edge_b)*0.22).min(5.5*scale),0.32*scale],kind:RooftopKind::Parapet,ratio:0.65,seed:hash(seed^0xf1)};
+   if fits_roof(q,clearance,rings)&&no_overlap(q,&out){out.push(q);break}
+  }
+ }
+ out
+}
+// Equipment faces intentionally do not use the building roof marker:
+// georeferenced raster roof imagery belongs on the actual source deck only.
+fn detail_face(mesh:&mut Mesh,v:[Point3;3],color:RGB,order:u32,cast:bool)->anyhow::Result<()>{
+ mesh.triangle(v,color,order,true)?;
+ if cast&&!mesh.dem_surface(){mesh.add(Triangle{vertices:shadow(v),color:[0;3],order:0,lit:false,shadow:true})?;}Ok(())
+}
+fn detail_quad(mesh:&mut Mesh,v:[Point3;4],c:RGB,o:u32,cast:bool)->anyhow::Result<()>{detail_face(mesh,[v[0],v[1],v[2]],c,o,cast)?;detail_face(mesh,[v[0],v[2],v[3]],c,o,cast)}
+fn detail_box(mesh:&mut Mesh,corners:[[f64;2];4],base:f64,top:f64,color:RGB,o:u32,cast:bool)->anyhow::Result<()>{
+ let a=corners.map(|p|pt(p,base));let b=corners.map(|p|pt(p,top));
+ detail_quad(mesh,b,color,o,cast)?;
+ for i in 0..4{let j=(i+1)%4;detail_quad(mesh,[a[i],a[j],b[j],b[i]],shade(color,0.77),o,cast)?;}
+ Ok(())
+}
+fn emit_rooftop(mesh:&mut Mesh,q:Rooftop,deck:f64,height:f64,roof_color:RGB,order:u32)->anyhow::Result<()>{
+ let rise=(height-deck)*q.ratio;let top=if q.ratio==1.{height}else{deck+rise};let corners=q.corners(0.);
+ let color=match q.kind{
+  RooftopKind::Hvac=>[175,176,168],
+  RooftopKind::Skylight=>[68,99,112],
+  RooftopKind::Vent=>[127,133,129],
+  RooftopKind::Utility=>blend([181,181,173],roof_color,0.35),
+  RooftopKind::Membrane=>shade(roof_color,if q.seed%2==0{0.78}else{1.15}),
+  RooftopKind::Parapet=>[185,179,161],
+ };
+ let c=shade(color,0.94+ratio(hash(q.seed^0x6a))*0.12);
+ if matches!(q.kind,RooftopKind::Hvac|RooftopKind::Vent){
+  // Dark grille on a metal unit. Raise its true narrow cap to the same
+  // maximum height and leave the body slightly below it (not a coplanar decal).
+  let body=deck+rise*0.84;
+  detail_box(mesh,corners,deck,body,c,order,true)?;
+  let l=if q.kind==RooftopKind::Hvac{2}else{1};
+  for i in 0..l{let mut cap=q;let x=(i as f64-(l-1)as f64*0.5)*q.half[0]*0.89;cap.center=[q.center[0]+q.axis[0]*x,q.center[1]+q.axis[1]*x];cap.half=[q.half[0]*if l==2{0.30}else{0.52},q.half[1]*0.62];detail_box(mesh,cap.corners(0.),body,top,[78,83,82],order,false)?;}
+ }else{detail_box(mesh,corners,deck,top,c,order,!matches!(q.kind,RooftopKind::Membrane))?;}
+ Ok(())
+}
+/// Subdivide only a small, bounded number of unusually large source roof
+/// triangles into four flat panels. This adds subtle albedo structure without
+/// inventing an outline or adding pixels from a satellite image.
+fn roof_surface(mesh:&mut Mesh,roof:&[[f64;2]],height:f64,c:RGB,o:u32,seed:u64,scale:f64,detail:bool,variation:f64)->anyhow::Result<()>{
+ let mut splits=if detail{8}else{0};
+ for t in roof.chunks_exact(3){
+  let [a,b,d]=[t[0],t[1],t[2]];let area=((b[0]-a[0])*(d[1]-a[1])-(d[0]-a[0])*(b[1]-a[1])).abs()*0.5/(scale*scale);
+  if splits>0&&area>70.&&mesh.triangles().len()+16<MAX_TRIANGLES{
+   splits-=1;let p=midpoint(a,b);let q=midpoint(b,d);let r=midpoint(d,a);
+   for face in [[a,p,r],[p,b,q],[r,q,d],[p,q,r]]{
+    let center=[(face[0][0]+face[1][0]+face[2][0])/3.,(face[0][1]+face[1][1]+face[2][1])/3.];let h=hash(seed^(center[0].round()as i64 as u64).rotate_left(21)^(center[1].round()as i64 as u64));
+    let col=shade(c,1.+(ratio(h)-0.5)*0.035*variation);
+    solid(mesh,face.map(|p|pt(p,height)),col,o,true,true)?;
+   }
+  }else{solid(mesh,[pt(a,height),pt(b,height),pt(d,height)],c,o,true,true)?;}
+ }Ok(())
+}
 pub fn append(mesh:&mut Mesh,roof:&[[f64;2]],rings:&[Vec<[f64;2]>],height:f64,order:u32,z:u8,opts:BuildingAppearance,hints:Hints,tint:Option<RGB>)->anyhow::Result<()> {
  opts.validate()?;anyhow::ensure!(!rings.is_empty()&&rings[0].len()>=3&&height.is_finite()&&height>0.&&height<=4000.&&roof.len()%3==0,"invalid building geometry");
  let seed=stable(rings,opts.seed);let r=rectangle(rings);let ground_scale=(rings[0][0][1]/6_378_137.).cosh();let large=area(&rings[0]).abs()/ground_scale.powi(2)>600.;
@@ -132,14 +269,20 @@ pub fn append(mesh:&mut Mesh,roof:&[[f64;2]],rings:&[Vec<[f64;2]>],height:f64,or
    },_=>unreachable!()
   }
  }else{
-  // Preserve exact triangulated roofs including complex polygons and holes.
+  // Full footprint and maximum height remain unchanged. The deck is lowered
+  // only when a bounded in-footprint illustrative object reaches the existing
+  // height. Complex roofs including courtyards are never extended.
+  let mut units=if detail&&opts.roof_texture{plan_rooftop(rings,height,ground_scale,mpp,seed,opts.variation)}else{Vec::new()};
+  if mesh.triangles().len()+units.len()*64+roof.len()/3*2+edges*4+32>=MAX_TRIANGLES{units.clear();}
+  let deck=if units.is_empty(){height}else{height-(height*0.12).min(1.35*ground_scale)};
   // Rectangular flat roofs can carry bounded surface panels.
   if let Some(p)=r.filter(|_|detail&&opts.roof_texture){
    let n=(dist(p[0],p[1])/(mpp*3.).max(1.5*ground_scale)).floor().clamp(1.,10.)as usize;
    let n=if mesh.triangles().len()+n*4+32<MAX_TRIANGLES{n}else{1};
-   roof_panel(mesh,p.map(|v|pt(v,height)),roof_color,order,n,seed,opts.variation)?;
-  }else{for q in roof.chunks_exact(3){solid(mesh,[pt(q[0],height),pt(q[1],height),pt(q[2],height)],roof_color,order,true,true)?;}}
-  for (j,p) in rings.iter().enumerate(){if p.len()<3{continue}let reverse=(area(p)<0.)!=(j>0);for i in 0..p.len(){let (mut a,mut b)=(p[i],p[(i+1)%p.len()]);if reverse{std::mem::swap(&mut a,&mut b)}wall(mesh,a,b,height,height,wall_color,order,detail&&opts.facade_windows,mpp,hash(seed^(j as u64).rotate_left(25)^i as u64),opts.variation,cell_cap)?;}}
+   roof_panel(mesh,p.map(|v|pt(v,deck)),roof_color,order,n,seed,opts.variation)?;
+  }else{roof_surface(mesh,roof,deck,roof_color,order,seed,ground_scale,detail&&opts.roof_texture&&large,opts.variation)?;}
+  for (j,p) in rings.iter().enumerate(){if p.len()<3{continue}let reverse=(area(p)<0.)!=(j>0);for i in 0..p.len(){let (mut a,mut b)=(p[i],p[(i+1)%p.len()]);if reverse{std::mem::swap(&mut a,&mut b)}wall(mesh,a,b,deck,deck,wall_color,order,detail&&opts.facade_windows,mpp,hash(seed^(j as u64).rotate_left(25)^i as u64),opts.variation,cell_cap)?;}}
+  for unit in units{emit_rooftop(mesh,unit,deck,height,roof_color,order)?;}
  }
  Ok(())
 }
@@ -171,4 +314,31 @@ mod tests{
   append(&mut a,&t,&r,12.,1,17,opts,Hints::default(),None).unwrap();append(&mut b,&t,&r,12.,1,21,opts,Hints::default(),None).unwrap();
   assert!(b.triangles().len()>a.triangles().len()*2);assert!(b.triangles().iter().filter(|t|!t.shadow).map(|t|t.color).collect::<std::collections::BTreeSet<_>>().len()>5);
  }
+ #[test]fn roof_units_stay_inside_concavity_and_holes_and_preserve_height(){
+  let outer=vec![[0.,0.],[48.,0.],[48.,14.],[28.,14.],[28.,42.],[0.,42.]];
+  let hole=vec![[8.,8.],[20.,8.],[20.,23.],[8.,23.]];
+  let rings=vec![outer,hole];let a=plan_rooftop(&rings,13.,1.,0.6,42,0.8);
+  assert!(!a.is_empty()&&a.len()<=MAX_ROOF_DETAILS);
+  assert!(a[0].ratio==1.&&a.iter().all(|q|fits_roof(*q,0.25,&rings)));
+  let b=plan_rooftop(&rings,13.,1.,0.6,42,0.8);assert_eq!(a[0].center,b[0].center);
+  assert!(plan_rooftop(&rings,13.,1.,3.,42,0.8).is_empty());
+  // A hole wholly enclosed by a box (all 4 corners inside outer) must reject it.
+  let q=Rooftop{center:[14.,15.],axis:[1.,0.],half:[8.,9.],kind:RooftopKind::Utility,ratio:1.,seed:1};
+  assert!(!fits_roof(q,0.,&rings));
+  let mut m=Mesh::default();for q in &a{emit_rooftop(&mut m,*q,11.8,13.,[140;3],1).unwrap();}
+  let p=m.triangles().iter().filter(|t|!t.shadow).flat_map(|t|t.vertices).collect::<Vec<_>>();
+  assert_eq!(p.iter().map(|v|v[2]).fold(0.,f64::max),13.);
+  assert!(p.iter().all(|v|inside_footprint([v[0],v[1]],&rings)&&v[2]>=11.8&&v[2]<=13.));
+  assert!(m.triangles().len()<=MAX_ROOF_DETAILS*64);
+ }
+ #[test]fn detailed_flat_roof_is_opt_out_and_keeps_max_height(){
+  let r=vec![[0.,0.],[46.,0.],[46.,30.],[0.,30.]];let t=vec![r[0],r[1],r[2],r[0],r[2],r[3]];let rings=vec![r];
+  let mut a=Mesh::default();let mut b=Mesh::default();let opts=BuildingAppearance{roof_shape:RoofShape::Flat,detail_zoom:18,facade_windows:false,..Default::default()};
+  append(&mut a,&t,&rings,15.,1,18,opts,Hints::default(),None).unwrap();
+  append(&mut b,&t,&rings,15.,1,18,BuildingAppearance{roof_texture:false,..opts},Hints::default(),None).unwrap();
+  assert!(a.triangles().len()>b.triangles().len());
+  let tops=|mesh:&Mesh|mesh.triangles().iter().filter(|t|!t.shadow).flat_map(|t|t.vertices).map(|v|v[2]).fold(0.,f64::max);
+  assert_eq!(tops(&a),15.);assert_eq!(tops(&b),15.);
+ }
+
 }

@@ -61,6 +61,16 @@ fn in_ring(p:[f64;2],ring:&[[f64;2]])->bool{
 }
 pub fn inside_polygon(p:[f64;2],rings:&[Vec<[f64;2]>])->bool{rings.first().is_some_and(|r|in_ring(p,r))&&!rings.iter().skip(1).any(|r|in_ring(p,r))}
 pub fn effective_spacing(opts:&AssetPlacement,z:u8)->f64{opts.spacing_m.max(r::metres_per_pixel(z)*10.)}
+fn cluster_slots(asset:Asset,z:u8,density:f64)->u8{
+ if z<18{return 1}
+ match asset{
+  // Two independently clipped siblings give fuller illustrative woodland
+  // without tripling shadow casters in oblique high-pitch view.
+  Asset::ForestMix=>if density>=0.85{2}else{1},
+  _=>1,
+ }
+}
+
 /// Tight query window for model placements, rather than maximum 300m building
 /// padding: camera shift (<=tan 60°), cast-shadow displacement, model width.
 pub fn asset_pad(opts:&AssetPlacement,z:u8,northing:f64)->f64{
@@ -68,7 +78,7 @@ pub fn asset_pad(opts:&AssetPlacement,z:u8,northing:f64)->f64{
  (scale*4./r::metres_per_pixel(z)+12.).max(16.)
 }
 #[derive(Default)]
-pub struct PlacementBudget{seen:HashSet<(i64,i64)>,candidates:usize,pub instances:usize}
+pub struct PlacementBudget{seen:HashSet<(i64,i64,u8)>,candidates:usize,pub instances:usize}
 impl PlacementBudget{
  pub fn point(&mut self,opts:&AssetPlacement,p:[f64;2],z:u8,order:u32,tint:Option<[u8;3]>,mesh:&mut Mesh)->anyhow::Result<bool>{
    self.point_grounded(opts,p,z,order,tint,mesh,None)
@@ -87,6 +97,9 @@ impl PlacementBudget{
   self.scatter_grounded(opts,rings,bbox,source_bounds,z,order,tint,mesh,None)
  }
  pub fn scatter_grounded(&mut self,opts:&AssetPlacement,rings:&[Vec<[f64;2]>],bbox:[f64;4],source_bounds:[f64;4],z:u8,order:u32,tint:Option<[u8;3]>,mesh:&mut Mesh,ground:Option<&dyn Fn([f64;2])->Option<f64>>)->anyhow::Result<usize>{
+  self.scatter_grounded_filtered(opts,rings,bbox,source_bounds,z,order,tint,mesh,ground,None)
+ }
+ pub fn scatter_grounded_filtered(&mut self,opts:&AssetPlacement,rings:&[Vec<[f64;2]>],bbox:[f64;4],source_bounds:[f64;4],z:u8,order:u32,tint:Option<[u8;3]>,mesh:&mut Mesh,ground:Option<&dyn Fn([f64;2])->Option<f64>>,visible:Option<&dyn Fn([f64;2],f64)->bool>)->anyhow::Result<usize>{
   if z<opts.min_zoom||rings.is_empty(){return Ok(0)}
   let step=effective_spacing(opts,z);
   let minx=bbox[0].max(source_bounds[0]);let miny=bbox[1].max(source_bounds[1]);
@@ -95,18 +108,105 @@ impl PlacementBudget{
   let x0=(minx/step).floor() as i64;let x1=(maxx/step).floor() as i64;
   let y0=(miny/step).floor() as i64;let y1=(maxy/step).floor() as i64;
   let n=((x1-x0+1) as usize).saturating_mul((y1-y0+1) as usize);
-  self.candidates=self.candidates.saturating_add(n);
-  anyhow::ensure!(self.candidates<=MAX_CANDIDATES&&n.saturating_mul(rings.iter().map(Vec::len).sum::<usize>())<=MAX_RING_WORK,"3D vegetation placement budget; zoom in");
+  let cell_y0=y0 as f64*step+0.5*step;let cell_y1=y1 as f64*step+0.5*step;
+  let nearest_equator=if cell_y0<=0.&&cell_y1>=0.{0.}else{cell_y0.abs().min(cell_y1.abs())};
+  let max_density=step/r::mercator_height(opts.height_m,nearest_equator);
+  let max_slots=usize::from(cluster_slots(opts.asset,z,max_density));
+  let candidate_slots=n.saturating_mul(max_slots);self.candidates=self.candidates.saturating_add(candidate_slots);
+  anyhow::ensure!(self.candidates<=MAX_CANDIDATES&&candidate_slots.saturating_mul(rings.iter().map(Vec::len).sum::<usize>())<=MAX_RING_WORK,"3D vegetation placement budget; zoom in");
   let mut count=0;
   for y in y0..=y1{for x in x0..=x1{
    let hash=cell_hash(x,y,opts.seed);
-   let p=[(x as f64+0.12+unit(hash)*0.76)*step,(y as f64+0.12+unit(mix(hash))*0.76)*step];
-   if p[0]<minx||p[0]>maxx||p[1]<miny||p[1]>maxy||!inside_polygon(p,rings)||!self.seen.insert((x,y)){continue}
-   let elevation=match ground{Some(sample)=>match sample(p).filter(|e|e.is_finite()){Some(e)=>e,None=>continue},None=>0.};
-   self.instances+=1;anyhow::ensure!(self.instances<=MAX_INSTANCES,"3D vegetation instance budget; zoom in");
-   emit(opts,p,z,order,hash,tint,mesh,true,elevation,ground.is_some(),None)?;count+=1;
+   // Mixed forest denotes illustrative patch density, not surveyed
+   // individual trees. Subcell locations, count and species depend only on
+   // the global cell, latitude, zoom and seed, never traversal or tile bounds.
+   let height=r::mercator_height(opts.height_m,(y as f64+0.5)*step);
+   let density=step/height;
+   let slots=cluster_slots(opts.asset,z,density);
+   let seed_x=unit(hash);let seed_y=unit(mix(hash));
+   for slot in 0..slots{
+    let (u,v)=match slot{0=>(seed_x,seed_y),1=>((seed_x+0.5).fract(),(seed_y+0.35).fract()),_=>((seed_x+0.33).fract(),(seed_y+0.70).fract())};
+    let p=[(x as f64+0.12+u*0.76)*step,(y as f64+0.12+v*0.76)*step];
+    // Test every sibling independently: a parent outside the query,
+    // polygon or a hole cannot suppress a valid child in another tile.
+    if p[0]<minx||p[0]>maxx||p[1]<miny||p[1]>maxy||!inside_polygon(p,rings)||self.seen.contains(&(x,y,slot)){continue}
+    let elevation=match ground{Some(sample)=>match sample(p).filter(|e|e.is_finite()){Some(e)=>e,None=>continue},None=>0.};
+    if visible.is_some_and(|f|!f(p,elevation)){continue}
+    self.seen.insert((x,y,slot));
+    self.instances+=1;anyhow::ensure!(self.instances<=MAX_INSTANCES,"3D vegetation instance budget; zoom in");
+    let variant=if slot==0{hash}else{mix(hash^(u64::from(slot).wrapping_mul(0x9e3779b97f4a7c15)))};
+    emit(opts,p,z,order,variant,tint,mesh,true,elevation,ground.is_some(),None)?;count+=1;
+   }
   }}Ok(count)
  }
+}
+/// Procedural original canopy. A closed continuous shell (shared ring
+/// vertices) avoids disconnected floating spheres and gives a coherent roof
+/// silhouette from nadir. Mild correlated lobes and species proportions are
+/// seeded per global placement; no photographic textures or real tree claims.
+fn natural_foliage(id:&str,p:[f64;2],elevation:f64,h:f64,hash:u64,detail:u8,order:u32,tint:Option<[u8;3]>,mesh:&mut Mesh)->anyhow::Result<()>{
+ let rand=|key:u64|unit(mix(hash^key));
+ let tone=|base:[u8;3],factor:f64|{
+  let c=if let Some(t)=tint{std::array::from_fn(|i|((u16::from(base[i])+u16::from(t[i]))/2)as u8)}else{base};
+  c.map(|v|(f64::from(v)*factor).round().clamp(0.,255.)as u8)
+ };
+ let phase=rand(0x8be4)*std::f64::consts::TAU;
+ if matches!(id,"grass"|"grass_leaves"){
+  let n=if detail>=1{9}else{5};
+  let grass_base=if rand(0x8879)<0.48{[65,94,37]}else{[97,119,57]};
+  for i in 0..n{let k=i as u64;let a=phase+std::f64::consts::TAU*i as f64/n as f64;let (sn,cs)=a.sin_cos();
+   let rad=h*(0.10+rand(0x9910+k)*0.61);let ww=h*(0.055+rand(0x3140+k)*0.065);
+   let base=[p[0]+rad*cs,p[1]+rad*sn,elevation];
+   let tip=[base[0]+h*0.45*cs,base[1]+h*0.45*sn,elevation+h*(0.48+0.52*rand(0x3870+k))];
+   mesh.triangle([[base[0]-ww*sn,base[1]+ww*cs,base[2]],[base[0]+ww*sn,base[1]-ww*cs,base[2]],tip],tone(grass_base,0.84+0.28*rand(0x80e0+k)),order,true)?;
+  }return Ok(())
+ }
+ let (base,radius,levels)=match id{
+  "pine"=>([42,76,45],0.27_f64,[(0.25,0.70),(0.43,1.0),(0.73,0.48)]),
+  "broadleaf"=>([68,99,47],0.46,[(0.28,0.52),(0.58,1.0),(0.82,0.72)]),
+  "bush"=>([76,101,47],0.80,[(0.10,0.60),(0.41,1.0),(0.75,0.69)]),
+  _=>([57,89,40],0.43,[(0.30,0.58),(0.59,1.0),(0.83,0.78)]),
+ };
+ let tree=id!="bush";
+ // h remains the configured model height (converted to projected metres).
+ // Individual width, eccentricity and lean vary mildly, but are bounded.
+ let scale=0.88+0.24*rand(0x765d);let rx=h*radius*scale;let ry=rx*(0.83+0.26*rand(0x15df));
+ let lean=[h*(rand(0x7183)-0.5)*0.16,h*(rand(0x1af4)-0.5)*0.16];
+ let individual=0.85+0.25*rand(0x7b10);
+ let n=if detail>=2&&tree{10}else if detail>=1{8}else{7};
+ let ring_levels=if detail>=2&&tree{&levels[..]}else if detail>=1{&levels[1..3]}else{&levels[1..2]};
+ let mut rings=Vec::with_capacity(ring_levels.len());
+ for (layer,(z,rad)) in ring_levels.iter().copied().enumerate(){
+  let mut ring=Vec::with_capacity(n);
+  for i in 0..n{let a=std::f64::consts::TAU*i as f64/n as f64;
+   // Low-frequency lobe correlation across neighboring facets/layers;
+   // bounded high-frequency jitter breaks identical regular crown rings.
+   let wobble=1.+0.13*(3.*a+phase).cos()+0.065*(5.*a-phase*0.7).sin()+0.06*(rand(0x5800+i as u64)-0.5);
+   let angle=a+phase+0.075*(rand(0x7100+i as u64)-0.5);let (sn,cs)=angle.sin_cos();
+   let dz=0.045*(2.*a+phase+layer as f64*0.7).sin();
+   ring.push([p[0]+lean[0]*z+rx*rad*wobble*cs,p[1]+lean[1]*z+ry*rad*wobble*sn,elevation+h*(z+dz)]);
+  }rings.push(ring);
+ }
+ let bottom_z=if tree{0.20}else{0.0};let bottom=[p[0],p[1],elevation+h*bottom_z];
+ let top=[p[0]+lean[0],p[1]+lean[1],elevation+h];
+ let facet_tone=|layer:usize,i:usize|tone(base,individual*(0.88+0.07*layer as f64)*(0.94+0.12*rand(0xa011+i as u64)));
+ let lower=&rings[0];for i in 0..n{let j=(i+1)%n;mesh.triangle([bottom,lower[j],lower[i]],facet_tone(0,i),order,true)?;}
+ for (layer,pair) in rings.windows(2).enumerate(){for i in 0..n{let j=(i+1)%n;
+  mesh.quad(pair[0][i],pair[0][j],pair[1][j],pair[1][i],facet_tone(layer+1,i),order,true)?;
+ }}
+ let upper=rings.last().unwrap();for i in 0..n{let j=(i+1)%n;mesh.triangle([upper[i],upper[j],top],facet_tone(rings.len(),i),order,true)?;}
+ if tree{
+  // Closed crown plus small tapered trunk to the exact sampled ground.
+  let trunk=h*(0.027+0.013*rand(0x812d));let sides=if detail>=2{5}else{4};let z=elevation+h*0.36;
+  let rgb=tone([88,68,46],0.94+0.12*rand(0xb42f));
+  for i in 0..sides{let a=phase+std::f64::consts::TAU*i as f64/sides as f64;let b=phase+std::f64::consts::TAU*(i+1)as f64/sides as f64;
+   let aa=[p[0]+trunk*a.cos(),p[1]+trunk*a.sin(),elevation];let bb=[p[0]+trunk*b.cos(),p[1]+trunk*b.sin(),elevation];
+   let cc=[p[0]+lean[0]*0.36+trunk*0.55*b.cos(),p[1]+lean[1]*0.36+trunk*0.55*b.sin(),z];
+   let dd=[p[0]+lean[0]*0.36+trunk*0.55*a.cos(),p[1]+lean[1]*0.36+trunk*0.55*a.sin(),z];
+   mesh.quad(aa,bb,cc,dd,rgb,order,true)?;
+  }
+ }
+ Ok(())
 }
 fn emit(opts:&AssetPlacement,p:[f64;2],z:u8,order:u32,hash:u64,tint:Option<[u8;3]>,mesh:&mut Mesh,scatter:bool,elevation:f64,terrain:bool,heading:Option<f64>)->anyhow::Result<()>{
  let model=model(opts.asset.model(hash));
@@ -119,16 +219,14 @@ fn emit(opts:&AssetPlacement,p:[f64;2],z:u8,order:u32,hash:u64,tint:Option<[u8;3
   [p[0]+x*c-y*s,p[1]+x*s+y*c,elevation+v[2] as f64/4096.*h]};
  let full=z>=opts.detail_zoom&&(!scatter||effective_spacing(opts,z)>=8.||z>=21);
  let col=|color:[u8;3]|if let Some(t)=tint{std::array::from_fn(|i|((u16::from(color[i])+u16::from(t[i]))/2) as u8)}else{color};
- if full{
+ if opts.asset.vegetation(){
+  // Ground scatter deliberately uses a medium crown at the first detailed
+  // zoom. Keep exact mapped-tree high LOD and restore full crowns on closer
+  // zooms; low shrubs are small enough to use the medium shell everywhere.
+  let detail=if !full{0}else if scatter&&z==opts.detail_zoom{1}else{2};
+  natural_foliage(&model.id,p,elevation,h,hash,detail,order,tint,mesh)?;
+ }else if full{
   for f in &model.faces{let v=[coord(model.vertices[f[0] as usize]),coord(model.vertices[f[1] as usize]),coord(model.vertices[f[2] as usize])];mesh.triangle(v,col(model.colors[f[3] as usize]),order,true)?;}
- }else if opts.asset.vegetation(){
-  // Generalized canopy: 8 triangular facets, no per-pixel billboards or
-  // expensive detail at overview scales. Ground polygons remain visible.
-  let rad=if opts.asset.tree(){h*0.28}else{h*0.56};let top=[p[0],p[1],elevation+h];
-  let color=col(if opts.asset.tree(){[78,119,63]}else{[91,129,66]});
-  for i in 0..8{let a=i as f64*std::f64::consts::TAU/8.;let b=(i+1) as f64*std::f64::consts::TAU/8.;
-   mesh.triangle([[p[0]+rad*a.cos(),p[1]+rad*a.sin(),elevation+h*0.45],[p[0]+rad*b.cos(),p[1]+rad*b.sin(),elevation+h*0.45],top],color,order,true)?;
-  }
  }else{
   // Simplified oriented bounding box; actual imported mesh replaces it at
   // configured detail zoom. Calculate bounds from model, not invented sizes.
@@ -162,7 +260,7 @@ mod tests{
   assert!(AssetPlacement{asset:Asset::Sedan,placement:Placement::Points,..Default::default()}.validate().is_ok());
  }
  #[test]fn scatter_honors_holes_overlap_and_deterministic_grid(){
-  let opts=AssetPlacement{spacing_m:10.,height_m:5.,min_zoom:15,detail_zoom:22,..Default::default()};
+  let opts=AssetPlacement{asset:Asset::Oak,spacing_m:10.,height_m:5.,min_zoom:15,detail_zoom:22,..Default::default()};
   let rings=vec![vec![[0.,0.],[100.,0.],[100.,100.],[0.,100.]],vec![[30.,30.],[70.,30.],[70.,70.],[30.,70.]]];
   let b=[0.,0.,100.,100.];let mut a=PlacementBudget::default();let mut mesh=Mesh::default();
   let n=a.scatter(&opts,&rings,b,b,20,1,None,&mut mesh).unwrap();assert_eq!(n,84);
@@ -188,6 +286,47 @@ mod tests{
   assert!(ground_mesh.triangles().iter().all(|t|!t.shadow&&t.vertices.iter().all(|v|v[2]>0.)));
  }
 
+ #[test]fn natural_crown_closed_varied_and_lower_triangle_cost(){
+  use std::collections::{BTreeMap,BTreeSet};
+  let mut m=Mesh::default();natural_foliage("oak",[0.,0.],42.,10.,37,2,1,None,&mut m).unwrap();
+  assert_eq!(m.triangles().len(),70);assert!(m.triangles().len()<model("oak").faces.len());
+  assert!(m.triangles().iter().all(|t|!t.shadow&&t.vertices.iter().all(|v|v[2]>=42.&&v[2]<=52.)));
+  assert!(m.triangles().iter().any(|t|t.vertices.iter().any(|v|v[2]==42.)));
+  assert!(m.triangles()[..60].iter().map(|t|t.color).collect::<BTreeSet<_>>().len()>6);
+  let bits=|p:[f64;3]|p.map(f64::to_bits);
+  let mut edges=BTreeMap::new();for t in &m.triangles()[..60]{for i in 0..3{let mut edge=[bits(t.vertices[i]),bits(t.vertices[(i+1)%3])];edge.sort();*edges.entry(edge).or_insert(0)+=1;}}
+  assert!(edges.values().all(|count|*count==2),"crown shell must be manifold and continuous");
+  let mut n=Mesh::default();natural_foliage("oak",[0.,0.],42.,10.,98,2,1,None,&mut n).unwrap();
+  assert_ne!(m.triangles()[1].vertices,n.triangles()[1].vertices);
+ }
+ #[test]fn forest_density_clusters_split_without_duplicates_or_missing_siblings(){
+  let opts=AssetPlacement{asset:Asset::ForestMix,spacing_m:14.,height_m:8.,min_zoom:15,detail_zoom:18,..Default::default()};
+  let rings=vec![vec![[0.,0.],[100.,0.],[100.,100.],[0.,100.]],vec![[30.,30.],[70.,30.],[70.,70.],[30.,70.]]];
+  let b=[0.,0.,100.,100.];let mut a=PlacementBudget::default();let mut mesh=Mesh::default();
+  let n=a.scatter(&opts,&rings,b,b,18,1,None,&mut mesh).unwrap();assert!(n>70);
+  assert_eq!(a.scatter(&opts,&rings,b,b,18,1,None,&mut mesh).unwrap(),0);
+  let mut left=PlacementBudget::default();let mut right=PlacementBudget::default();let mut lm=Mesh::default();let mut rm=Mesh::default();
+  let l=left.scatter(&opts,&rings,[0.,0.,47.,100.],b,18,1,None,&mut lm).unwrap();
+  let r=right.scatter(&opts,&rings,[47.,0.,100.,100.],b,18,1,None,&mut rm).unwrap();
+  assert_eq!(l+r,n);assert!(left.seen.is_disjoint(&right.seen));assert_eq!(a.seen,left.seen.union(&right.seen).copied().collect());
+  let signature=|m:&Mesh|{let mut out=m.triangles().iter().map(|t|(t.vertices.map(|p|p.map(f64::to_bits)),t.color,t.shadow)).collect::<Vec<_>>();out.sort();out};
+  let mut split=signature(&lm);split.extend(signature(&rm));split.sort();assert_eq!(signature(&mesh),split);
+ }
+ #[test]fn medium_scatter_crown_reduces_faces_without_moving_tree(){
+  let mut m=Mesh::default();natural_foliage("oak",[0.,0.],42.,10.,37,1,1,None,&mut m).unwrap();
+  assert_eq!(m.triangles().len(),40);
+  assert!(m.triangles().iter().any(|t|t.vertices.iter().any(|v|v[2]==42.)));
+  assert!(m.triangles().iter().any(|t|t.vertices.iter().any(|v|v[2]==52.)));
+ }
+ #[test]fn meadow_patches_stay_low_with_bounded_geometry(){
+  let opts=AssetPlacement{asset:Asset::MeadowMix,spacing_m:11.,height_m:1.2,min_zoom:15,detail_zoom:18,..Default::default()};
+  let b=[0.,0.,55.,55.];let rings=vec![vec![[0.,0.],[55.,0.],[55.,55.],[0.,55.]]];
+  let mut m=Mesh::default();let mut budget=PlacementBudget::default();
+  let n=budget.scatter_grounded(&opts,&rings,b,b,18,1,None,&mut m,Some(&|_|Some(5.))).unwrap();
+  assert_eq!(n,25);assert!(m.triangles().len()<=n*32);
+  assert!(m.triangles().iter().all(|t|t.vertices.iter().all(|v|v[2]>=5.&&v[2]<=6.47)));
+  assert!(m.triangles().iter().map(|t|t.color).collect::<HashSet<_>>().len()>10);
+ }
  #[test]fn source_vehicle_heading_aligns_long_axis(){
   let opts=AssetPlacement{asset:Asset::Sedan,placement:Placement::Points,min_zoom:15,detail_zoom:18,..Default::default()};
   let mut n=Mesh::default();let mut e=Mesh::default();let mut budget=PlacementBudget::default();

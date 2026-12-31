@@ -1,15 +1,17 @@
 import {useState} from 'react';
-import type {Scene3DStyle,Style,PbrKind,PbrMaterial,SceneAssetKind,SceneAssetPlacement,BuildingAppearance} from '../../domain/types';
+import type {Scene3DStyle,Style,PbrKind,PbrMaterial,SceneAssetKind,SceneAssetPlacement,BuildingAppearance,RoadAppearance} from '../../domain/types';
 import {useTranslation} from '../../i18n';
 const materials:Record<PbrKind,[number,number,number,number]>={neutral:[.78,0,1,0],water:[.12,0,1,.32],grass:[.91,0,.82,.20],ground:[.90,0,.85,.43],masonry:[.78,0,.92,.32],asphalt:[.96,0,.95,.15],unlit:[.78,0,1,0]};
 const preset=(kind:PbrKind):PbrMaterial=>{const [roughness,metallic,ao,normal_strength]=materials[kind];return{kind,roughness,metallic,ao,normal_strength,displacement_m:0,emissive:[0,0,0]}};
 const assetChoices:Record<SceneAssetKind,[string,number,number]>={forest_mix:['Смешанный лес',10,12],oak:['Дуб',12,12],pine:['Сосна',15,12],broadleaf:['Лиственное дерево',10,12],bush:['Кустарник',2,5],grass:['Трава',.4,2],meadow_mix:['Луг',.8,4],house_a:['Дом A',8,20],house_b:['Дом B',8,20],sedan:['Легковой автомобиль',1.5,8],van:['Фургон',2.4,8],streetlight:['Уличный фонарь',6,10]};
 const vegetation=(a:SceneAssetKind)=>['forest_mix','oak','pine','broadleaf','bush','grass','meadow_mix'].includes(a);
 const defaultAssets:SceneAssetPlacement={asset:'forest_mix',placement:'scatter',spacing_m:12,height_m:10,seed:1,min_zoom:15,detail_zoom:20};
+const defaultRoad:RoadAppearance={width_field:"width",lanes_field:"lanes",class_field:"highway",lane_width_m:3.2,markings:"none",marking_min_zoom:19};
 const defaultBuilding:BuildingAppearance={seed:1,variation:.8,roof_shape:'auto',roof_texture:true,facade_windows:true,detail_zoom:18};
 const base:Scene3DStyle={role:'auto',height_field:'height',levels_field:'building:levels',level_height_m:3.2,fallback_height_m:10};
-export function Scene3DOptions({style,onChange}:{style:Style;onChange:(p:Partial<Style>)=>void}){
+export function Scene3DOptions({style,onChange,geometryType}:{style:Style;onChange:(p:Partial<Style>)=>void;geometryType?:string}){
  const {t}=useTranslation(),s=style.scene3d??base;const [active,setActive]=useState<'geometry'|'materials'|'models'>('geometry');
+ const type=geometryType?.toLowerCase()??'';const line=!type||/line|geometry|collection|mixed|unknown/.test(type);const area=!type||/polygon|geometry|collection|mixed|unknown/.test(type);
  const change=(p:Partial<Scene3DStyle>)=>onChange({scene3d:{...s,...p}});
  const color=s.color?`#${s.color.map(v=>v.toString(16).padStart(2,'0')).join('')}`:'#ad9178';
  return <section className="style-block scene-layer-editor" aria-label={t('Редактор 3D-слоя')}><div className="block-heading">{t('Редактор 3D-слоя')}</div>
@@ -21,7 +23,7 @@ export function Scene3DOptions({style,onChange}:{style:Style;onChange:(p:Partial
  <label className="field">{t('Высота этажа, м')}<input type="number" min="1" max="8" step="0.1" value={s.level_height_m} onChange={e=>change({level_height_m:Number(e.target.value)})}/></label>
  <label className="field">{t('Заданная высота, м')}<input type="number" min="0.5" max="300" step="0.5" value={s.fixed_height_m??''} onChange={e=>change({fixed_height_m:e.target.value===''?null:Number(e.target.value)})}/></label>
  <label className="field">{t('Оценка при отсутствии высоты')}<input type="number" min="0.5" max="300" step="0.5" value={s.fallback_height_m} onChange={e=>change({fallback_height_m:Number(e.target.value)})}/></label></>}
- {(s.role==='building'||s.role==='auto')&&<><label className="checkbox-row"><input type="checkbox" checked={!!s.building_appearance} onChange={e=>change({building_appearance:e.target.checked?{...defaultBuilding}:null})}/>{t('Разнообразить здания')}</label>
+ {area&&(s.role==='building'||s.role==='auto')&&<><label className="checkbox-row"><input type="checkbox" checked={!!s.building_appearance} onChange={e=>change({building_appearance:e.target.checked?{...defaultBuilding}:null})}/>{t('Разнообразить здания')}</label>
  {s.building_appearance&&<><label className="field">{t('Форма крыши')}<select value={s.building_appearance.roof_shape} onChange={e=>change({building_appearance:{...s.building_appearance!,roof_shape:e.target.value as BuildingAppearance['roof_shape']}})}>{([['auto','По тегам и форме'],['flat','Плоская'],['gabled','Двускатная'],['hipped','Вальмовая'],['shed','Односкатная']] as const).map(([v,n])=><option key={v} value={v}>{t(n)}</option>)}</select></label>
  <label className="field">{t('Разнообразие материалов')}<input type="range" min="0" max="1" step=".05" value={s.building_appearance.variation} onChange={e=>change({building_appearance:{...s.building_appearance!,variation:Number(e.target.value)}})}/><output>{Math.round(s.building_appearance.variation*100)}%</output></label>
  <label className="checkbox-row"><input type="checkbox" checked={s.building_appearance.roof_texture} onChange={e=>change({building_appearance:{...s.building_appearance!,roof_texture:e.target.checked}})}/>{t('Рисунок кровли')}</label>
@@ -29,6 +31,14 @@ export function Scene3DOptions({style,onChange}:{style:Style;onChange:(p:Partial
  <label className="field">{t('Детали зданий с уровня z')}<input type="number" min="14" max="22" value={s.building_appearance.detail_zoom} onChange={e=>{const v=Math.round(Number(e.target.value));if(v>=14&&v<=22)change({building_appearance:{...s.building_appearance!,detail_zoom:v}})}}/></label>
  <label className="field">{t('Вариант материалов зданий')}<input type="number" min="0" max="4294967295" step="1" value={s.building_appearance.seed} onChange={e=>{const v=Math.round(Number(e.target.value));if(v>=0&&v<=4294967295)change({building_appearance:{...s.building_appearance!,seed:v}})}}/></label>
  <small className="muted">{t('Форма и материалы крыш при отсутствии тегов условные. Контур и заданная максимальная высота сохраняются.')}</small></>}</>}
+ {line&&(s.role==='ground'||s.role==='auto')&&<><label className="checkbox-row"><input type="checkbox" checked={!!s.road_appearance} onChange={e=>change({road_appearance:e.target.checked?{...defaultRoad}:null})}/>{t('Физическая ширина дорог')}</label>
+ {s.road_appearance&&<>
+ {([['width_field','Поле ширины дороги'],['lanes_field','Поле числа полос'],['class_field','Поле класса дороги']] as const).map(([k,label])=><label className="field" key={k}>{t(label)}<input maxLength={128} value={s.road_appearance![k]} onChange={e=>change({road_appearance:{...s.road_appearance!,[k]:e.target.value}})}/></label>)}
+ {([['fixed_width_m','Заданная ширина, м'],['fallback_width_m','Ширина при отсутствии данных, м']] as const).map(([k,label])=><label className="field" key={k}>{t(label)}<input type="number" min=".5" max="60" step=".1" value={s.road_appearance![k]??''} onChange={e=>{const v=e.target.value===''?null:Number(e.target.value);if(v==null||v>=.5&&v<=60)change({road_appearance:{...s.road_appearance!,[k]:v}})}}/></label>)}
+ <label className="field">{t('Оценка ширины полосы, м')}<input type="number" min="2" max="4.5" step=".1" value={s.road_appearance.lane_width_m} onChange={e=>{const v=Number(e.target.value);if(v>=2&&v<=4.5)change({road_appearance:{...s.road_appearance!,lane_width_m:v}})}}/></label>
+ <label className="field">{t('Дорожная разметка')}<select value={s.road_appearance.markings} onChange={e=>change({road_appearance:{...s.road_appearance!,markings:e.target.value as RoadAppearance['markings']}})}><option value="none">{t('Без разметки')}</option><option value="tagged">{t('По явным тегам')}</option><option value="illustrative">{t('Условная по числу полос')}</option></select></label>
+ <label className="field">{t('Разметка с уровня z')}<input type="number" min="16" max="22" value={s.road_appearance.marking_min_zoom} onChange={e=>{const v=Math.round(Number(e.target.value));if(v>=16&&v<=22)change({road_appearance:{...s.road_appearance!,marking_min_zoom:v}})}}/></label>
+ <small className="muted">{t('Ширина берётся из заданного значения или тегов; при отсутствии данных используется оценка. Условная разметка не является наблюдаемой.')}</small></>}</>}
 </>}{active==='materials'&&<> <label className="checkbox-row"><input type="checkbox" checked={!!s.color} onChange={e=>change({color:e.target.checked?[173,145,120]:null})}/>{t('Использовать отдельный цвет')}</label>
  {s.color&&<label className="field">{t('Цвет 3D-объекта')}<input type="color" value={color} onChange={e=>{const rgb=e.target.value.match(/[0-9a-f]{2}/gi)!.map(v=>parseInt(v,16));change({color:[rgb[0],rgb[1],rgb[2]]})}}/></label>}
  <label className="field">{t('PBR-материал (GPU)')}<select value={s.material?.kind??'auto'} onChange={e=>change({material:e.target.value==='auto'?null:preset(e.target.value as PbrKind)})}>

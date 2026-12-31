@@ -103,7 +103,7 @@ def tags(f):
  for k,v in re.findall(r'"((?:\\.|[^"\\])*)"\s*=>\s*"((?:\\.|[^"\\])*)"',f['other_tags'] or ''):
   # preserve literal OSM values, decode the two escaped hstore characters
   d[k.replace(r'\"','"').replace(r'\\','\\')]=v.replace(r'\"','"').replace(r'\\','\\')
- return {k:v for k,v in d.items() if k in {'osm_id','osm_way_id','building','building:levels','height','natural','landuse','leisure','amenity','highway','waterway','tunnel','bridge','surface','roof:shape','roof:material','roof:colour','roof:color','building:material','building:colour','building:color'}}
+ return {k:v for k,v in d.items() if k in {'osm_id','osm_way_id','building','building:levels','height','natural','landuse','leisure','amenity','highway','waterway','tunnel','bridge','surface','width','lanes','lanes:forward','lanes:backward','lanes:both_ways','oneway','lane_markings','centreline','centerline','roof:shape','roof:material','roof:colour','roof:color','building:material','building:colour','building:color'}}
 def add(k,g,props,clip=True):
  global feature_count
  if g is not None and not g.IsEmpty():
@@ -169,6 +169,8 @@ else:
 style=json.loads((SCRIPT/'style.json').read_text(encoding='utf-8'))
 out.update(illustrative_vehicles(out['major-roads']+out['minor-roads'],args.vehicles_per_km,args.vehicle_seed))
 style['layers'].extend(vehicle_layers())
+out['illustrative-park-trees']=[dict(type='Feature',geometry=f['geometry'],properties=dict(f['properties'],illustrative_canopy=True)) for f in out['parks'] if f['properties'].get('leisure') in ('park','garden')]
+
 style['layers']=[layer for layer in style['layers'] if out[layer['id']]]
 w,south,e,n=selected
 if is_monaco and w<7.4293<e and south<43.738<n:lon,lat=7.4293,43.738; zoom=17
@@ -236,7 +238,7 @@ for k,v in out.items():
 atomic_json(root/'dem-registry.json',registry);atomic_json(root/'config.json',style)
 counts={k:len(v) for k,v in sorted(out.items())}
 height_counts=collections.Counter('supplied height' if f['properties'].get('height') else 'building:levels only' if f['properties'].get('building:levels') else 'no source height or levels' for f in out['buildings'])
-manifest={'synthetic_not_satellite_imagery':True,'source':{'osm':dict(pbf_record,license='ODbL 1.0',attribution_url='https://www.openstreetmap.org/copyright',header_bbox=header_bbox),'dem':{'tiles':records,'license':LICENSE,'source_type':'DSM, nominal 30m, WGS84/EGM2008 numeric metres','attribution':style['attribution']}},'bbox':selected,'bbox_basis':basis,'dem_crop':dem_info,'sea_mask_bbox':mask_bounds,'feature_counts':counts,'building_heights':dict(height_counts),'illustrative_vehicles':{'not_observed_traffic':True,'density_per_km':args.vehicles_per_km,'seed':args.vehicle_seed},'camera':style['view'],'files':{str(p.relative_to(root)):{'bytes':p.stat().st_size,'sha256':sha(p)} for p in list(data.glob('*.geojson'))+list(data.glob('*.tif'))+[root/'config.json',root/'dem-registry.json']},'gdal':gdal.VersionInfo()}
+manifest={'synthetic_not_satellite_imagery':True,'source':{'osm':dict(pbf_record,license='ODbL 1.0',attribution_url='https://www.openstreetmap.org/copyright',header_bbox=header_bbox),'dem':{'tiles':records,'license':LICENSE,'source_type':'DSM, nominal 30m, WGS84/EGM2008 numeric metres','attribution':style['attribution']}},'bbox':selected,'bbox_basis':basis,'dem_crop':dem_info,'sea_mask_bbox':mask_bounds,'feature_counts':counts,'building_heights':dict(height_counts),'illustrative_park_canopy':{'not_observed_tree_locations':True,'placement':'park/garden polygons only'},'illustrative_vehicles':{'not_observed_traffic':True,'density_per_km':args.vehicles_per_km,'seed':args.vehicle_seed},'camera':style['view'],'files':{str(p.relative_to(root)):{'bytes':p.stat().st_size,'sha256':sha(p)} for p in list(data.glob('*.geojson'))+list(data.glob('*.tif'))+[root/'config.json',root/'dem-registry.json']},'gdal':gdal.VersionInfo()}
 if image_record:manifest['source']['imagery']=image_record
 atomic_json(root/'manifest.json',manifest)
 (root/'gallery').mkdir(exist_ok=True)

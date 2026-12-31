@@ -1428,26 +1428,81 @@ impl Scene {
         let mut terrain_work=0u64;let mut asset_budget=PlacementBudget::default();
         let ground=|p:[f64;2]|terrain.and_then(|dem|dem.sample(p[0],p[1]));
         let ground_sampler=terrain.map(|_|&ground as &dyn Fn([f64;2])->Option<f64>);
+        use super::oblique_terrain::Contribution;
+        let asset_contribution=|dem:&super::oblique_terrain::TerrainGrid,opts:&super::scene_assets::AssetPlacement,p:[f64;2],elevation:f64|{
+            // Every built-in normalized asset has Z in [0,1] and XY radius
+            // <=1.065 x height. Allow 1.22 vegetation height variation and
+            // conservative radial margin regardless of model orientation.
+            let h=r::mercator_height(opts.height_m*if opts.asset.vegetation(){1.22}else{1.},p[1]);
+            let rad=h*1.5+0.01;dem.contribution([p[0]-rad,p[1]-rad,p[0]+rad,p[1]+rad],[elevation,elevation+h+0.01])
+        };
         for item in visible {
             let start=mesh.triangles().len();
             let paint=style.resolved_for_properties(&item.properties,tile.z);
             let is_building=options.role==Role::Building||(options.role==Role::Auto&&(item.building||building_hint));
+            // Only 3D terrain-backed camera rendering has visibility. Live
+            // GLB, flat rendering and callers with no camera stay unchanged.
+            let contribution=if let Some(dem)=terrain.filter(|d|d.has_visibility()){
+                match &item.shape{
+                    Shape::Polygon{..} if is_building&&(paint.fill[3]>0.||options.color.is_some())=>{
+                        let [x0,y0]=item.bounds.lower();let [x1,y1]=item.bounds.upper();let xy=[x0,y0,x1,y1];
+                        // Same source height provenance/cap as actual building
+                        // emission. Temporary stats avoid counting a discarded
+                        // source as a rendered feature.
+                        let h=height(item,false,&mut super::oblique_scene::SceneStats::default());
+                        dem.height_bounds(xy).map_or(Contribution::Visible,|z|dem.contribution(xy,[z[0],z[1]+h]))
+                    },
+                    Shape::Point(p) if options.assets.as_ref().is_some_and(|v|v.placement==Placement::Points)=>{
+                        let opts=options.assets.as_ref().unwrap();
+                        dem.sample(p[0],p[1]).map_or(Contribution::Visible,|e|asset_contribution(dem,opts,*p,e))
+                    },
+                    Shape::Point(p) if options.role==Role::Tree||(options.role==Role::Auto&&feature_property(&item.properties,"natural").and_then(|v|v.as_str())==Some("tree"))=>{
+                        let h=height(item,true,&mut super::oblique_scene::SceneStats::default());let rad=h*0.24;
+                        dem.sample(p[0],p[1]).map_or(Contribution::Visible,|e|dem.contribution([p[0]-rad,p[1]-rad,p[0]+rad,p[1]+rad],[e,e+h]))
+                    },_=>Contribution::Visible
+                }
+            }else{Contribution::Visible};
+            if contribution==Contribution::Outside{stats.visibility_culled_features+=1;continue}
             match &item.shape {
                 Shape::Polygon{rings,tri} if paint.fill[3]>0.||options.color.is_some()=>{
                     let color=options.color.unwrap_or_else(||rgb(paint.fill));
                     if is_building {
                         let h=height(item,false,stats);
-                        if let Some(appearance)=options.building_appearance {
+                        if let Some(mut appearance)=options.building_appearance {
+                            // Offscreen light occluders retain exact footprint,
+                            // foundation, roof shape and rooftop geometry. Only
+                            // coplanar facade color subdivisions cannot affect
+                            // their shadow silhouette, so do not allocate them.
+                            if contribution==Contribution::ShadowOnly&&appearance.facade_windows{appearance.facade_windows=false;stats.shadow_only_buildings+=1;}
                             use super::building_appearance::{self,Hints};
                             let tag=|key:&str|feature_property(&item.properties,key).or_else(||item.properties.get("tags").and_then(|v|v.get(key))).and_then(|v|v.as_str());
                             building_appearance::append(mesh,tri,rings,h,order,tile.z,appearance,Hints{building:tag("building"),roof_shape:tag("roof:shape"),roof_material:tag("roof:material"),roof_color:tag("roof:colour").or_else(||tag("roof:color")),wall_material:tag("building:material"),wall_color:tag("building:colour").or_else(||tag("building:color"))},options.color)?;
-                        }else{mesh.prism(tri,rings,h,color,order)?;}
+                        }else{mesh.building_prism(tri,rings,h,color,order)?;}
                         stats.buildings+=1;
                     }
                     else {for p in tri.chunks_exact(3){mesh.triangle([[p[0][0],p[0][1],0.],[p[1][0],p[1][1],0.],[p[2][0],p[2][1],0.]],color,order,false)?;}stats.surfaces+=1;}
                 },
                 Shape::Line(points) if paint.width>0.&&paint.stroke[3]>0.=>{
-                    let color=options.color.unwrap_or_else(||rgb(paint.stroke));mesh.road(points,paint.width*m,color,order)?;stats.roads+=1;
+                    let color=options.color.unwrap_or_else(||rgb(paint.stroke));
+                    let mut physical=false;
+                    if let Some(road)=&options.road_appearance {
+                        use super::oblique_road::{self,Hints,WidthSource};
+                        let val=|key:&str|road_tag_value(item,key).or_else(||feature_property(&item.properties,key));
+                        let text=|key:&str|val(key).and_then(|v|v.as_str());
+                        let width=val(&road.width_field).and_then(|v|v.as_f64().or_else(||v.as_str().and_then(oblique_road::parse_width)));
+                        let lane=|key:&str|val(key).and_then(|v|v.as_f64().or_else(||v.as_str()?.parse().ok())).and_then(oblique_road::parse_lanes);
+                        let oneway=text("oneway");
+                        let lanes=lane(&road.lanes_field).or_else(||{let f=lane("lanes:forward");let b=lane("lanes:backward");let both=lane("lanes:both_ways").unwrap_or(0);
+                            if f.is_some()&&b.is_some()||matches!(oneway,Some("yes"|"1"|"-1"|"true")){oblique_road::parse_lanes(f64::from(f.unwrap_or(0))+f64::from(b.unwrap_or(0))+f64::from(both))}else{None}});
+                        let hints=Hints{width,lanes,class:text(&road.class_field).or_else(||text("category")),oneway,lane_markings:text("lane_markings"),centreline:text("centreline").or_else(||text("centerline")),surface:text("surface"),tunnel:text("tunnel")};
+                        if let Some(resolved)=oblique_road::resolve(road,hints){
+                            match resolved.source{WidthSource::Authored=>stats.road_width_authored+=1,WidthSource::Tagged=>stats.road_width_tagged+=1,WidthSource::Lanes=>stats.road_width_lanes+=1,WidthSource::Estimated=>stats.road_width_estimated+=1}
+                            let north=(item.bounds.lower()[1]+item.bounds.upper()[1])*0.5;
+                            stats.road_marking_segments+=oblique_road::append(mesh,points,resolved,road,north,tile.z,color,order,Some([a,b,c,d]))?;
+                            physical=true;
+                        }
+                    }
+                    if !physical{mesh.road(points,paint.width*m,color,order)?;}stats.roads+=1;
                 },
                 Shape::Point(_) if options.assets.as_ref().is_some_and(|v|v.placement==Placement::Points)=>{},
                 Shape::Point(p) if options.role==Role::Tree||(options.role==Role::Auto&&feature_property(&item.properties,"natural").and_then(|v|v.as_str())==Some("tree"))=>{
@@ -1478,11 +1533,16 @@ impl Scene {
                     Shape::Polygon{rings,..} if !is_building&&assets.placement==Placement::Scatter=>{
                         let [x0,y0]=item.bounds.lower();let [x1,y1]=item.bounds.upper();
                         let tile_bounds=tile.padded_bounds(asset_pad(assets,tile.z,y0.abs().max(y1.abs())).min(pad));
-                        stats.asset_instances+=asset_budget.scatter_grounded(assets,rings,tile_bounds,[x0,y0,x1,y1],tile.z,order,options.color,mesh,ground_sampler)?;
+                        if let Some(dem)=terrain.filter(|d|d.has_visibility()){
+                            let culled=std::cell::Cell::new(0usize);
+                            let contributes=|p,e|{let keep=asset_contribution(dem,assets,p,e)!=Contribution::Outside;if !keep{culled.set(culled.get()+1);}keep};
+                            stats.asset_instances+=asset_budget.scatter_grounded_filtered(assets,rings,tile_bounds,[x0,y0,x1,y1],tile.z,order,options.color,mesh,ground_sampler,Some(&contributes))?;
+                            stats.visibility_culled_assets+=culled.get();
+                        }else{stats.asset_instances+=asset_budget.scatter_grounded(assets,rings,tile_bounds,[x0,y0,x1,y1],tile.z,order,options.color,mesh,ground_sampler)?;}
                     },
                     Shape::Point(p) if assets.placement==Placement::Points=>{
                         let heading=feature_property(&item.properties,"heading_deg").and_then(numeric_property);
-                        if matches!(assets.asset,super::scene_assets::Asset::Sedan|super::scene_assets::Asset::Van){
+                        if !terrain.is_some_and(|d|d.has_visibility())&&matches!(assets.asset,super::scene_assets::Asset::Sedan|super::scene_assets::Asset::Van){
                             // Only nearby vehicles need an expensive high-detail mesh;
                             // conservative camera tilt <=60°, including relative DEM Z.
                             let extra=ground(*p).unwrap_or(0.).abs()*2./m;

@@ -24,8 +24,10 @@ pub struct SceneStyle {
     pub assets: Option<super::scene_assets::AssetPlacement>,
     #[serde(skip_serializing_if="Option::is_none")]
     pub building_appearance: Option<super::building_appearance::BuildingAppearance>,
+    #[serde(skip_serializing_if="Option::is_none")]
+    pub road_appearance: Option<super::oblique_road::RoadAppearance>,
 }
-impl Default for SceneStyle { fn default()->Self { Self{role:Role::Auto,height_field:"height".into(),levels_field:"building:levels".into(),level_height_m:3.2,fixed_height_m:None,fallback_height_m:10.,color:None,material:None,assets:None,building_appearance:None} } }
+impl Default for SceneStyle { fn default()->Self { Self{role:Role::Auto,height_field:"height".into(),levels_field:"building:levels".into(),level_height_m:3.2,fixed_height_m:None,fallback_height_m:10.,color:None,material:None,assets:None,building_appearance:None,road_appearance:None} } }
 impl SceneStyle {
  pub fn validate(&self)->anyhow::Result<()> {
   let field=|s:&str|!s.is_empty()&&s.len()<=128&&s.chars().all(|c|c.is_alphanumeric()||matches!(c,'_'|':'|'.'|'-'));
@@ -35,11 +37,12 @@ impl SceneStyle {
   if let Some(material)=self.material {material.validate()?;anyhow::ensure!(material.displacement_m==0.,"saved 3D tile sources are not yet tessellated DEM surfaces; vertex displacement is available through the native mesh API only");}
   if let Some(assets)=&self.assets{assets.validate()?;}
   if let Some(appearance)=self.building_appearance{appearance.validate()?;}
+  if let Some(road)=&self.road_appearance{road.validate()?;}
   Ok(())
  }
 }
 #[derive(Default,Debug,Serialize)]
-pub struct SceneStats { pub supplied_height:usize, pub inferred_levels:usize,pub estimated_height:usize,pub height_capped:usize,pub buildings:usize,pub trees:usize,pub surfaces:usize,pub roads:usize,pub terrain_skipped:usize,pub asset_instances:usize }
+pub struct SceneStats { pub supplied_height:usize, pub inferred_levels:usize,pub estimated_height:usize,pub height_capped:usize,pub buildings:usize,pub trees:usize,pub surfaces:usize,pub roads:usize,pub road_width_tagged:usize,pub road_width_lanes:usize,pub road_width_estimated:usize,pub road_width_authored:usize,pub road_marking_segments:usize,pub terrain_skipped:usize,pub asset_instances:usize,pub visibility_culled_features:usize,pub visibility_culled_assets:usize,pub shadow_only_buildings:usize }
 
 #[cfg(test)]
 mod tests {
