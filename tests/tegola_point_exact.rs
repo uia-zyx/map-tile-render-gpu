@@ -200,3 +200,62 @@ async fn actual_point_coordinate_candidate_preserves_native_markers_text_and_col
     ensure!(changed>0,"diagnostic did not expose actual quantization/collision loss");
     println!("TEGOLA_EXACT_POINT_COORDINATE_PROOF {} legacy_changed_modes={legacy_changed}",json!(report));drop(client);driver.await??;Ok(())
 }
+
+/// A float bbox && match is only a conservative index candidate. PostGIS
+/// may round an original Point just outside the buffer onto the valid MVT
+/// boundary (observed in real Tula at 10/618/328). The exact producer must
+/// not admit it, and must retain unchanged inside/on-boundary coordinates.
+#[tokio::test]
+async fn actual_exact_point_closed_buffer_keeps_edges_and_rejects_outside()->Result<()>{
+    let Ok(dsn)=std::env::var("RUSTMAP_TEGOLA_POINT_DSN") else{println!("point fixture explicitly gated; no database");return Ok(())};
+    let (client,conn)=tokio_postgres::connect(&dsn,NoTls).await?;let driver=tokio::spawn(async move{conn.await});
+    client.batch_execute("SET default_transaction_read_only=on; SET statement_timeout='5s'").await?;
+    let spec=ProjectMvtLayerSpec{geometry_kind:MvtGeometryKind::Point,layer:MvtLayerSpec{name:"points".into(),filter:None,
+        fields:BTreeMap::from([("id".into(),"String".into()),(COMPACT.into(),"String".into())])}};
+    let layers=BTreeSet::from(["points".into()]);
+    for anchor in [Tile::new(10,618,328)?,Tile::new(22,1280255,1280128)?]{
+        let frame=format!("ST_TileEnvelope({},{},{})",anchor.z,anchor.x,anchor.y);
+        let exact=format!("ST_Expand({frame},(ST_XMax({frame})-ST_XMin({frame}))/4.0)");
+        let [a,b,c,d]=anchor.bounds();
+        // Actual Tegola mvt_postgis token formatting uses 8 decimal places.
+        let token=format!("ST_MakeEnvelope({a:.8},{b:.8},{c:.8},{d:.8},3857)");
+        let px=(c-a)/256.;let delta=if anchor.z==10{0.1}else{(c-a)/32768.};
+        let fixture=format!(r#"WITH p AS (
+          SELECT side||':'||sgn AS id,sgn,
+          ST_SetSRID(ST_MakePoint(
+            CASE side WHEN 'west' THEN ST_XMin(box)-sgn*{delta}
+                      WHEN 'east' THEN ST_XMax(box)+sgn*{delta} ELSE (ST_XMin(box)+ST_XMax(box))/2 END,
+            CASE side WHEN 'south' THEN ST_YMin(box)-sgn*{delta}
+                      WHEN 'north' THEN ST_YMax(box)+sgn*{delta} ELSE (ST_YMin(box)+ST_YMax(box))/2 END),3857) geom
+          FROM (SELECT {exact} box) frame CROSS JOIN unnest(ARRAY['west','east','south','north']) side
+            CROSS JOIN unnest(ARRAY[-1,0,1]) sgn)"#);
+        let encode=|predicate:&str|format!(r#"{fixture} SELECT ST_AsMVT(q,'points',4096,'geom',NULL) FROM (
+            SELECT id,ST_AsMVTGeom(geom,{frame},4096,1024,true) geom,
+              ('rmspt1:'||encode(substring(ST_AsBinary(ST_Transform(geom,4326),'XDR') from 6 for 16),'hex')) AS "{COMPACT}"
+            FROM p WHERE {predicate} ORDER BY id) q"#);
+        if anchor.z==10{
+            let old_sql=encode(&format!("geom && ST_Expand({token},{px:.8}*64)"));
+            let old:Vec<u8>=client.query_one(&old_sql,&[]).await?.get(0);
+            let mut decoded=validate_project_bytes(anchor,&old,&[spec.clone()])?;
+            ensure!(decoded.restore_exact_points(&layers).unwrap_err().to_string()=="exact point outside encoded source buffer","outside original was not caught by strict validator");
+        }
+        let fixed_sql=encode(&format!("geom && ST_Envelope(ST_Collect({token},{exact})) AND ST_Intersects(geom,{exact})"));
+        let fixed:Vec<u8>=client.query_one(&fixed_sql,&[]).await?.get(0);
+        let mut decoded=validate_project_bytes(anchor,&fixed,&[spec.clone()])?;
+        decoded.restore_exact_points(&layers)?;
+        let native=decoded.into_layers().pop().unwrap().into_json();
+        let GeoJson::FeatureCollection(fc)=native else{anyhow::bail!("Point fixture collection")};
+        let actual:BTreeMap<String,[u64;2]>=fc.features.iter().map(|f|{
+            let GeoValue::Point(ll)=&f.geometry.as_ref().unwrap().value else{panic!("Point")};
+            (f.property("id").unwrap().as_str().unwrap().to_owned(),[ll[0].to_bits(),ll[1].to_bits()])
+        }).collect();
+        let mut expected=BTreeMap::new();
+        for row in client.query(&format!("{fixture} SELECT id,ST_AsBinary(ST_Transform(geom,4326),'NDR') FROM p WHERE sgn<=0"),&[]).await?{
+            let id:String=row.get(0);let wkb:Vec<u8>=row.get(1);let ll=wkb_point(&wkb)?;
+            expected.insert(id,[ll[0].to_bits(),ll[1].to_bits()]);
+        }
+        ensure!(actual.len()==8&&actual==expected,"inside/on-edge point ID or original f64 coordinates changed at {:?}",anchor);
+    }
+    println!("TEGOLA_EXACT_POINT_CLOSED_BUFFER_PASS old rejected, all four edges exact at z10 and z22");
+    drop(client);driver.await??;Ok(())
+}

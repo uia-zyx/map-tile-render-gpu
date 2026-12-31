@@ -294,6 +294,13 @@ fn visibility_sql(mask:u32)->Result<String>{
 }
 fn kind(s:&str)->Result<&'static str>{Ok(match s.to_ascii_uppercase().as_str(){
  "POINT"=>"Point","MULTIPOINT"=>"MultiPoint","LINESTRING"=>"LineString","MULTILINESTRING"=>"MultiLineString","POLYGON"=>"Polygon","MULTIPOLYGON"=>"MultiPolygon",_=>bail!("unsupported registered geometry")})}
+// Same unbuffered XYZ frame used by ST_AsMVTGeom (extent 4096,
+ // buffer 1024 = one-quarter tile = 64 CSS px). Never rely on provider token
+ // rounding or float4 geometry bounding-box overlap to admit original points.
+fn exact_point_frame_sql()->String{
+ let frame="ST_TileEnvelope(!Z!,!X!,!Y!)";
+ format!("ST_Expand({frame},(ST_XMax({frame})-ST_XMin({frame}))/4.0)")
+}
 fn group_for(m:&TableMetadata,fields:BTreeMap<String,String>,f:Option<FilterExpr>,projection:Option<NativeMvtProjection>,source_zoom_policy:Option<SourceZoomPolicy>)->Result<Group>{group_for_profile(m,fields,f,projection,source_zoom_policy,false)}
 fn group_for_profile(m:&TableMetadata,fields:BTreeMap<String,String>,f:Option<FilterExpr>,projection:Option<NativeMvtProjection>,source_zoom_policy:Option<SourceZoomPolicy>,measured:bool)->Result<Group>{group_with_members_exact_profile(m,fields,f,projection,source_zoom_policy,BTreeMap::new(),measured,false,None,BTreeMap::new(),false)}
 fn group_with_members(m:&TableMetadata,fields:BTreeMap<String,String>,f:Option<FilterExpr>,projection:Option<NativeMvtProjection>,source_zoom_policy:Option<SourceZoomPolicy>,members:BTreeMap<String,Option<FilterExpr>>)->Result<Group>{group_with_members_exact_profile(m,fields,f,projection,source_zoom_policy,members,false,false,None,BTreeMap::new(),false)}
@@ -315,7 +322,11 @@ fn group_with_members_exact_profile(m:&TableMetadata,mut fields:BTreeMap<String,
  let g=format!("t.{geom}");let projected=if let Some(policy)=&source_zoom_policy{
   ensure!(m.srid==3857,"source zoom policy only supports native Web Mercator");format!("ST_SimplifyPreserveTopology({g},({}))",policy.sql_case(|r|r.simplify_m)?)
  }else if m.srid==3857{g.clone()}else{format!("ST_Transform({g},3857)")};
- let bbox=if m.srid==3857{"ST_Expand(!BBOX!,!PIXEL_WIDTH!*64)".to_owned()}else{"ST_Transform(ST_Expand(!BBOX!,!PIXEL_WIDTH!*64),4326)".to_owned()};
+ let exact_point_frame=exact_points.then(exact_point_frame_sql);
+ // Tegola requires !BBOX!. Retain an indexed coarse bbox containing both its
+ // provider frame and the exact encoder frame, even when provider decimals
+ // round inwards. ST_Intersects below is the final f64 point admission.
+ let bbox=if let Some(frame)=&exact_point_frame{format!("ST_Envelope(ST_Collect(!BBOX!,{frame}))")}else if m.srid==3857{"ST_Expand(!BBOX!,!PIXEL_WIDTH!*64)".to_owned()}else{"ST_Transform(ST_Expand(!BBOX!,!PIXEL_WIDTH!*64),4326)".to_owned()};
  let mut select=Vec::new();let mut measured_fields=Vec::new();
  ensure!(!fields.contains_key(MEMBER_FIELD),"reserved MVT membership field is not a source column");
  let mut member_where=None;
@@ -369,7 +380,12 @@ fn group_with_members_exact_profile(m:&TableMetadata,mut fields:BTreeMap<String,
   }
   sql.push_str(&format!(" ORDER BY ST_XMin(Box3D({g})),ST_YMin(Box3D({g}))"));
  }
- if exact_points{
+ if let Some(frame)=&exact_point_frame{
+  // PostGIS && is a conservative float4 bbox index test; ST_AsMVTGeom can
+  // round an original Point just outside the buffer onto its grid boundary.
+  // Such a point must not be encoded as part of this exact source tile.
+  // Keep the original f64 position, the full closed buffer and all attributes.
+  sql.push_str(&format!(" AND ST_Intersects({g},{frame})"));
   // Point candidate thinning/ties must not inherit unstable heap order;
   // match the old source's coordinate ordering and use attested managed ID
   // only as a deterministic hidden tie (not a projected attribute).
@@ -918,6 +934,12 @@ mod tests{
  use super::*;
  fn m(table:&str)->TableMetadata{TableMetadata{id:table.into(),schema:"fixture".into(),table:table.into(),geometry_column:"geom".into(),geometry_type:"MULTIPOLYGON".into(),srid:3857,columns:vec![]}}
  #[test]
+ fn exact_point_frame_matches_encoder_buffer(){
+  let frame=exact_point_frame_sql();
+  assert_eq!(frame,"ST_Expand(ST_TileEnvelope(!Z!,!X!,!Y!),(ST_XMax(ST_TileEnvelope(!Z!,!X!,!Y!))-ST_XMin(ST_TileEnvelope(!Z!,!X!,!Y!)))/4.0)");
+  assert!(!frame.contains("!PIXEL_WIDTH!"),"exact frame must not depend on rounded provider tokens");
+ }
+ #[test]
  fn measured_group_refuses_unattested_or_missing_stable_identity(){
   let mut table=m("planet_osm_line");table.geometry_type="MULTILINESTRING".into();
   assert!(group_for_profile(&table,BTreeMap::new(),None,None,None,true).is_err());
@@ -988,6 +1010,15 @@ mod tests{
   let tx=client.build_transaction().read_only(true).start().await.unwrap();
   let table=catalog::TableRef{id:"lines".into(),schema:schema.clone(),table:"planet_osm_line".into(),geometry_column:"way".into()};
   let m=catalog::inspect_table(&tx,&table).await.unwrap();
+  let points=catalog::TableRef{id:"points".into(),schema:schema.clone(),table:"planet_osm_point".into(),geometry_column:"way".into()};
+  let pm=catalog::inspect_table(&tx,&points).await.unwrap();
+  let point_fields=BTreeMap::from([("id".into(),"String".into())]);
+  let exact=group_with_members_exact_profile(&pm,point_fields.clone(),None,None,None,BTreeMap::new(),false,true,None,BTreeMap::new(),false).unwrap();
+  let ordinary=group_for(&pm,point_fields,None,None,None).unwrap();
+  let frame=exact_point_frame_sql();
+  assert!(exact.sql.contains(&format!("t.\"way\" && ST_Envelope(ST_Collect(!BBOX!,{frame}))")));
+  assert!(exact.sql.contains(&format!("AND ST_Intersects(t.\"way\",{frame})")));
+  assert!(!ordinary.sql.contains(&frame)&&exact.id!=ordinary.id,"ordinary point profile unchanged; exact cache namespace differs");
   let style:Style=serde_json::from_value(json!({"generalize":false,"road_attributes":true,"line_grade":true,"stroke":[0.2,0.3,0.7,1.0],"width":2,"label":{"field":"tags.name","size":12,"min_zoom":0,"max_zoom":22}})).unwrap();
   assert!(fields_for(&style,&m,None,false).is_err(),"external source must not gain managed tag authorization");
   let (fields,projection)=fields_for(&style,&m,None,true).unwrap();let projection=projection.unwrap();
