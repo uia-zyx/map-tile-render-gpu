@@ -1,3 +1,4 @@
+import {StudioButton} from "../layout/StudioGlassControls";
 import {useState} from 'react';
 import {Database,Trash2} from 'lucide-react';
 import {useTranslation} from '../../i18n';
@@ -33,7 +34,7 @@ export function DiskCachePanel({prefix,cache,onChanged}:{prefix:string;cache?:Di
     <small>TTL: {cache.ttl_seconds??'—'} s</small>
    </details>
    {cache.degraded&&<small role="alert">{ru?'Чтение отключено из-за ошибки диска.':'Reads disabled due to a disk error.'}</small>}
-   <button className="secondary wide" disabled={busy} onClick={clear}><Trash2 size={15}/> {ru?'Очистить готовые тайлы текущей версии':'Clear current revision rendered tiles'}</button>
+   <StudioButton className="secondary wide" disabled={busy} onClick={clear}><Trash2 size={15}/> {ru?'Очистить готовые тайлы текущей версии':'Clear current revision rendered tiles'}</StudioButton>
    {notice&&<small role="status">{notice}</small>}
   </>}
  </div>;

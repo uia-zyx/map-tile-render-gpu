@@ -11,6 +11,8 @@
   "dependencies": {
     "@chatscope/chat-ui-kit-react": "^2.1.1",
     "@chatscope/chat-ui-kit-styles": "^1.4.0",
+    "@ui-sdk/core": "0.1.0-beta.13",
+    "@ui-sdk/react": "0.1.0-beta.13",
     "lucide-react": "^0.468.0",
     "maplibre-gl": "6.23.1",
     "ol": "^10.6.1",
@@ -19,9 +21,12 @@
     "react-markdown": "^10.1.0"
   },
   "devDependencies": {
+    "@tailwindcss/vite": "4.3.3",
+    "@types/node": "22.15.3",
     "@types/react": "^19.1.10",
     "@types/react-dom": "^19.1.7",
     "@vitejs/plugin-react": "^4.7.0",
+    "tailwindcss": "4.3.3",
     "typescript": "~5.8.3",
     "vite": "^6.3.6",
     "vitest": "^3.2.4"

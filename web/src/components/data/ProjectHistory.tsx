@@ -1,3 +1,4 @@
+import {StudioButton} from "../layout/StudioGlassControls";
 import {useEffect,useRef,useState} from "react";
 import {History,RotateCcw,RefreshCw,X} from "lucide-react";
 import {getJson,postJson} from "../../api/client";
@@ -33,10 +34,10 @@ export function ProjectHistory({prefix,onClose,onRestored}:{prefix:string;onClos
   }catch(e){setError(e instanceof Error&&e.message.startsWith("HTTP 409")?"Проект изменился на сервере. Обновите историю и повторите.":"Не удалось восстановить версию.");setBusy(false);}
  }
  return <dialog ref={dialog} className="project-history-dialog" aria-label={t("История версий")} onCancel={e=>{e.preventDefault();if(!busy)onClose();}}>
-   <header><h2><History size={20}/> {t("История версий")}</h2><button className="icon-btn" aria-label={t("Закрыть историю")} disabled={busy} onClick={onClose}><X size={18}/></button></header>
+   <header><h2><History size={20}/> {t("История версий")}</h2><StudioButton className="icon-btn" aria-label={t("Закрыть историю")} disabled={busy} onClick={onClose}><X size={18}/></StudioButton></header>
    <div className="project-history-body">
     <p>{t("Хранятся последние {count} сохранённых версий настроек. Файлы и исходные данные не откатываются.",{count:data?.limit??16})}</p>
-    <button className="secondary" disabled={busy} onClick={load}><RefreshCw size={15}/> {t("Обновить историю")}</button>
+    <StudioButton className="secondary" disabled={busy} onClick={load}><RefreshCw size={15}/> {t("Обновить историю")}</StudioButton>
     {error&&<p role="alert" className="notice">{t(error)}</p>}
     {busy&&<p role="status">{t("Загрузка…")}</p>}
     {data?.revisions.map(row=><button key={row.revision} className={"project-history-row"+(selected?.revision===row.revision?" selected":"")} disabled={busy} onClick={()=>inspect(row)}>
@@ -49,7 +50,7 @@ export function ProjectHistory({prefix,onClose,onRestored}:{prefix:string;onClos
       <dl><div><dt>{t("Добавлено объектов стиля")}</dt><dd>{diff.nodes.added}</dd></div><div><dt>{t("Удалено объектов стиля")}</dt><dd>{diff.nodes.removed}</dd></div><div><dt>{t("Изменено объектов стиля")}</dt><dd>{diff.nodes.changed}</dd></div><div><dt>{t("Порядок слоёв")}</dt><dd>{t(diff.nodes.order_changed?"Изменён":"Без изменений")}</dd></div></dl>
       {diff.metadata.length>0&&<p>{t("Другие изменения:")} {diff.metadata.map(x=>t(fields[x]??"Настройки")).join(", ")}</p>}
       {diff.current_revision!==data?.current_revision&&<p role="alert">{t("Проект изменился на сервере. Обновите историю и повторите.")}</p>}
-      <button className="secondary wide" disabled={busy||selected.current||diff.current_revision!==data?.current_revision} onClick={restore}><RotateCcw size={17}/> {t("Восстановить как новую версию")}</button>
+      <StudioButton className="secondary wide" disabled={busy||selected.current||diff.current_revision!==data?.current_revision} onClick={restore}><RotateCcw size={17}/> {t("Восстановить как новую версию")}</StudioButton>
     </section>}
    </div>
  </dialog>;

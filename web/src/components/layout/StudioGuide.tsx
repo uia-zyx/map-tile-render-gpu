@@ -1,3 +1,4 @@
+import {StudioButton} from "./StudioGlassControls";
 import {useTranslation} from '../../i18n';
 import {useEffect,useRef,useState} from 'react';
 import {ArrowRight,BookOpen,Search,X} from 'lucide-react';
@@ -18,10 +19,10 @@ export function StudioGuide({initial,scope,context,onClose,onOpen}:Props){
  return <dialog ref={dialog} className="studio-guide" aria-labelledby="studio-guide-title" onCancel={event=>{event.preventDefault();onClose();}}>
   <header className="studio-guide-header">
    <div><span className="eyebrow"><BookOpen size={16}/>{" "+tr("ПОМОЩЬ В РАБОТЕ")}</span><h2 id="studio-guide-title">{tr("Гид по студии")}</h2><p>{tr("Выберите, что хотите сделать. Откроем нужный инструмент, не меняя карту.")}</p></div>
-   <button className="icon-btn" type="button" aria-label={tr("Закрыть гид")} onClick={onClose}><X size={20}/></button>
+   <StudioButton className="icon-btn" type="button" aria-label={tr("Закрыть гид")} onClick={onClose}><X size={20}/></StudioButton>
   </header>
   <div className="studio-guide-scroll">
-   <div className="studio-guide-search search"><Search size={18}/><input ref={search} aria-label={tr("Поиск по гиду")} value={query} onChange={event=>setQuery(event.target.value)} placeholder={tr("Например, загрузить GeoJSON, SVG, экспорт…")}/>{query&&<button type="button" className="text-button" aria-label={tr("Сбросить поиск по гиду")} onClick={()=>{setQuery('');search.current?.focus();}}><X size={16}/></button>}</div>
+   <div className="studio-guide-search search"><Search size={18}/><input ref={search} aria-label={tr("Поиск по гиду")} value={query} onChange={event=>setQuery(event.target.value)} placeholder={tr("Например, загрузить GeoJSON, SVG, экспорт…")}/>{query&&<StudioButton type="button" className="text-button" aria-label={tr("Сбросить поиск по гиду")} onClick={()=>{setQuery('');search.current?.focus();}}><X size={16}/></StudioButton>}</div>
    <p className="small muted" role="status">{query.trim()?tr("Найдено тем: {count}",{count:matches.length}):tr("Основные действия")}</p>
    <div className="studio-guide-layout">
     <nav className="studio-guide-topics" aria-label={tr("Темы гида")}>{matches.map(item=><button key={item.id} type="button" aria-pressed={lesson?.id===item.id} onClick={()=>setSelected(item.id)}>{item.title}<ArrowRight size={14}/></button>)}</nav>
@@ -30,8 +31,8 @@ export function StudioGuide({initial,scope,context,onClose,onOpen}:Props){
      <ol>{lesson.steps.map(step=><li key={step}>{step}</li>)}</ol>
      {lesson.note&&<p className="studio-guide-note">{lesson.note}</p>}
      {action.reason&&<p className="notice warning">{tr(action.reason)}</p>}
-     <button className="primary" type="button" onClick={()=>onOpen(action.target)}>{tr(action.label)}<ArrowRight size={16}/></button>
-    </article>:<div className="empty-panel"><Search size={24}/><strong>{tr("Не нашли такую тему")}</strong><p>{tr("Попробуйте «слои», «стиль» или «экспорт».")}</p><button className="secondary" type="button" onClick={()=>{setQuery('');search.current?.focus();}}>{tr("Показать все темы")}</button></div>}
+     <StudioButton className="primary" type="button" onClick={()=>onOpen(action.target)}>{tr(action.label)}<ArrowRight size={16}/></StudioButton>
+    </article>:<div className="empty-panel"><Search size={24}/><strong>{tr("Не нашли такую тему")}</strong><p>{tr("Попробуйте «слои», «стиль» или «экспорт».")}</p><StudioButton className="secondary" type="button" onClick={()=>{setQuery('');search.current?.focus();}}>{tr("Показать все темы")}</StudioButton></div>}
    </div>
   </div>
   <footer className="studio-guide-footer"><span className="small muted">{tr("Справочник API, форматы и ограничения")}</span><a href={guideDocsHref(scope,language)}>{tr("Полная документация")+" "}<ArrowRight size={15}/></a></footer>

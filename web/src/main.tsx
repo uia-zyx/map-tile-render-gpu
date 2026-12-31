@@ -1,3 +1,5 @@
+import {StudioGlassProvider} from './components/layout/StudioGlass';
+import './styles/liquidGlassUtilities.css';
 import {createRoot} from 'react-dom/client';
 import './styles/global.css';
 import './styles/dataWorkspace.css';
@@ -7,4 +9,4 @@ import {StudioErrorBoundary} from './components/layout/StudioErrorBoundary';
 import {safeUiFailure} from './domain/ui/uiFailureDomain';
 import {watchLegacyAIKey} from './domain/ai/credentialStorage';
 watchLegacyAIKey();
-createRoot(document.getElementById('root')!,{onCaughtError:(error,info)=>console.error('[RustMap] UI failure',safeUiFailure(error,info.componentStack))}).render(<StudioErrorBoundary><App/></StudioErrorBoundary>);
+createRoot(document.getElementById('root')!,{onCaughtError:(error,info)=>console.error('[RustMap] UI failure',safeUiFailure(error,info.componentStack))}).render(<StudioErrorBoundary><StudioGlassProvider><App/></StudioGlassProvider></StudioErrorBoundary>);

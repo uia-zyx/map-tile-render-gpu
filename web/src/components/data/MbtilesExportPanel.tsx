@@ -1,3 +1,4 @@
+import {StudioButton} from "../layout/StudioGlassControls";
 import {useEffect,useState} from 'react';
 import {Database,Download,Square,RefreshCw} from 'lucide-react';
 import {useTranslation} from '../../i18n';
@@ -37,13 +38,13 @@ export function MbtilesExportPanel({prefix,revision,disabled,directSql,tegola,bo
  function chooseExtent(next:Bounds){setExtent(next.map(n=>String(n)));}
  const locked=running||busy||disabled;
  return <section className="data-card data-vector-snapshot">
-   <h2><Database size={18}/> MBTiles · {msg('Векторные тайлы','Vector tiles')}<button type="button" className="icon-btn archive-status-refresh" title={msg('Обновить статус','Refresh status')} aria-label={msg('Обновить статус MBTiles','Refresh MBTiles status')} disabled={busy} onClick={refresh}><RefreshCw size={15}/></button></h2>
+   <h2><Database size={18}/> MBTiles · {msg('Векторные тайлы','Vector tiles')}<StudioButton type="button" className="icon-btn archive-status-refresh" title={msg('Обновить статус','Refresh status')} aria-label={msg('Обновить статус MBTiles','Refresh MBTiles status')} disabled={busy} onClick={refresh}><RefreshCw size={15}/></StudioButton></h2>
    <p className="small muted">{msg('Стандартный PBF-архив области для работы без PostgreSQL. Не сохраняет точную исходную геометрию, растры и полный стиль.','Standard PBF archive of an area for use without PostgreSQL. Does not preserve exact source geometry, raster data or the full style.')}</p>
    {!ready&&<p className="small muted">{directSql?msg('Прямой SQL включён. Для нового MBTiles выберите кеш Tegola в настройках.','Direct SQL is enabled. Choose Tegola cache in Settings to create a new MBTiles.'):msg('Для экспорта требуется активное сохранённое поколение Tegola.','An active saved Tegola generation is required to export.')}</p>}
    {!directSql&&<>
    <div className="source-tree-actions">
-    <button className="secondary" type="button" disabled={locked||!bounds} onClick={()=>bounds&&chooseExtent([Math.max(-180,bounds[0]),Math.max(-LAT,bounds[1]),Math.min(180,bounds[2]),Math.min(LAT,bounds[3])])}>{msg('Область карты','Current map extent')}</button>
-    <button className="secondary" type="button" disabled={locked} onClick={()=>chooseExtent(WORLD)}>{msg('Весь мир','Whole world')}</button>
+    <StudioButton className="secondary" type="button" disabled={locked||!bounds} onClick={()=>bounds&&chooseExtent([Math.max(-180,bounds[0]),Math.max(-LAT,bounds[1]),Math.min(180,bounds[2]),Math.min(LAT,bounds[3])])}>{msg('Область карты','Current map extent')}</StudioButton>
+    <StudioButton className="secondary" type="button" disabled={locked} onClick={()=>chooseExtent(WORLD)}>{msg('Весь мир','Whole world')}</StudioButton>
    </div>
    <div className="snapshot-layer-list">{[msg('Запад','West'),msg('Юг','South'),msg('Восток','East'),msg('Север','North')].map((label,i)=><label className="field" key={i}>{label}<input type="number" step="any" value={extent[i]} disabled={locked} onChange={e=>setExtent(old=>old.map((v,k)=>k===i?e.target.value:v))}/></label>)}</div>
    <div className="snapshot-layer-list">
@@ -56,14 +57,14 @@ export function MbtilesExportPanel({prefix,revision,disabled,directSql,tegola,bo
     <label className="checkbox-row"><input type="checkbox" checked={subset} disabled={locked} onChange={e=>setSubset(e.target.checked)}/><span>{msg('Только готовые PBF-группы (без преобразования нативных геометрий)','Ready PBF groups only (skip conversion of native geometry)')}</span></label>
     <small className="muted">{msg('Зумы ограничены физической детализацией поколения; для больших областей уменьшайте максимальный зум.','Zooms are limited by the physical generation detail; reduce maximum zoom for large extents.')}{job.tile_limit&&<> · {msg('Лимит тайлов','Tile limit')}: {job.tile_limit.toLocaleString(language)}</>}</small>
    </details>
-   <div className="source-tree-actions"><button type="button" className="secondary" disabled={locked||!ready||!valid} onClick={()=>void action('plan')}>{msg('Проверить и рассчитать','Check and estimate')}</button></div>
+   <div className="source-tree-actions"><StudioButton type="button" className="secondary" disabled={locked||!ready||!valid} onClick={()=>void action('plan')}>{msg('Проверить и рассчитать','Check and estimate')}</StudioButton></div>
    {plan&&<div className="data-add-form"><strong>{plan.total.toLocaleString(language)} {msg('тайлов для проверки','tiles to process')} · {plan.profile.vector_layers.length} {msg('групп','groups')}</strong>
     {!!plan.profile.converted_original_groups?.length&&<p className="small muted">{msg('Преобразуются группы исходных геометрий:','Original geometry groups to convert:')} {plan.profile.converted_original_groups.length}</p>}
     {!!plan.profile.omitted_layers.length&&<p className="notice warning">{msg('Не включаются:','Excluded:')} {plan.profile.omitted_layers.map(id=>layerTitles[id]??id).join(', ')}</p>}
-    <button className="primary" type="button" disabled={locked||!ready||!valid} data-tool-help="mbtiles" onClick={()=>void action('start')}><Database size={16}/> {msg('Создать MBTiles','Create MBTiles')}</button>
+    <StudioButton className="primary" type="button" disabled={locked||!ready||!valid} data-tool-help="mbtiles" onClick={()=>void action('start')}><Database size={16}/> {msg('Создать MBTiles','Create MBTiles')}</StudioButton>
    </div>}
    </>}
-   {job.state==='running'&&<button type="button" className="secondary" disabled={busy} onClick={()=>void action('cancel')}><Square size={14}/>{msg('Отменить','Cancel')}</button>}
+   {job.state==='running'&&<StudioButton type="button" className="secondary" disabled={busy} onClick={()=>void action('cancel')}><Square size={14}/>{msg('Отменить','Cancel')}</StudioButton>}
    {job.state!=='idle'&&<div role="status" className="small muted">{({running:msg('Создание архива','Creating archive'),publishing:msg('Проверка и сохранение','Verifying and publishing'),complete:msg('Готово','Ready'),failed:msg('Ошибка. Неполная копия не опубликована.','Failed. Incomplete archive was not published.'),cancelled:msg('Отменено. Готовые исходные тайлы остаются в кэше.','Cancelled. Ready source tiles remain cached.'),idle:''})[job.state]} · {(job.done??0).toLocaleString(language)}/{(job.total??0).toLocaleString(language)} · {((job.bytes??0)/1024**2).toLocaleString(language,{maximumFractionDigits:1})} MiB
     {job.state==='failed'&&job.phase&&<p className="notice warning">{msg('Этап ошибки:','Failure stage:')} {({prepare:msg('Подготовка','Preparation'),source:msg('Исходные данные или конвертация','Source data or conversion'),write:msg('Запись и лимиты диска','Writing and disk limits'),validate:msg('Проверка архива','Archive validation'),publish:msg('Сохранение','Publishing')} as Record<string,string>)[job.phase]??job.phase}{job.current_tile&&' · '+job.current_tile.join('/')}</p>}
     {job.state==='complete'&&job.id&&<p><a className="secondary" href={endpoint+'/'+encodeURIComponent(job.id)} download="map.mbtiles"><Download size={16}/> {msg('Скачать MBTiles','Download MBTiles')}</a></p>}

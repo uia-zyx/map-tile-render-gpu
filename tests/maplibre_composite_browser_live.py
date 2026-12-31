@@ -125,6 +125,7 @@ with tempfile.TemporaryDirectory() as d:
    page.evaluate("window.__rmsCanvas=document.querySelector('#map canvas.maplibregl-canvas')")
    before=len(reqs);page.get_by_role('button',name='PBF + JSON',exact=True).click();wait_vector(page,reqs,responses,errors,console,failed,root,str(w))
    assert page.evaluate("!!window.__rmsCanvas && window.__rmsCanvas===document.querySelector('#map canvas.maplibregl-canvas') && document.querySelectorAll('canvas.maplibregl-canvas').length===1"), 'PNG/PBF must retain the identical MapLibre map canvas'
+   assert page.locator('.maplibre-state[data-vector-state=ready]').evaluate('(e)=>e.getBoundingClientRect().height<60'), 'ready indicator must not stretch between top and bottom'
    new=snapshot(page,'.maplibre-host',f'{w}-maplibre');assert new['cyan']>100 and (new['magenta']>100 if w>600 else new['green']>100) and (not os.environ.get('MAP_TILE_TEST_POSTGIS_DSN') or new['yellow']>20),new
    assert_spatial_alignment(OUT/f'{w}-native-png.png',OUT/f'{w}-maplibre.png',('magenta','cyan') if w>600 else ('green','cyan'))
    vector=[u for u in reqs[before:] if '/mvt-composite/' in u];expected_ids='left,right'+(',real-road' if os.environ.get('MAP_TILE_TEST_POSTGIS_DSN') else '');assert vector and all(parse_qs(urlparse(u).query).get('layers')==[expected_ids] for u in vector),vector

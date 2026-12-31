@@ -1,3 +1,4 @@
+import {StudioButton} from "../layout/StudioGlassControls";
 import {useEffect,useRef,useState} from 'react';
 import {Plus,PenLine,Lock,X,RefreshCw,SlidersHorizontal,Shapes,Circle,RectangleHorizontal,Diamond,Hexagon,Spline} from 'lucide-react';
 import {useTranslation} from '../../i18n';
@@ -37,7 +38,7 @@ export function DrawingToolbar(p:Props){
   {open&&<form id="drawing-create-panel" className="drawing-flyout" onSubmit={e=>{e.preventDefault();const clean=title.trim();if(clean){p.onCreate(clean,type);setOpen(false);setTitle('');}}}>
    <label>{t('Название слоя')}<input ref={titleInput} aria-label={t('Название рисуемого слоя')} value={title} onChange={e=>setTitle(e.target.value)} maxLength={100} required/></label>
    <label>{t('Геометрия')}<select aria-label={t('Геометрия рисуемого слоя')} value={type} onChange={e=>setType(e.target.value as DrawingGeometry)}><option value="point">{t('Точка')}</option><option value="line">{t('Линия')}</option><option value="polygon">{t('Полигон')}</option></select></label>
-   <button className="primary" type="submit" disabled={!p.enabled||p.busy||!title.trim()}>{t('Создать')}</button>
+   <StudioButton className="primary" type="submit" disabled={!p.enabled||p.busy||!title.trim()}>{t('Создать')}</StudioButton>
   </form>}
   {p.source&&attributes&&<div id="drawing-attributes-panel" className="drawing-flyout"><label>{t('Название объекта')}<input value={p.name} onChange={e=>p.onName(e.target.value)} maxLength={100}/></label><label>{t('Примечание')}<input value={p.note} onChange={e=>p.onNote(e.target.value)} maxLength={300}/></label></div>}
  </div>

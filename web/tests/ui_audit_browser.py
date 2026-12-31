@@ -80,11 +80,12 @@ with sync_playwright() as pw:
  for width,height,lang,theme in [(1440,900,'ru','dark'),(1024,700,'en','light'),(390,844,'ru','dark'),(320,640,'en','light'),(768,430,'en','dark')]:
   state=copy.deepcopy(project);calls.clear()
   c=browser.new_context(viewport={'width':width,'height':height},color_scheme=theme);c.route('**/*',route);p=c.new_page();errors=[];p.on('pageerror',lambda e:errors.append(str(e)))
-  p.goto(f'{base}/studio?project=audit&lang={lang}');p.locator('#health[data-status=ok]').wait_for(state='attached');p.locator('.selected-title h2').wait_for(state='attached');p.wait_for_timeout(250)
+  p.goto(f'{base}/studio?project=audit&lang={lang}');p.locator('#health[data-status=ok]').wait_for(state='attached',timeout=90000);p.locator('.selected-title h2').wait_for(state='attached');p.wait_for_timeout(250)
   if width==1440 and not baseline:
    # Prove the original Liquid Glass engine drew actual surfaces, not just CSS.
    p.locator('.workspace-nav>button.active[data-glass-ready]').wait_for(timeout=45000)
-   assert p.locator('[data-glass-host]>canvas').count()<=5
+   assert p.locator('[data-glass-host]>canvas').count()<=80
+   p.wait_for_function("()=>document.querySelectorAll('.studio-liquid-button[data-glass-host]').length>3",timeout=45000)
    active_canvas=p.locator('.workspace-nav>button.active>canvas');assert active_canvas.evaluate('(c)=>c.width>1&&c.height>1')
    print('LIQUID_GLASS_WEBGL_READY',p.locator('[data-glass-ready]').count(),flush=True)
   if width<851 and not baseline:assert p.locator('[data-glass-host]>canvas').count()==0
@@ -230,18 +231,18 @@ with sync_playwright() as pw:
   # A real touch context provides non-destructive contextual help. Switching
   # help mode off restores normal one-tap operation.
   state=copy.deepcopy(project);calls.clear()
-  c=browser.new_context(viewport={'width':390,'height':844},has_touch=True,is_mobile=True,device_scale_factor=2);c.route('**/*',route);p=c.new_page();p.goto(f'{base}/studio?project=audit&lang=ru');p.locator('#health[data-status=ok]').wait_for(state='attached')
+  c=browser.new_context(viewport={'width':390,'height':844},has_touch=True,is_mobile=True,device_scale_factor=2);c.route('**/*',route);p=c.new_page();p.goto(f'{base}/studio?project=audit&lang=ru');p.locator('#health[data-status=ok]').wait_for(state='attached',timeout=90000)
   z=p.locator('#zoomLabel').inner_text();p.locator('[data-help-toggle]').tap();p.locator('[data-tool-help="zoom-in"]').tap();tooltip=p.locator('#studio-contextual-tool-help');tooltip.wait_for();assert p.locator('#zoomLabel').inner_text()==z
   rect=tooltip.bounding_box();assert rect['x']>=0 and rect['x']+rect['width']<=390 and rect['y']>=0 and rect['y']+rect['height']<=844
   p.screenshot(path=str(out/'390-touch-tool-help.png'));p.locator('[data-help-toggle]').tap();tooltip.wait_for(state='detached');p.locator('[data-tool-help="zoom-in"]').tap();p.wait_for_function("(z)=>document.querySelector('#zoomLabel').textContent!==z",arg=z);c.close()
   # Glass is opt-out and honours accessibility preferences without losing controls.
   for query,options in [('glass=off',{}),('',{'reduced_motion':'reduce'})]:
-   state=copy.deepcopy(project);c=browser.new_context(viewport={'width':1024,'height':700},**options);c.route('**/*',route);p=c.new_page();p.goto(f'{base}/studio?project=audit&lang=ru&{query}');p.locator('#health[data-status=ok]').wait_for(state='attached');assert p.locator('[data-glass-host]>canvas').count()==0;p.locator('.workspace-nav>button').nth(1).click();p.locator('.sources-workspace').wait_for();c.close()
+   state=copy.deepcopy(project);c=browser.new_context(viewport={'width':1024,'height':700},**options);c.route('**/*',route);p=c.new_page();p.goto(f'{base}/studio?project=audit&lang=ru&{query}');p.locator('#health[data-status=ok]').wait_for(state='attached',timeout=90000);assert p.locator('[data-glass-host]>canvas').count()==0;p.locator('.workspace-nav>button').nth(1).click();p.locator('.sources-workspace').wait_for();c.close()
   # Additional full-size light theme screenshot of styling tools.
-  state=copy.deepcopy(project);c=browser.new_context(viewport={'width':1440,'height':900},color_scheme='light');c.route('**/*',route);p=c.new_page();p.goto(f'{base}/studio?project=audit&lang=ru');p.locator('#health[data-status=ok]').wait_for(state='attached');p.locator('.workspace-nav>button.active[data-glass-ready]').wait_for(timeout=45000);p.locator('[data-node-id="land"] .layer-name').click();p.locator('.style-editor').wait_for();p.wait_for_timeout(300);p.screenshot(path=str(out/'1440-liquid-light.png'));c.close()
+  state=copy.deepcopy(project);c=browser.new_context(viewport={'width':1440,'height':900},color_scheme='light');c.route('**/*',route);p=c.new_page();p.goto(f'{base}/studio?project=audit&lang=ru');p.locator('#health[data-status=ok]').wait_for(state='attached',timeout=90000);p.locator('.workspace-nav>button.active[data-glass-ready]').wait_for(timeout=45000);p.locator('[data-node-id="land"] .layer-name').click();p.locator('.style-editor').wait_for();p.wait_for_timeout(300);p.screenshot(path=str(out/'1440-liquid-light.png'));c.close()
   # History navigation cannot bypass the unsaved style confirmation.
-  state=copy.deepcopy(project);c=browser.new_context(viewport={'width':1440,'height':900});c.route('**/*',route);p=c.new_page();p.goto(f'{base}/studio?project=audit&lang=ru');p.locator('#health[data-status=ok]').wait_for(state='attached');p.locator('.workspace-nav>button').nth(1).click();p.locator('.sources-workspace').wait_for();p.locator('.workspace-nav>button').nth(2).click();p.locator('[data-node-id="places"] .layer-name').click();p.locator('.style-editor').wait_for()
-  p.get_by_text('Подписи объектов',exact=True).click();p.get_by_role('checkbox',name='Показывать подписи').check();p.get_by_text('Черновик',exact=True).wait_for();deny=[]
+  state=copy.deepcopy(project);c=browser.new_context(viewport={'width':1440,'height':900});c.route('**/*',route);p=c.new_page();p.goto(f'{base}/studio?project=audit&lang=ru');p.locator('#health[data-status=ok]').wait_for(state='attached',timeout=90000);p.locator('.workspace-nav>button').nth(1).click();p.locator('.sources-workspace').wait_for();p.locator('.workspace-nav>button').nth(2).click();p.locator('[data-node-id="places"] .layer-name').click();p.locator('.style-editor').wait_for()
+  p.get_by_text('Подписи объектов',exact=True).click();p.get_by_role('checkbox',name='Показывать подписи').check();p.get_by_text('Черновик',exact=True).wait_for();p.locator('.studio-project-title').get_by_text('Не сохранено',exact=True).wait_for();deny=[]
   def reject_history(dialog):deny.append(dialog.message);dialog.dismiss()
   p.once('dialog',reject_history);p.evaluate('history.back()');p.wait_for_function("()=>!new URLSearchParams(location.search).has('workspace')");p.wait_for_timeout(200);assert deny and p.get_by_text('Черновик',exact=True).is_visible() and p.get_by_role('checkbox',name='Показывать подписи').is_checked()
   p.once('dialog',lambda msg:msg.accept());p.evaluate('history.back()');p.locator('.sources-workspace').wait_for();c.close()

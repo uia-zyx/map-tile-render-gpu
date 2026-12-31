@@ -1,3 +1,4 @@
+import {StudioButton} from "../layout/StudioGlassControls";
 import {useEffect,useRef,useState} from 'react';
 import {Database,RefreshCw} from 'lucide-react';
 import {useTranslation} from '../../i18n';
@@ -40,7 +41,7 @@ export function ConnectionsPanel({sources,onSelect}:{sources:CatalogSource[];onS
   if(controller.current===abort){controller.current=null;setWorking(false);}
  }
  return <section className="data-card connections-panel" aria-label={t("Подключения к базам данных")}>
-  <div className="data-section-heading"><h2><Database size={18}/> {t("Подключения к базам данных")} <span className="tag">{sources.length}</span></h2>{sources.length>0&&<button className="secondary" disabled={working} onClick={()=>void probe(sources.map(s=>s.id))}><RefreshCw size={15}/> {working?t("Проверяем подключения…"):t("Проверить все подключения")}</button>}</div>
+  <div className="data-section-heading"><h2><Database size={18}/> {t("Подключения к базам данных")} <span className="tag">{sources.length}</span></h2>{sources.length>0&&<StudioButton className="secondary" disabled={working} onClick={()=>void probe(sources.map(s=>s.id))}><RefreshCw size={15}/> {working?t("Проверяем подключения…"):t("Проверить все подключения")}</StudioButton>}</div>
   {!sources.length?<p className="data-empty muted">{t("Нет настроенных подключений PostGIS. Добавьте алиас и разрешённые таблицы в конфигурацию сервера.")}</p>:<>
       {sources.map(source=>{
     const check=checks[source.id];const state=typeof check==='string'?check:check?.status??'unchecked';
@@ -48,14 +49,14 @@ export function ConnectionsPanel({sources,onSelect}:{sources:CatalogSource[];onS
      <summary><Database size={16}/><span className="connection-name"><strong>{source.title}</strong><small>{source.id} · PostGIS · {source.tables.length} {t("таблиц")}</small></span><span className={state==='ready'?'tag connection-state':'small muted connection-state'}>{t(connectionStatus[state])}</span></summary>
      <div className="connection-toolbar"><span className="small muted">{t("Только чтение")}{typeof check==='object'&&typeof check.elapsed_ms==='number'?' · '+check.elapsed_ms+' ms':''}</span>
      {typeof check==='object'&&check.checkedAt&&<p className="small muted">{t("Последняя проверка")}: {new Date(check.checkedAt).toLocaleTimeString(language==='en'?'en-US':'ru-RU')}</p>}
-     <button className="secondary" disabled={working} onClick={()=>void probe([source.id])}>{t("Проверить подключение")}</button></div>
+     <StudioButton className="secondary" disabled={working} onClick={()=>void probe([source.id])}>{t("Проверить подключение")}</StudioButton></div>
      <div className="data-connection-tables">{source.tables.map(table=>{
       const health=typeof check==='object'?check.tables.find(v=>v.id===table.id):undefined;
       const available=health?.status==='ready';
       return <div key={table.id} className="structure-row data-table-row" data-table={table.id}>
        <div className="data-table-name"><strong>{table.schema}.{table.table}</strong><p className="small muted">{table.geometry_column} · {table.id}{available?' · EPSG:'+health?.srid+' · '+health?.geometry_type:''}</p>
         </div><span className={health?.status==='metadata_unavailable'?'small warning-text':'small muted'}>{t(health?tableStatus[health.status]:'Таблица не проверена')}</span>
-       {onSelect&&<button className="secondary" disabled={!available} onClick={()=>onSelect(source.id,table.id)}>{t("Выбрать таблицу")}</button>}
+       {onSelect&&<StudioButton className="secondary" disabled={!available} onClick={()=>onSelect(source.id,table.id)}>{t("Выбрать таблицу")}</StudioButton>}
       </div>
      })}</div>
     </details>
