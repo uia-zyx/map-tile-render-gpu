@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import type {LiveQuality} from './liveQuality';
+import {LiveClouds} from './liveClouds';
 
 export type LiveWeather='clear'|'cloudy'|'fog'|'rain'|'snow';
 export type LiveSeason='summer'|'spring'|'autumn'|'winter';
@@ -51,11 +52,11 @@ export class LiveAtmosphere{
  private hemi=new THREE.HemisphereLight();private sun=new THREE.DirectionalLight();
  private bounds?:THREE.Box3;private size=new THREE.Vector3(1,1,1);private center=new THREE.Vector3();
  private root?:THREE.Object3D;private colors=new Map<ColorAttribute,Float32Array>();private colorFloats=0;private lastSeason:LiveSeason='summer';
- private cloud?:THREE.Mesh<THREE.PlaneGeometry,THREE.MeshBasicMaterial>;
+ private cloud?:LiveClouds;
  private rain?:THREE.LineSegments<THREE.BufferGeometry,THREE.LineBasicMaterial>;
  private snow?:THREE.Points<THREE.BufferGeometry,THREE.PointsMaterial>;
  private seed=-1;private mapSize=0;private lightAngle='';private shadowOn=false;
- public stats={shadowMap:0,particles:0,cloud:false,aoSupported:false,seasonalVertices:0};
+ public stats={shadowMap:0,particles:0,cloud:false,cloudSteps:0,aoSupported:false,seasonalVertices:0};
  constructor(private renderer:THREE.WebGLRenderer,private scene:THREE.Scene){
   scene.add(this.hemi,this.sun,this.sun.target);renderer.shadowMap.type=THREE.PCFShadowMap;renderer.shadowMap.autoUpdate=false;
   this.sun.shadow.autoUpdate=false;
@@ -85,16 +86,17 @@ export class LiveAtmosphere{
   this.lastSeason=season;this.stats.seasonalVertices=season==='summer'?0:this.colorFloats/3;
  }
  private releaseWeather(){
-  if(this.cloud){this.scene.remove(this.cloud);this.cloud.geometry.dispose();this.cloud.material.map?.dispose();this.cloud.material.dispose();this.cloud=undefined;}
+  if(this.cloud){this.cloud.dispose();this.cloud=undefined;}
   if(this.rain){this.scene.remove(this.rain);this.rain.geometry.dispose();this.rain.material.dispose();this.rain=undefined;}
   if(this.snow){this.scene.remove(this.snow);this.snow.geometry.dispose();this.snow.material.dispose();this.snow=undefined;}
  }
  private createWeather(seed:number){
-  if(!this.bounds)return;this.releaseWeather();this.seed=seed;
+  if(!this.bounds)return;
+  if(this.rain){this.scene.remove(this.rain);this.rain.geometry.dispose();this.rain.material.dispose();this.rain=undefined;}
+  if(this.snow){this.scene.remove(this.snow);this.snow.geometry.dispose();this.snow.material.dispose();this.snow=undefined;}
+  this.seed=seed;
   const radius=Math.max(1,this.size.x,this.size.z),height=Math.max(radius*.48,this.size.y*.5,1),bottom=this.bounds.min.y;
-  const texture=new THREE.DataTexture(cloudTexturePixels(seed),128,128,THREE.RGBAFormat,THREE.UnsignedByteType);texture.colorSpace=THREE.SRGBColorSpace;texture.needsUpdate=true;texture.magFilter=THREE.LinearFilter;texture.minFilter=THREE.LinearFilter;
-  this.cloud=new THREE.Mesh(new THREE.PlaneGeometry(radius*1.4,radius*1.4),new THREE.MeshBasicMaterial({map:texture,color:0xffffff,transparent:true,opacity:.3,depthWrite:false,side:THREE.DoubleSide,alphaTest:.02}));
-  this.cloud.rotation.x=-Math.PI/2;this.cloud.position.set(this.center.x,this.bounds.max.y+radius*.16,this.center.z);this.cloud.visible=false;this.scene.add(this.cloud);
+  if(!this.cloud){this.cloud=new LiveClouds(this.scene,this.bounds,seed);if(this.root)this.cloud.attach(this.root);}
   const next=random(seed^0x91973);const rain=new Float32Array(MAX_PARTICLES*6),snow=new Float32Array(MAX_PARTICLES*3);
   for(let i=0;i<MAX_PARTICLES;i++){
    const x=this.center.x+(next()-.5)*radius,z=this.center.z+(next()-.5)*radius,y=bottom+next()*(this.size.y+height);
@@ -129,18 +131,19 @@ export class LiveAtmosphere{
   this.renderer.toneMappingExposure=o.night?.75:1.15;let sky=o.night?0x0b1626:0xbfcfdb;
   const skyColor=new THREE.Color(sky).lerp(new THREE.Color(o.night?0x273342:0xc2c9cd),Math.max(overcast*.65,o.weather==='fog'?o.strength*.55:0));this.scene.background=skyColor;
   this.hemi.color.set(o.night?0x89b7ff:0xf2f9ff);this.hemi.groundColor.set(o.night?0x293f25:0x968878);
-  this.hemi.intensity=(o.night?.45:2.)*(o.ambient/.50)*(1.+overcast*.15);this.sun.color.set(o.night?0x97baff:0xffe6c6);this.sun.intensity=(o.night?.55:2.4)*(1.-overcast*.62);
+  this.hemi.intensity=(o.night?.45:2.)*(o.ambient/.50)*(1.+overcast*.15);this.sun.color.set(o.night?0x97baff:0xffe6c6);this.sun.intensity=(o.night?.55:2.4)*(1.-overcast*.26);
   const radius=Math.max(1,this.size.x,this.size.z);
   const fog=o.weather==='fog'?o.strength:o.weather==='rain'||o.weather==='snow'?o.strength*.26:o.weather==='cloudy'?o.strength*.06:0;
   this.scene.fog=fog>0?new THREE.FogExp2(skyColor,fog/(radius*1.2)):null;
   this.updateShadows(o,quality);this.applySeason(o.season);
   if(this.bounds&&o.weather!=='clear'&&o.strength>0&&o.seed!==this.seed)this.createWeather(o.seed);
-  if(this.cloud){this.cloud.visible=overcast>0;this.cloud.material.opacity=overcast*.56;this.cloud.material.color.set(o.night?0x7688a6:0xffffff);}
+  if(this.cloud)this.cloud.update(o.seed,o.night,overcast,o.shadow,quality);
   const particleCount=Math.floor(MAX_PARTICLES*o.strength*(quality==='performance'?.5:quality==='auto'?.75:1));
   if(this.rain){this.rain.visible=o.weather==='rain'&&particleCount>0;this.rain.geometry.setDrawRange(0,particleCount*2);this.rain.material.opacity=.16+o.strength*.23;}
   if(this.snow){this.snow.visible=o.weather==='snow'&&particleCount>0;this.snow.geometry.setDrawRange(0,particleCount);this.snow.material.opacity=.38+o.strength*.4;}
-  this.stats.particles=o.weather==='rain'||o.weather==='snow'?particleCount:0;this.stats.cloud=!!this.cloud?.visible;
+  this.stats.particles=o.weather==='rain'||o.weather==='snow'?particleCount:0;this.stats.cloud=!!this.cloud?.mesh.visible;this.stats.cloudSteps=this.cloud?.steps??0;
  }
+ setMotion(quality:LiveQuality,moving:boolean){this.cloud?.setMotion(quality,moving);this.stats.cloudSteps=this.cloud?.steps??0;}
  dispose(){
   this.releaseWeather();this.colors.clear();this.colorFloats=0;this.root=undefined;
   this.sun.shadow.dispose();this.scene.remove(this.sun,this.sun.target,this.hemi);this.scene.fog=null;

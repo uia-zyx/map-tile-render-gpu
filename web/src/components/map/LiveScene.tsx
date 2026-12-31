@@ -57,7 +57,7 @@ export default function LiveScene({prefix,view,camera,layers,onRegionChange}:{pr
     }
     if(modelRoot&&controls){const distance=perspective.position.distanceTo(controls.target);const near=Math.max(0.05,distance/250);if(near!==perspective.near){perspective.near=near;perspective.updateProjectionMatrix();}}
     node.dataset.live3dQuality=quality();node.dataset.live3dPhase=moving?'moving':'settled';node.dataset.live3dDpr=String(ratio);node.dataset.live3dPixelBudget=String(budget);
-    const light=atmosphere?.stats;if(light){node.dataset.live3dShadowMap=String(light.shadowMap);node.dataset.live3dParticles=String(light.particles);node.dataset.live3dCloud=String(light.cloud);node.dataset.live3dSeasonalVertices=String(light.seasonalVertices);node.dataset.live3dAoSupported=String(light.aoSupported);}
+    atmosphere?.setMotion(quality(),moving);const light=atmosphere?.stats;if(light){node.dataset.live3dShadowMap=String(light.shadowMap);node.dataset.live3dParticles=String(light.particles);node.dataset.live3dCloud=String(light.cloud);node.dataset.live3dCloudSteps=String(light.cloudSteps);node.dataset.live3dSeasonalVertices=String(light.seasonalVertices);node.dataset.live3dAoSupported=String(light.aoSupported);}
     renderer.render(scene,perspective);
    };
    const requestDraw=()=>{if(!disposed&&!raf)raf=requestAnimationFrame(draw)};

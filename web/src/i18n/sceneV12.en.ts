@@ -1,4 +1,5 @@
 export default {
+ 'Объёмные облака, приближённые тени и осадки; это имитация, а не наблюдения.':'Volumetric clouds, approximate shadows and precipitation; simulated, not observed.',
  'Плоский обзор':'Flat overview','Приближённый рельеф':'Approximate terrain','На этом масштабе нет измеренных граней рельефа; показаны реальные векторные данные без высот.':'No measured terrain facets at this scale; actual vector data is shown without elevation.','Приближённая привязка объектов к грубой модели поверхности, не к измеренной земле.':'Approximate placement on a coarse surface model, not measured bare earth.',
  'Сбросить 3D-слой':'Reset 3D layer','Сбросить только 3D-слой':'Reset 3D layer only','Разделы 3D-слоя':'3D layer sections',
  'Текущий тип 3D не соответствует геометрии слоя. Выберите совместимый тип.':'The saved 3D role does not match this layer geometry. Choose a compatible role.',
