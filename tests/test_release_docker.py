@@ -152,6 +152,7 @@ class ReleaseTests(unittest.TestCase):
         self.assertTrue(rel.allowed_path("tools/tegola-ipc/go.mod",False))
         self.assertTrue(rel.allowed_path("tools/tegola-ipc/main.go",False))
         self.assertFalse(rel.allowed_path("tools/tegola-ipc/.env.local",False))
+        self.assertFalse(rel.allowed_path("tools/tegola-ipc/unreviewed.go",False))
         self.assertFalse(rel.allowed_path("examples/config/renderer.env",True))
         self.assertFalse(rel.allowed_path("examples/.env",True))
         self.assertFalse(rel.allowed_path("examples/store/vector/region.osm.pbf",True))
@@ -180,6 +181,14 @@ class ReleaseTests(unittest.TestCase):
             renderer=rel.prepare_context(rev,root/"renderer",False)
             self.assertTrue((renderer/"docker/install-duckdb-spatial.sh").is_file())
             rel.prepare_context(rev,root/"importer",True)
+            # A glob matching main.go alone used to pass the preflight
+            # while the actual Go compiler failed due to missing files.
+            tracked=subprocess.check_output(["git","ls-tree","-r","--name-only",rev],text=True).splitlines()
+            expected=sorted(n for n in tracked if n.startswith("tools/tegola-ipc/") and n.endswith(".go"))
+            self.assertEqual(expected, sorted(str(p.relative_to(renderer)) for p in (renderer/"tools/tegola-ipc").glob("*.go")))
+            (renderer/"tools/tegola-ipc/page_runtime.go").unlink()
+            with self.assertRaisesRegex(rel.ReleaseError,"page_runtime.go"):
+                rel.verify_copy_sources(renderer,renderer/"Dockerfile",tracked)
             (renderer/"docker/install-duckdb-spatial.sh").unlink()
             with self.assertRaisesRegex(rel.ReleaseError,"docker/install-duckdb-spatial.sh"):
                 rel.verify_copy_sources(renderer,renderer/"Dockerfile")

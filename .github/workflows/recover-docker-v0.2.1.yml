@@ -25,7 +25,7 @@ jobs:
           ref: ${{ github.sha }}
           fetch-depth: 0
           persist-credentials: false
-      - name: Verify release policy and the exact immutable source archive
+      - name: Verify release policy and every tracked COPY input in the immutable source archive
         run: |
           python3 -m unittest discover -s tests -p test_release_docker.py -q
           python3 - <<'PY'

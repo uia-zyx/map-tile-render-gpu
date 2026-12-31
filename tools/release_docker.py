@@ -5,6 +5,7 @@ The context-check subcommand is read-only except for disposable extracted files.
 """
 from __future__ import annotations
 import argparse
+import fnmatch
 import io
 import json
 import math
@@ -37,13 +38,19 @@ VALIDATIONS = {
     "profile": "postgres-auto-profile.yml",
     "sdk": "sdk.yml",
 }
+TEGOLA_FILES = tuple("tools/tegola-ipc/" + name for name in (
+    "go.mod", "go.sum", "main.go", "main_test.go",
+    "group_codec.go", "group_codec_test.go", "group_runtime.go",
+    "page_codec.go", "page_codec_test.go", "page_query.go", "page_query_test.go",
+    "page_runtime.go", "page_spatial.go", "page_spatial_test.go",
+))
 DEMO_FILES = tuple("data/" + name for name in (
     "buildings.geojson", "contours.geojson", "forest.geojson", "generate_demo.py",
     "points.geojson", "roads.geojson", "water.geojson",
 ))
 ROOT_PATHS = (
     "Dockerfile", ".dockerignore", "Cargo.toml", "Cargo.lock", "src", "web",
-    "examples/presets", "examples/tests/geometry_preparation_profile.rs", "tools/tegola-ipc/go.mod", "tools/tegola-ipc/go.sum", "tools/tegola-ipc/main.go", "tools/tegola-ipc/main_test.go", "LICENSE", "sdk/README.md", "sdk/examples/render_vector.rs", "config.json", "config.civil.example.json",
+    "examples/presets", "examples/tests/geometry_preparation_profile.rs", *TEGOLA_FILES, "LICENSE", "sdk/README.md", "sdk/examples/render_vector.rs", "config.json", "config.civil.example.json",
     "config.catalog.example.json", "docker/entrypoint.sh", "docker/install-duckdb-spatial.sh", *DEMO_FILES,
 )
 IMPORT_PATHS = tuple("examples/" + name for name in (
@@ -398,11 +405,17 @@ def prepare_context(revision: str, destination: Path, importer: bool) -> Path:
                 raise ReleaseError("Unexpected release archive file.")
         tar.extractall(destination)
     context = destination / "examples" if importer else destination
-    verify_copy_sources(context, context / ("import/Dockerfile" if importer else "Dockerfile"))
+    # Compare against every tracked source of COPY, not just one wildcard
+    # hit in the allowlisted archive. This is intentionally metadata-only:
+    # additional unreviewed content fails closed and is never archived.
+    tracked = subprocess.check_output(["git", "ls-tree", "-r", "--name-only", "-z", revision]).decode("utf-8").split("\0")
+    if importer:
+        tracked = [n.removeprefix("examples/") for n in tracked if n.startswith("examples/")]
+    verify_copy_sources(context, context / ("import/Dockerfile" if importer else "Dockerfile"), tracked)
     return context
 
 
-def verify_copy_sources(context: Path, dockerfile: Path):
+def verify_copy_sources(context: Path, dockerfile: Path, tracked=None):
     """Fail before BuildKit on missing local COPY inputs, including globs.
 
     Stage-to-stage copies are build outputs, not archive inputs. Reject new
@@ -425,6 +438,17 @@ def verify_copy_sources(context: Path, dockerfile: Path):
                 raise ReleaseError("Unsupported local Dockerfile COPY source: " + source)
             if not any(context.glob(source)):
                 raise ReleaseError("Missing local Dockerfile COPY source: " + source)
+            if tracked is not None:
+                source = source.rstrip("/")
+                wildcard = "*" in source or "?" in source
+                expected = [n for n in tracked if (
+                    len(PurePosixPath(n).parts) == len(path.parts)
+                    and fnmatch.fnmatchcase(n, source) if wildcard else
+                    n == source or n.startswith(source + "/"))]
+                missing = sorted(n for n in expected if not (context / n).is_file())
+                if not expected or missing:
+                    raise ReleaseError("Incomplete tracked Dockerfile COPY source " + source
+                                       + ": " + ", ".join(missing[:8]))
 
 
 def inspect_digest(name: str, *, missing_ok=False) -> str | None:
