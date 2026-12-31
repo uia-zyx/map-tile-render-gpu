@@ -267,10 +267,11 @@ with sync_playwright() as pw:
   p.locator('summary').filter(has_text='Address and place search').first.click()
   p.get_by_label('Search provider',exact=True).select_option('nominatim')
   assert not any(k=='SEARCH' for k,v in calls)
-  p.screenshot(path=str(out/'1440-search-settings.png'))
+  p.get_by_label('Search provider',exact=True).scroll_into_view_if_needed();p.screenshot(path=str(out/'1440-search-settings.png'))
   p.locator('.workspace-nav>button').nth(2).click()
   p.get_by_role('button',name='Find a place').click()
   p.get_by_label('Search provider',exact=True).wait_for()
+  assert p.evaluate("()=>{const a=document.querySelector('.place-search').getBoundingClientRect(),b=document.querySelector('.map-output-switch').getBoundingClientRect();return a.right<=b.left||b.right<=a.left||a.bottom<=b.top||b.bottom<=a.top}"),'search must not overlap PNG/PBF selector'
   assert p.get_by_label('Search provider',exact=True).input_value()=='nominatim'
   p.locator('.place-search input').fill('Tula')
   assert not any(k=='SEARCH' for k,v in calls)
