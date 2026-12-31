@@ -34,7 +34,7 @@ export function LayerTree(p:TreeProps){
  function targetPosition(e:React.DragEvent,group:boolean):NodeDrop{const r=e.currentTarget.getBoundingClientRect(),f=(e.clientY-r.top)/Math.max(1,r.height);return group&&f>.25&&f<.75?'inside':f<.5?'before':'after';}
  function dragTarget(e:React.DragEvent,id:string,group:boolean){if(!p.dragEnabled||!drag||drag===id)return;e.preventDefault();e.stopPropagation();e.dataTransfer.dropEffect='move';setDrop({id,position:targetPosition(e,group)});}
  function dropTarget(e:React.DragEvent,id:string,group:boolean){if(!drag)return;e.preventDefault();e.stopPropagation();const source=e.dataTransfer.getData('text/plain')||drag;if(p.dragEnabled&&source===drag&&source!==id)p.onDropNode(source,id,targetPosition(e,group));setDrag(null);setDrop(null);}
- function dragHandle(id:string,title:string){return p.editable&&<button type='button' className='tree-grip' draggable={p.dragEnabled} disabled={!p.dragEnabled} title={t("Перетащите для перемещения")} aria-label={t("Перетащить ")+title} onDragStart={e=>{if(!p.dragEnabled){e.preventDefault();return;}e.stopPropagation();e.dataTransfer.effectAllowed='move';e.dataTransfer.setData('text/plain',id);setDrag(id);setMenu(null);}} onDragEnd={()=>{setDrag(null);setDrop(null);}}><GripVertical size={15}/></button>;}
+ function dragHandle(id:string,title:string){return p.editable&&<button type='button' data-tool-help="layer-order" className='tree-grip' draggable={p.dragEnabled} disabled={!p.dragEnabled} title={t("Перетащите для перемещения")} aria-label={t("Перетащить ")+title} onDragStart={e=>{if(!p.dragEnabled){e.preventDefault();return;}e.stopPropagation();e.dataTransfer.effectAllowed='move';e.dataTransfer.setData('text/plain',id);setDrag(id);setMenu(null);}} onDragEnd={()=>{setDrag(null);setDrop(null);}}><GripVertical size={15}/></button>;}
  const dropClass=(id:string)=>drop?.id===id?' tree-drop-'+drop.position:'';
  const needle=query.trim().toLocaleLowerCase(language), matches=(l:Layer)=>!needle||(l.title+' '+l.id).toLocaleLowerCase(language).includes(needle), visible=p.layers.filter(l=>l.visible).length;
  const known=new Map(p.layers.map((l,i)=>[l.id,{l,i}]));
@@ -42,11 +42,11 @@ export function LayerTree(p:TreeProps){
   const found=known.get(id);if(!found||!force&&!matches(found.l))return null;
   const {l}=found,atZoom=layerAtZoom(l,p.zoom);
   return <div key={id} data-node-id={id} className={'layer-row'+(p.selected===id?' selected':'')+(!atZoom?' outside-zoom':'')+dropClass(id)} onContextMenu={e=>openMenu(e,id,'layer',l.title)} onDragOver={e=>dragTarget(e,id,false)} onDrop={e=>dropTarget(e,id,false)}>
-   <div className="layer-main">{dragHandle(id,l.title)}<input type="checkbox" checked={l.visible} aria-label={t("Видимость: ")+l.title} onChange={e=>p.onPatch(id,{visible:e.target.checked})}/>
+   <div className="layer-main">{dragHandle(id,l.title)}<input data-tool-help="layer-visible" type="checkbox" checked={l.visible} aria-label={t("Видимость: ")+l.title} onChange={e=>p.onPatch(id,{visible:e.target.checked})}/>
     <button className="layer-name" onClick={()=>p.onSelect(id)} title={l.title}><LayerPaintSwatch layer={l} zoom={p.zoom} prefix={p.prefix??''}/><span><strong>{l.title}</strong><small>{p.drawingLayerIds?.has(id)?t(l.localAdditions?'Локальные дополнения':'Редактируемый'):t(kindLabel[l.kind]||l.kind)}{filter?t(" · фильтр"):''}{!atZoom?t(" · вне масштаба"):''}</small></span></button>
     {p.diagnosticIssues?.has(id)&&<LayerDiagnosticsBadge issues={p.diagnosticIssues.get(id)!}/>}
     {p.vectorBadges&&l.visible&&l.opacity>0&&atZoom&&<span className="tag" title={mvtLayerEligible(l)?t("Вектор отрисовывается в браузере"):t("Отдельный серверный PNG")}>{mvtLayerEligible(l)?'MVT':'PNG'}</span>}
-    <button className="tree-action" aria-haspopup="menu" aria-label={t("Настройки слоя ")+l.title} title={t("Действия слоя")} onClick={e=>openMenu(e,id,'layer',l.title)}><MoreHorizontal size={16}/></button>
+    <button className="tree-action" aria-haspopup="menu" aria-label={t("Настройки слоя ")+l.title} data-tool-help="layer-actions" title={t("Действия слоя")} onClick={e=>openMenu(e,id,'layer',l.title)}><MoreHorizontal size={16}/></button>
    </div>
 
   </div>
@@ -58,17 +58,17 @@ export function LayerTree(p:TreeProps){
   const expanded=!!needle||!collapsed.has(n.id);
   return <section className="editable-tree-group" key={n.id}>
    <div data-node-id={n.id} className={"tree-group-row"+dropClass(n.id)} onContextMenu={e=>openMenu(e,n.id,'group',n.title)} onDragOver={e=>dragTarget(e,n.id,true)} onDrop={e=>dropTarget(e,n.id,true)}>{dragHandle(n.id,n.title)}<button className="tree-group-name" aria-expanded={expanded} onClick={()=>setCollapsed(v=>{const next=new Set(v);if(next.has(n.id))next.delete(n.id);else next.add(n.id);return next;})}><ChevronDown size={14} className={!expanded?'collapsed-chevron':''}/>{n.query_source_id?<Database size={16} aria-label={t("Группа запроса")}/>:<FolderOpen size={16}/>}<strong>{n.title}</strong></button>
-    {!!members.length&&<input type="checkbox" checked={on} aria-label={t("Видимость группы ")+n.title} onChange={()=>p.onToggleMany(members,!on)}/>}
-    {p.editable&&<><button className="tree-action" aria-label={t("Добавить слой в ")+n.title} title={t("Добавить слой")} onClick={()=>p.onAddLayer(n.id)}><Plus size={16}/></button><button className="tree-action" aria-label={t("Настройки группы ")+n.title} title={t("Действия группы")} onClick={e=>openMenu(e,n.id,'group',n.title)}><MoreHorizontal size={16}/></button></>}
+    {!!members.length&&<input data-tool-help="layer-visible" type="checkbox" checked={on} aria-label={t("Видимость группы ")+n.title} onChange={()=>p.onToggleMany(members,!on)}/>}
+    {p.editable&&<><button className="tree-action" aria-label={t("Добавить слой в ")+n.title} data-tool-help="add-layer" title={t("Добавить слой")} onClick={()=>p.onAddLayer(n.id)}><Plus size={16}/></button><button className="tree-action" aria-label={t("Настройки группы ")+n.title} data-tool-help="layer-actions" title={t("Действия группы")} onClick={e=>openMenu(e,n.id,'group',n.title)}><MoreHorizontal size={16}/></button></>}
    </div>
    {expanded&&<div className="editable-tree-children">{content.length?content:<div className="tree-empty-group">{t("Пустая группа")}</div>}</div>}
   </section>;
  }
  return <aside className="layers-pane">
-  <div className="pane-head"><div className="pane-title"><h2>{t("Слои")}</h2><button className="icon-btn" title={t("Обновить слои")} aria-label={t("Обновить каталог")} onClick={p.onRefresh} disabled={p.loading}><RefreshCw size={17} className={p.loading?'spinning':''}/></button></div>
-   {p.editable?<div className="tree-create"><button className="secondary" onClick={()=>p.onAddGroup(null)}><FolderPlus size={16}/> {t("Группа")}</button><button className="primary" onClick={()=>p.onAddLayer(null)}><Plus size={16}/> {t("Слой")}</button></div>:<button className="secondary wide" onClick={p.onData}>{t("Создать или выбрать проект")}</button>}
+  <div className="pane-head"><div className="pane-title"><h2>{t("Слои")}</h2><button className="icon-btn" data-tool-help="reload-layers" title={t("Обновить слои")} aria-label={t("Обновить каталог")} onClick={p.onRefresh} disabled={p.loading}><RefreshCw size={17} className={p.loading?'spinning':''}/></button></div>
+   {p.editable?<div className="tree-create"><button className="secondary" data-tool-help="add-group" onClick={()=>p.onAddGroup(null)}><FolderPlus size={16}/> {t("Группа")}</button><button className="primary" data-tool-help="add-layer" onClick={()=>p.onAddLayer(null)}><Plus size={16}/> {t("Слой")}</button></div>:<button className="secondary wide" onClick={p.onData}>{t("Создать или выбрать проект")}</button>}
    <div className="search"><Search size={16}/><input aria-label={t("Поиск слоёв")} placeholder={t("Поиск слоёв")} value={query} onChange={e=>setQuery(e.target.value)}/></div>
-   {p.layers.length>0&&<button className="text-button tree-visibility" onClick={()=>p.onToggleMany(p.layers.map(l=>l.id),visible<p.layers.length)}>{visible===p.layers.length?t("Скрыть все"):t("Показать все")}</button>}
+   {p.layers.length>0&&<button data-tool-help="layer-visible" className="text-button tree-visibility" onClick={()=>p.onToggleMany(p.layers.map(l=>l.id),visible<p.layers.length)}>{visible===p.layers.length?t("Скрыть все"):t("Показать все")}</button>}
   </div>
   {p.error&&<div className="notice warning">{t(p.error)}</div>}
   <div className="tree-scroll">

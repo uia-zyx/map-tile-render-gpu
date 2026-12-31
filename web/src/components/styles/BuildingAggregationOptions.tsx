@@ -8,7 +8,7 @@ export function BuildingAggregationOptions({style,onChange,zoom,layer}:{style:St
  const state=buildingAggregationState(style,zoom,layer);
  const reasons={none:(t("нет отдельного контура")),hidden:(t("слой скрыт или прозрачен")),'layer-zoom':(t("вне диапазона видимости слоя")),'generalize-off':(t("генерализация выключена")),'transparent-fill':(t("заливка прозрачна")),'complex-style':(t("узор, штрих или составная обводка")),'rule-zoom':(t("вне диапазона контура")),denominator:(t("не достигнут порог 1:N")),eligible:t("включён на z{zoom}",{zoom})};
  const update=(patch:Partial<BuildingAggregation>)=>onChange({building_aggregation:{...(a??defaultBuildingAggregation),...patch}});
- return <div className="advanced-style"><label className="checkbox-row"><input type="checkbox" checked={!!a} onChange={e=>onChange({building_aggregation:e.target.checked?structuredClone(defaultBuildingAggregation):null})}/>{" "+t("Общий контур полигонов")}</label>
+ return <div className="advanced-style"><label className="checkbox-row"><input data-tool-help="aggregation" type="checkbox" checked={!!a} onChange={e=>onChange({building_aggregation:e.target.checked?structuredClone(defaultBuildingAggregation):null})}/>{" "+t("Общий контур полигонов")}</label>
  <small className="muted">{t("Только объекты с признаком здания.")}</small>
  {a&&<>
  <p data-testid="building-aggregation-status" className={state==='eligible'?'small muted':'small warning-text'}>{t("По настройкам редактора: {reason}.",{reason:reasons[state]})} {state!=='eligible'?t("Текущий z{zoom}.",{zoom}):null}</p>

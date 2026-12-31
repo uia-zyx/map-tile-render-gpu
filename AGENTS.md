@@ -40,3 +40,7 @@ Use the canonical layout in [docs/CODE_LAYOUT.md](docs/CODE_LAYOUT.md). Keep reu
   the launcher. Release startup pulls the chosen validated image without building;
   it must not trigger an importer, delete volumes, or retag an older local binary.
   See `docs/releases.md` before releasing.
+
+## Contextual tool help
+
+For user-facing map, style, data, and atlas tools, register contextual help in the shared `web/src/domain/ui/toolHelp.ts` catalog with a Russian/English name, purpose, constraints and a truthful illustrative before/after example. Use the existing `data-tool-help` mechanism, not independent popup implementations. A help overlay must not resize docks, alter the map, initiate network/SQL requests, or run the underlying action while in explicit help mode. Make it reachable by keyboard focus and the touch help toggle, dismissible by Escape, and positioned next to the tool without leaving the viewport. Keep operator errors and meaningful limitations visible in the actual workflow; tool help is supplementary. Include real browser checks at narrow map-pane widths as well as desktop and phone viewport widths.

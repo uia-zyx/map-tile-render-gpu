@@ -32,7 +32,7 @@ export function PlaceSearch({onChoose}:{onChoose:(p:Place)=>void}){
   }catch{if(!controller.signal.aborted)setError('Поиск временно недоступен')}
   finally{if(request.current===controller){request.current=null;setBusy(false)}}
  }
- return <><div className="tool-stack"><button ref={trigger} title={t("Поиск места")} aria-label={t("Поиск места")} aria-expanded={open} aria-controls={open?'studio-place-search':undefined} aria-pressed={open} onClick={()=>open?close():setOpen(true)}><Search/></button></div>
+ return <><div className="tool-stack"><button ref={trigger} data-tool-help="search" title={t("Поиск места")} aria-label={t("Поиск места")} aria-expanded={open} aria-controls={open?'studio-place-search':undefined} aria-pressed={open} onClick={()=>open?close():setOpen(true)}><Search/></button></div>
  {open&&<section id="studio-place-search" className="place-search" aria-label={t("Поиск адресов и мест")} onKeyDown={e=>{if(e.key==='Escape'){e.preventDefault();e.stopPropagation();close()}}}>
  <form onSubmit={submit}><input ref={input} value={query} onChange={e=>{request.current?.abort();request.current=null;setBusy(false);setQuery(e.target.value);setResults(null);setError('')}} onKeyDown={e=>{if(e.key==='Enter'&&!e.nativeEvent.isComposing){
  // The browser's implicit form submit is not reliable for every keyboard

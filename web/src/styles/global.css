@@ -508,3 +508,18 @@
 .map-panel.selecting,.map-panel .map-canvas.selecting{touch-action:none}
 
 .pbf-limit-details{position:relative;font-size:12px;white-space:nowrap}.pbf-limit-details>summary{cursor:pointer;padding:7px;color:var(--text);list-style:none}.pbf-limit-details>div{position:absolute;top:calc(100% + 8px);right:0;width:min(380px,85vw);max-height:min(65vh,440px);overflow:auto;background:var(--panel);border:1px solid var(--line);border-radius:8px;box-shadow:0 3px 12px #1113;padding:10px;white-space:normal}.pbf-limit-details ul{padding-left:16px;margin:6px 0}.pbf-limit-details li{margin-bottom:5px}@media(max-width:600px){.pbf-limit-details>summary{font-size:11px;padding:4px}}
+
+/* Map controls depend on the map pane width, not the browser width: large
+   dock widths can leave a narrow desktop map just like a phone. Keep camera
+   status, output selector and drawing/navigation buttons in distinct lanes. */
+.map-viewport{container-type:inline-size;container-name:studio-map-pane}
+@container studio-map-pane (max-width:560px){
+ .map-output-switch{top:6px;max-width:calc(100% - 110px);gap:2px;box-shadow:0 2px 9px #1113}
+ .map-output-switch button{min-width:0;padding-inline:5px;font-size:11px}
+ .map-output-switch .icon-btn{width:29px;min-width:29px;padding-inline:3px}
+ .map-output-switch .pbf-limit-label{display:none}
+ .map-output-switch .pbf-limit-details summary{white-space:nowrap;font-size:10px;padding-inline:3px}
+ .map-output-switch~.maplibre-panel .map-top{top:58px;left:61px;right:61px;max-width:none;justify-content:center;gap:3px}
+ .map-top .map-chip{max-width:100%;font-size:10px;padding:5px 6px;gap:4px;flex-wrap:wrap;justify-content:center}
+ .map-output-switch~.maplibre-panel .maplibre-state,.tegola-map-preparation{top:126px;left:58px;max-width:calc(100% - 116px)}
+}

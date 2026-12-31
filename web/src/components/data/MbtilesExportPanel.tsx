@@ -60,7 +60,7 @@ export function MbtilesExportPanel({prefix,revision,disabled,directSql,tegola,bo
    {plan&&<div className="data-add-form"><strong>{plan.total.toLocaleString(language)} {msg('тайлов для проверки','tiles to process')} · {plan.profile.vector_layers.length} {msg('групп','groups')}</strong>
     {!!plan.profile.converted_original_groups?.length&&<p className="small muted">{msg('Преобразуются группы исходных геометрий:','Original geometry groups to convert:')} {plan.profile.converted_original_groups.length}</p>}
     {!!plan.profile.omitted_layers.length&&<p className="notice warning">{msg('Не включаются:','Excluded:')} {plan.profile.omitted_layers.map(id=>layerTitles[id]??id).join(', ')}</p>}
-    <button className="primary" type="button" disabled={locked||!ready||!valid} onClick={()=>void action('start')}><Database size={16}/> {msg('Создать MBTiles','Create MBTiles')}</button>
+    <button className="primary" type="button" disabled={locked||!ready||!valid} data-tool-help="mbtiles" onClick={()=>void action('start')}><Database size={16}/> {msg('Создать MBTiles','Create MBTiles')}</button>
    </div>}
    </>}
    {job.state==='running'&&<button type="button" className="secondary" disabled={busy} onClick={()=>void action('cancel')}><Square size={14}/>{msg('Отменить','Cancel')}</button>}

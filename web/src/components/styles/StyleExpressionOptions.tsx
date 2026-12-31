@@ -84,7 +84,7 @@ export function StyleExpressionOptions({style,layer,prefix,point,line,polygon,on
  const current=expressions[property] as StyleExpression|undefined,conflicts=expressionConflicts(style),valid=validExpressionStyle(style);
  const set=(expression:StyleExpression|null)=>{const next={...expressions} as Record<ExpressionProperty,StyleExpression|undefined>;if(expression)next[property]=expression;else delete next[property];onChange({expressions:Object.keys(next).length?next as StyleExpressions:null});};
  const output=(value:ExpressionValue,label:string,change:(v:ExpressionValue)=>void)=><OutputEditor property={property} value={value} label={label} onChange={change}/>;
- return <details className="inspector-section expression-editor"><summary><GitBranch size={16}/>{' '+t("Правила оформления")}{active&&<span className="tag">{Object.keys(expressions).length}</span>}</summary>
+ return <details className="inspector-section expression-editor"><summary data-tool-help="expressions"><GitBranch size={16}/>{' '+t("Правила оформления")}{active&&<span className="tag">{Object.keys(expressions).length}</span>}</summary>
  <p className="small muted">{t("Меняйте цвет, толщину, размер и прозрачность по данным или масштабу. Выражения исполняются сервером.")}</p>
  <label className="field">{t("Свойство правила")}<select aria-label={t("Свойство правила")} value={property} onChange={e=>setSelected(e.target.value as ExpressionProperty)}>{keys.map(p=><option key={p} value={p}>{t(expressionPropertyLabels[p])}{expressions[p]?' ✓':''}</option>)}</select></label>
  {conflicts.length>0&&<div className="notice warning">{t("Сначала отключите несовместимые настройки:")} {conflicts.map(c=>t(c)).join(', ')}.</div>}

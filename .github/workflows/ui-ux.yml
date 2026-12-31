@@ -1,0 +1,32 @@
+name: Studio UI and UX regression
+on:
+  push:
+    paths: ['web/**', '.github/workflows/ui-ux.yml', 'tests/chromium_webgl.sh']
+  pull_request:
+    paths: ['web/**', '.github/workflows/ui-ux.yml', 'tests/chromium_webgl.sh']
+concurrency:
+  group: studio-ui-${{ github.ref }}
+  cancel-in-progress: true
+permissions:
+  contents: read
+jobs:
+  browser:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - run: npm ci --prefix web && npm run build --prefix web
+      - name: Install browser test dependencies in isolated environment
+        run: |
+          python3 -m venv "$RUNNER_TEMP/studio-ui-venv"
+          "$RUNNER_TEMP/studio-ui-venv/bin/pip" install playwright==1.62.0 pillow==13.0.0
+      - name: Actual Chromium interaction and visual layout checks
+        env:
+          CHROME_BINARY: ${{ github.workspace }}/tests/chromium_webgl.sh
+          MAP_TEST_SCREENSHOTS: ${{ runner.temp }}/studio-ui-screenshots
+        run: '"$RUNNER_TEMP/studio-ui-venv/bin/python" web/tests/ui_audit_browser.py'

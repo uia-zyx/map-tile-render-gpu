@@ -85,6 +85,20 @@ with sync_playwright() as pw:
   p.screenshot(path=str(out/f'{width}-map.png'))
   if not baseline:
    assert max(overflow(p).values())<=1,(width,overflow(p))
+   # A pane can be narrow even on desktop with both docks open. The output
+   # switch must never obscure the camera status.
+   assert p.evaluate("""()=>{const a=document.querySelector('.map-output-switch')?.getBoundingClientRect(),b=document.querySelector('.map-top .map-chip')?.getBoundingClientRect();return !a||!b||a.right<=b.left||b.right<=a.left||a.bottom<=b.top||b.bottom<=a.top}"""), 'output switch overlaps camera status'
+   if width==1440:
+    zoom_in=p.locator('[data-tool-help="zoom-in"]'); zoom_before=p.locator('#zoomLabel').inner_text(); region_before=p.locator('#map').bounding_box()
+    zoom_in.hover(); tooltip=p.locator('#studio-contextual-tool-help'); tooltip.wait_for()
+    assert tooltip.locator('figure').count()==2 and 'Приблизить' in tooltip.inner_text()
+    assert zoom_in.get_attribute('aria-describedby')=='studio-contextual-tool-help'
+    assert p.locator('#map').bounding_box()==region_before and p.locator('#zoomLabel').inner_text()==zoom_before
+    p.screenshot(path=str(out/'1440-visual-tool-help.png'))
+    tooltip.hover();p.wait_for_timeout(350);assert tooltip.is_visible()
+    p.keyboard.press('Escape');tooltip.wait_for(state='detached');assert zoom_in.get_attribute('aria-describedby') is None
+    # Keyboard focus opens the same accessible overlay; Escape leaves focus in place.
+    p.mouse.move(900,600);p.keyboard.press('Tab');zoom_in.focus();tooltip.wait_for();p.keyboard.press('Escape');tooltip.wait_for(state='detached')
    if width<851:
     assert p.evaluate("()=>{const toolbar=document.querySelector('.map-mobile-bottom').getBoundingClientRect();return ['.map-attribution','.ol-scale-line','.map-coords'].every(sel=>{const el=document.querySelector(sel);if(!el)return true;const r=el.getBoundingClientRect();return r.bottom<=toolbar.top+1||r.top>=toolbar.bottom-1})}"),'mobile toolbar obscures map attribution/scale'
   if width<851:p.locator('#mobileToggle').click()
@@ -203,6 +217,20 @@ with sync_playwright() as pw:
   assert p.locator('#export-technical-panel').count()==0;p.screenshot(path=str(out/f'{width}-export.png'));print('export',width,overflow(p),flush=True)
   if not baseline:assert max(overflow(p).values())<=1,(width,overflow(p))
   assert not errors,errors;c.close()
+ if not baseline:
+  # A real touch context provides non-destructive contextual help. Switching
+  # help mode off restores normal one-tap operation.
+  state=copy.deepcopy(project);calls.clear()
+  c=browser.new_context(viewport={'width':390,'height':844},has_touch=True,is_mobile=True,device_scale_factor=2);c.route('**/*',route);p=c.new_page();p.goto(f'{base}/studio?project=audit&lang=ru');p.locator('#health[data-status=ok]').wait_for(state='attached')
+  z=p.locator('#zoomLabel').inner_text();p.locator('[data-help-toggle]').tap();p.locator('[data-tool-help="zoom-in"]').tap();tooltip=p.locator('#studio-contextual-tool-help');tooltip.wait_for();assert p.locator('#zoomLabel').inner_text()==z
+  rect=tooltip.bounding_box();assert rect['x']>=0 and rect['x']+rect['width']<=390 and rect['y']>=0 and rect['y']+rect['height']<=844
+  p.screenshot(path=str(out/'390-touch-tool-help.png'));p.locator('[data-help-toggle]').tap();tooltip.wait_for(state='detached');p.locator('[data-tool-help="zoom-in"]').tap();p.wait_for_function("(z)=>document.querySelector('#zoomLabel').textContent!==z",arg=z);c.close()
+  # History navigation cannot bypass the unsaved style confirmation.
+  state=copy.deepcopy(project);c=browser.new_context(viewport={'width':1440,'height':900});c.route('**/*',route);p=c.new_page();p.goto(f'{base}/studio?project=audit&lang=ru');p.locator('#health[data-status=ok]').wait_for(state='attached');p.locator('.workspace-nav>button').nth(1).click();p.locator('.sources-workspace').wait_for();p.locator('.workspace-nav>button').nth(2).click();p.locator('[data-node-id="places"] .layer-name').click();p.locator('.style-editor').wait_for()
+  p.get_by_text('Подписи объектов',exact=True).click();p.get_by_role('checkbox',name='Показывать подписи').check();p.get_by_text('Черновик',exact=True).wait_for();deny=[]
+  def reject_history(dialog):deny.append(dialog.message);dialog.dismiss()
+  p.once('dialog',reject_history);p.evaluate('history.back()');p.wait_for_function("()=>!new URLSearchParams(location.search).has('workspace')");p.wait_for_timeout(200);assert deny and p.get_by_text('Черновик',exact=True).is_visible() and p.get_by_role('checkbox',name='Показывать подписи').is_checked()
+  p.once('dialog',lambda msg:msg.accept());p.evaluate('history.back()');p.locator('.sources-workspace').wait_for();c.close()
  browser.close()
 server.shutdown()
 print('UI fixture actual Chromium complete')

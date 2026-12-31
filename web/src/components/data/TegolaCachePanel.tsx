@@ -21,7 +21,7 @@ export function TegolaCachePanel({previewActive,prefix,health,dirty,currentRevis
  {prefix&&<>
   <label className="field">{t('Максимальный уровень исходного PBF')}<select value={p.cap} disabled={!!p.phase} onChange={e=>p.setCap(Number(e.target.value))}><option value={14}>14</option><option value={18}>18</option><option value={22}>22</option></select></label>
   {blocked&&<small className="muted">{blocked}</small>}
-  {actionNeeded&&!p.phase&&<button type="button" className="primary" disabled={activate?!p.canActivate:!p.canPrepare} onClick={()=>void (activate?p.activate():p.prepare())}>{t(activate?p.requiresConfirmation?'Подтвердить точность и активировать PNG':p.plan?.partial_preview_ready?'Показать исправные слои':p.plan?.maplibre_style_compatible?'Активировать Tegola':'Активировать Tegola для PNG':previewActive?'Повторить проверку':'Подготовить кеш Tegola')}</button>}
+  {actionNeeded&&!p.phase&&<button type="button" data-tool-help="tegola" className="primary" disabled={activate?!p.canActivate:!p.canPrepare} onClick={()=>void (activate?p.activate():p.prepare())}>{t(activate?p.requiresConfirmation?'Подтвердить точность и активировать PNG':p.plan?.partial_preview_ready?'Показать исправные слои':p.plan?.maplibre_style_compatible?'Активировать Tegola':'Активировать Tegola для PNG':previewActive?'Повторить проверку':'Подготовить кеш Tegola')}</button>}
   <TegolaPlanDetails preparation={p} titles={titles} active={sameCap&&!previewActive}/>
   <details className="data-disclosure">
    <summary>{t('Совместимость и детали кеша')}</summary>

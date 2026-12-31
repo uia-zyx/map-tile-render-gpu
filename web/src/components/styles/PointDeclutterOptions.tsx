@@ -6,7 +6,7 @@ export function PointDeclutterOptions({style,onChange,point}:{style:Style;onChan
  const {t,language}=useTranslation();
  const d=style.point_declutter;
  const update=(patch:Partial<PointDeclutter>)=>onChange({point_declutter:{...(d??defaultPointDeclutter),...patch}});
- return <div className="advanced-style"><label className="checkbox-row"><input type="checkbox" checked={!!d} onChange={e=>onChange({point_declutter:e.target.checked?structuredClone(defaultPointDeclutter):null})}/>{" "+t("Приоритет и разнесение объектов")}</label>
+ return <div className="advanced-style"><label className="checkbox-row"><input data-tool-help="declutter" type="checkbox" checked={!!d} onChange={e=>onChange({point_declutter:e.target.checked?structuredClone(defaultPointDeclutter):null})}/>{" "+t("Приоритет и разнесение объектов")}</label>
  {d&&<>
  {point&&<label className="field">{t("Числовое поле важности (больше = выше приоритет)")}<input maxLength={128} placeholder="priority" value={d.priority_field??''} onChange={e=>update({priority_field:e.target.value||null})}/></label>}
  <NumberRule name={t("Расстояние между габаритами, px")} value={d.buffer_px} min={0} max={32} step={1} change={buffer_px=>update({buffer_px})}/>

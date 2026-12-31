@@ -22,7 +22,7 @@ export function PolygonFillOptions({style,onChange}:{style:Style;onChange:(p:Par
  const update=(i:number,p:PolygonFill)=>set(fills.map((v,j)=>i===j?p:v));
  const move=(i:number,d:number)=>{const a=[...fills];[a[i],a[i+d]]=[a[i+d],a[i]];set(a);};
  return <details className="advanced-style polygon-fill-editor">
-  <summary>{t('Компоненты заливки')}{!!fills.length&&<span className="tag">{fills.length}</span>}</summary>
+  <summary data-tool-help="fill">{t('Компоненты заливки')}{!!fills.length&&<span className="tag">{fills.length}</span>}</summary>
   {blocked&&!fills.length&&<p className="small muted">{t('Отключите несовместимые правила заливки или агрегации.')}</p>}
   {!!fills.length&&<PolygonFillSwatch fills={fills} width={90} height={26}/>}
   {fills.map((p,i)=><details key={i} className="advanced-style polygon-fill-component" open={i===fills.length-1||undefined}>
