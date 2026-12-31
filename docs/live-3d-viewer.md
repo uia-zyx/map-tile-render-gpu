@@ -1,6 +1,6 @@
 # Experimental live 3D viewer
 
-Select **3D-тайлы → Live 3D**. Unlike the independent server PNG mode, the client displays actual geometry from a bounded local tile with freely rotating/zooming camera. Select the location in the ordinary map or PNG mode first; arrow buttons load adjacent XYZ regions. The optional Three.js ES module is lazy-loaded from the installed package, with no external CDN, map subscription, or API key. The server retains the same source authorization, saved style selection and work admission as the experimental PNG renderer.
+Select **3D-тайлы → Live 3D**. Unlike the independent server PNG mode, the client displays actual geometry from a bounded local tile with freely rotating/zooming camera. Select the location in the ordinary map or PNG mode first; arrow buttons load adjacent XYZ regions. The optional Three.js ES module is lazy-loaded from the installed package, with no external CDN, map subscription, or API key. The Three.js MIT notice is shipped at `/third-party/three-LICENSE.txt`. The server retains the same source authorization, saved style selection and work admission as the experimental PNG renderer.
 
 Endpoints (root or prefix `/api/projects/<slug>`):
 

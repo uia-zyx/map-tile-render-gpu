@@ -56,7 +56,7 @@ REVIEWED_PBR_MAPS = {
     ("aerial_grass_rock", "forest_ground_04", "roof_tiles") for channel in
     ("diff.jpg", "normal.png", "rough.png")
 }
-REVIEWED_VENDOR_NOTICES = {"web/src/vendor/liquid-glass/LICENSE", "web/public/third-party/liquid-glass-LICENSE.txt"}
+REVIEWED_VENDOR_NOTICES = {"web/src/vendor/liquid-glass/LICENSE", "web/public/third-party/liquid-glass-LICENSE.txt", "web/public/third-party/three-LICENSE.txt"}
 SOURCE_SUFFIXES = {".rs", ".cu", ".py", ".ts", ".tsx", ".css", ".html",
                    ".json", ".svg", ".md"}
 DENY_PARTS = {"store", "projects", "node_modules", "dist", "target", ".git",
