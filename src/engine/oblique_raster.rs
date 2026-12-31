@@ -34,15 +34,17 @@ impl Camera {
     }
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct TileRect { pub z:u8, pub x:u32, pub y:u32, pub span:u8 }
+pub struct TileRect { pub z:u8, pub x:u32, pub y:u32, pub span:u8, pub halo:u8 }
 impl TileRect {
     pub fn new(z:u8,x:u32,y:u32,span:u8)->Result<Self,Error>{
         if z>22||!matches!(span,1|2|4){return Err(Error("invalid 3D tile zoom/span"));}
         let n=1u32<<z;let s=span as u32;
         if x.checked_add(s).is_none_or(|v|v>n)||y.checked_add(s).is_none_or(|v|v>n){return Err(Error("invalid 3D tile coordinates"));}
-        Ok(Self{z,x,y,span})
+        Ok(Self{z,x,y,span,halo:0})
     }
-    pub fn size(self)->usize{256*self.span as usize}
+    pub fn with_halo(mut self,halo:u8)->Result<Self,Error>{if !matches!(halo,0|32){return Err(Error("invalid 3D halo"))} self.halo=halo;Ok(self)}
+    pub fn size(self)->usize{256*self.span as usize+2*self.halo as usize}
+    pub fn origin(self)->[i64;2]{[self.x as i64*256-self.halo as i64,self.y as i64*256-self.halo as i64]}
 }
 pub fn metres_per_pixel(z:u8)->f64{2.*WORLD/(256.*(1u64<<z) as f64)}
 pub fn mercator_height(height_real_m:f64, northing:f64)->f64 {
@@ -169,10 +171,10 @@ pub struct Rendered { pub rgba:Vec<u8>,pub size:usize,pub triangles:usize,pub te
 /// samples as a 2x2/4x4 metatile crop when source meshes are identical.
 pub fn render(mesh:&Mesh,rect:TileRect,camera:Camera,background:[u8;3])->Result<Rendered,Error>{render_with_light(mesh,rect,camera,background,Lighting::Day)}
 pub fn render_with_light(mesh:&Mesh,rect:TileRect,camera:Camera,background:[u8;3],lighting:Lighting)->Result<Rendered,Error>{
-    Camera::new(camera.tilt,camera.azimuth)?;TileRect::new(rect.z,rect.x,rect.y,rect.span)?;
+    Camera::new(camera.tilt,camera.azimuth)?;TileRect::new(rect.z,rect.x,rect.y,rect.span)?.with_halo(rect.halo)?;
     let background=shade(&Triangle{vertices:[[0.;3];3],color:background,order:0,lit:false,shadow:false},lighting);
     let size=rect.size();let count=size*size;let mut rgba=vec![0;count*4];let mut depths=vec![f64::NEG_INFINITY;count];let mut orders=vec![0u32;count];let mut shadowed=vec![false;count];
-    let ox=(rect.x as i64)*256;let oy=(rect.y as i64)*256;
+    let [ox,oy]=rect.origin();
     for i in 0..count{rgba[4*i..4*i+3].copy_from_slice(&background);rgba[i*4+3]=255;}
     // Ground depth also covers empty background, allowing shadows onto it.
     let (u,_,sin,_)=camera.basis();let m=metres_per_pixel(rect.z);

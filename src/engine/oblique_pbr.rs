@@ -86,7 +86,7 @@ struct Projection{origin:[f64;2],m:f64,size:f64,u:[f64;2],tan:f64,sin:f64,cos:f6
 impl Projection{
     fn new(rect:TileRect,camera:Camera)->Self{
         let m=metres_per_pixel(rect.z);let size=rect.size() as f64;
-        let origin=[rect.x as f64*256.*m-WORLD,WORLD-rect.y as f64*256.*m];
+        let [ox,oy]=rect.origin();let origin=[ox as f64*m-WORLD,WORLD-oy as f64*m];
         let t=(camera.tilt as f64).to_radians();let a=(camera.azimuth as f64).to_radians();
         // Camera-relative depth avoids loss of f32 precision near the world edge.
         // Fixed range per zoom, independent of geometry/tile span.
@@ -195,7 +195,7 @@ impl GpuPbrRenderer{
         Ok(Self{device,queue,ground,solid,shadow,uniform,bind,vertex,capacity,targets,adapter:info})
     }
     pub fn render(&mut self,mesh:&Mesh,rect:TileRect,camera:Camera,bg:[u8;3],light:Lighting,palette:&MaterialPalette)->Result<PbrRendered>{
-        Camera::new(camera.tilt,camera.azimuth)?;TileRect::new(rect.z,rect.x,rect.y,rect.span)?;
+        Camera::new(camera.tilt,camera.azimuth)?;TileRect::new(rect.z,rect.x,rect.y,rect.span)?.with_halo(rect.halo)?;
         for m in palette.values(){m.validate()?;}
         let p=Projection::new(rect,camera);let size=rect.size() as u32;
         // Sky/ground plane supplies depth for empty background and accepts the
