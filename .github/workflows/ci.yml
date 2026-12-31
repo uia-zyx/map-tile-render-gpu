@@ -242,6 +242,11 @@ jobs:
       - run: EGL_PLATFORM=surfaceless MAP_TEST_GPU=1 MAP_GPU_BACKEND=gl cargo test --locked --test render -- --nocapture
       - run: cargo build --locked
       - run: /usr/bin/python3 tests/oblique_http_smoke.py target/debug/map-tile-render-gpu "$RUNNER_TEMP/oblique-http"
+      - name: Experimental 3D PBR native software Vulkan HTTP oracle
+        run: |
+          icd=$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)
+          test -n "$icd"
+          VK_ICD_FILENAMES="$icd" MAP_GPU_BACKEND=vulkan /usr/bin/python3 tests/oblique_pbr_http_smoke.py target/debug/map-tile-render-gpu "$RUNNER_TEMP/oblique-pbr-http"
       - run: /usr/bin/python3 tests/directional_prefetch_http_smoke.py target/debug/map-tile-render-gpu --browser
       - run: |
           /usr/bin/python3 tests/terrain_smoke.py --make-fixtures "$RUNNER_TEMP/map-dem"

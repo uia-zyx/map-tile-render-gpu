@@ -127,6 +127,18 @@ fn prepare(t:&Triangle,mut material:PbrMaterial,p:Projection)->Option<[Vertex;3]
         emission_kind:[material.emissive[0],material.emissive[1],material.emissive[2],material.kind as u32 as f32],
     }))
 }
+// Bound projected bounding-box work like the CPU reference. Triangle limits
+// alone do not protect from many full-viewport overlapping shapes.
+fn estimated_pixel_work(v:&[Vertex;3],size:u32)->u64{
+    let size=size as f32;
+    let coord=|p:&Vertex,axis:usize|(p.clip[axis]*0.5+0.5)*size;
+    let count=|axis:usize|{
+        let lo=v.iter().map(|p|coord(p,axis)).fold(f32::INFINITY,f32::min).floor().clamp(0.,size);
+        let hi=v.iter().map(|p|coord(p,axis)).fold(f32::NEG_INFINITY,f32::max).ceil().clamp(0.,size);
+        (hi-lo).max(0.) as u64
+    };
+    count(0).saturating_mul(count(1))
+}
 impl Targets{
  fn new(device:&wgpu::Device,size:u32)->Self{
     let texture=|label,format,usage|device.create_texture(&wgpu::TextureDescriptor{label:Some(label),size:wgpu::Extent3d{width:size,height:size,depth_or_array_layers:1},mip_level_count:1,sample_count:1,dimension:wgpu::TextureDimension::D2,format,usage,view_formats:&[]});
@@ -192,12 +204,13 @@ impl GpuPbrRenderer{
         let a=[x,y,0.];let b=[x,y-s,0.];let c=[x+s,y-s,0.];let d=[x+s,y,0.];
         let mut ground=Vec::new();let mut solid=Vec::new();let mut shadows=Vec::new();
         for tri in [[a,b,c],[a,c,d]]{if let Some(v)=prepare(&Triangle{vertices:tri,color:bg,order:0,lit:false,shadow:false},PbrMaterial::preset(MaterialKind::Unlit),p){ground.extend(v)}}
+        let mut pixel_work=(size as u64).pow(2)*2;let work_limit=if is_hardware(&self.adapter){120_000_000}else{40_000_000};
         let mut triangles:Vec<_>=mesh.triangles().iter().collect();
         triangles.sort_by_key(|t|(t.order,t.color));
         for t in triangles{
             let mat=palette.get(&t.order).copied().unwrap_or_else(||PbrMaterial::preset(if t.lit{MaterialKind::Neutral}else{MaterialKind::Unlit}));
             if t.shadow&&matches!(light,Lighting::Night){continue}
-            if let Some(v)=prepare(t,mat,p){if t.shadow{shadows.extend(v)}else if mat.displacement_m==0.&&t.vertices.iter().all(|v|v[2].abs()<1e-8){ground.extend(v)}else{solid.extend(v)}}
+            if let Some(v)=prepare(t,mat,p){pixel_work=pixel_work.saturating_add(estimated_pixel_work(&v,size));ensure!(pixel_work<=work_limit,"3D GPU raster work budget exceeded; zoom in");if t.shadow{shadows.extend(v)}else if mat.displacement_m==0.&&t.vertices.iter().all(|v|v[2].abs()<1e-8){ground.extend(v)}else{solid.extend(v)}}
         }
         let g=ground.len() as u32;let s=g+solid.len() as u32;let end=s+shadows.len() as u32;
         let mut data=ground;data.extend(solid);data.extend(shadows);let bytes=bytemuck::cast_slice::<Vertex,u8>(&data);
@@ -232,5 +245,9 @@ impl GpuPbrRenderer{
 #[cfg(test)]
 mod tests{
  use super::*;
+ #[test]fn projected_work_is_clipped_and_bounded(){
+  let mut v=[Vertex::zeroed();3];v[0].clip=[-9.,-9.,0.];v[1].clip=[9.,-9.,0.];v[2].clip=[0.,9.,0.];assert_eq!(estimated_pixel_work(&v,256),65_536);
+  v[0].clip=[2.,2.,0.];v[1].clip=[3.,2.,0.];v[2].clip=[2.,3.,0.];assert_eq!(estimated_pixel_work(&v,256),0);
+ }
  #[test]fn validates_materials(){let mut m=PbrMaterial::default();m.roughness=f32::NAN;assert!(m.validate().is_err());m=PbrMaterial::preset(MaterialKind::Ground);m.displacement_m=2.;assert!(m.validate().is_ok());assert_ne!(displace([3.,7.,0.],m)[2],0.);m.kind=MaterialKind::Water;assert!(m.validate().is_err());}
 }
