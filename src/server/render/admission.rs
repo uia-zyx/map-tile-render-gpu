@@ -444,7 +444,7 @@ fn classify(req: &Request) -> Option<Work> {
     let bulk = || Some(Work { class: Class::Bulk, protocol: Protocol::Json });
     match (req.method(), path) {
         (&Method::GET | &Method::HEAD, "tiles/{id}/{z}/{x}/{y}" | "mvt/{id}/{z}/{x}/{y}" |
-                "metatiles/{z}/{x}/{y}" | "tiles3d/{z}/{x}/{y}") => interactive(),
+                "metatiles/{z}/{x}/{y}" | "tiles3d/{z}/{x}/{y}" | "scene3d/{z}/{x}/{y}/{file}") => interactive(),
         (&Method::GET | &Method::POST, "composite/{z}/{x}/{y}")
             if req.headers().get("x-map-prefetch").is_some_and(|v|v=="1") =>
                 Some(Work{class:Class::Prefetch,protocol:Protocol::Json}),

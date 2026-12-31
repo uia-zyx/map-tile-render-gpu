@@ -1161,6 +1161,9 @@ async fn scoped_composite(
 async fn scoped_oblique(State(s):State<Service>,AxPath((k,z,x,y)):AxPath<(String,u8,u32,String)>,Query(q):Query<super::oblique::Params>)->ApiResult<Response>{
     Ok(no_store(super::oblique::tile(State(s.get(&k).await?),AxPath((z,x,y)),Query(q)).await?))
 }
+async fn scoped_live3d(State(s):State<Service>,AxPath((k,z,x,y,file)):AxPath<(String,u8,u32,u32,String)>,Query(q):Query<super::oblique::Params>)->ApiResult<Response>{
+    Ok(no_store(super::oblique::live(State(s.get(&k).await?),AxPath((z,x,y,file)),Query(q)).await?))
+}
 async fn scoped_metatile_caps(State(s): State<Service>, AxPath(k): AxPath<String>) -> ApiResult<Json<Value>> {
     s.get(&k).await?;
     Ok(super::metatile::capabilities().await)
@@ -1700,6 +1703,7 @@ pub(super) fn router_with_default(store:ProjectStore,base:Shared,default_project
         .route("/api/projects/{slug}/mvt-composite/{z}/{x}/{y}", get(scoped_aggregate_mvt))
         .route("/api/projects/{slug}/tiles3d/capabilities",get(super::oblique::capabilities))
         .route("/api/projects/{slug}/tiles3d/{z}/{x}/{y}",get(scoped_oblique))
+        .route("/api/projects/{slug}/scene3d/{z}/{x}/{y}/{file}",get(scoped_live3d))
         .route("/api/projects/{slug}/metatiles/capabilities", get(scoped_metatile_caps))
         .route("/api/projects/{slug}/metatiles/{z}/{x}/{y}", get(scoped_metatile))
         .route("/api/projects/{slug}/wms", get(scoped_wms))
