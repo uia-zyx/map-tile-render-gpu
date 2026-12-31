@@ -1,0 +1,26 @@
+{
+  "schema": 1,
+  "cloud_evidence": "V15 native HTTP PNG captures · z11, 2×2 tiles",
+  "sources": {
+    "cartographic": {"root":"repo","path":"docs/showcase/monaco/showcase-russian-topo-style-editor-z18.webp","provenance":"Real Monaco OSM/PostGIS CPU capture, original showcase commit 7295fb0; DEM off; older UI"},
+    "liquid-ui": {"root":"temp","path":"rustmap-liquid-final-delivery/Liquid-Glass-desktop-dark.png","provenance":"Actual Chromium Liquid Glass Studio verification; synthetic UI test fixture (not observed geography)"},
+    "atlas": {"root":"repo","path":"docs/showcase/topographic/sheets/soviet-50000.webp","provenance":"Existing verified 2K map sheet gallery, Tula, 1:50,000; see topographic README/source metadata"},
+    "solid": {"root":"workspace","path":".monaco-v12-base/gallery/z18-01-3d-day-d1666b35fc48.png","provenance":"V12 native 3D PNG, real Monaco OSM + Copernicus GLO30 approximate DSM, illustrative assets"},
+    "relief": {"root":"workspace","path":".monaco-v12-base/gallery/z18-11-relief-01bb9688298c.png","provenance":"V12 native 3D PNG relief variant, real Monaco OSM + Copernicus GLO30 approximate DSM"},
+    "raster": {"root":"workspace","path":".monaco-v12-base/v15-proof/city-z17-raster-day-clear.png","provenance":"V15 native server HTTP PNG, wgpu-vulkan-software PBR, tile z17/68240/47792"},
+    "raytrace": {"root":"workspace","path":".monaco-v12-base/v15-proof/city-z17-raytrace-day-clear.png","provenance":"V15 native server HTTP PNG, experimental CPU BVH ray tracing, tile z17/68240/47792"},
+    "dawn": {"root":"workspace","path":".monaco-v12-base/v15-proof/city-z17-raster-dawn-clear.png","provenance":"V15 native wgpu-vulkan-software PBR dawn, same tile"},
+    "day": {"root":"workspace","path":".monaco-v12-base/v15-proof/city-z17-raster-day-clear.png","provenance":"V15 native wgpu-vulkan-software PBR day, same tile"},
+    "bright": {"root":"workspace","path":".monaco-v12-base/v15-proof/city-z17-raster-bright-clear.png","provenance":"V15 native wgpu-vulkan-software PBR bright sun, same tile"},
+    "sunset": {"root":"workspace","path":".monaco-v12-base/v15-proof/city-z17-raster-sunset-clear.png","provenance":"V15 native wgpu-vulkan-software PBR sunset, same tile"},
+    "night": {"root":"workspace","path":".monaco-v12-base/v15-proof/city-z17-raster-night-clear.png","provenance":"V15 native wgpu-vulkan-software PBR night, same tile"},
+    "hybrid-rgb": {"root":"workspace","path":".monaco-v12-base/gallery/z18-39-hybrid-roof-rgb-f96986311fb0.png","provenance":"V12 native 3D PNG with real authorized IGN BD ORTHO aerial texture on DSM/roofs; hybrid visualization, not an original satellite observation"},
+    "hybrid-mono": {"root":"workspace","path":".monaco-v12-base/gallery/z18-40-hybrid-roof-mono-5f6451a8c96b.png","provenance":"V12 native hybrid monochrome optical simulation using same authorized aerial imagery; not an original satellite observation"},
+    "cloud-clear": {"root":"workspace","path":".monaco-v14-z11-wide/v15-proof/z11-wide-clear-mosaic.png","provenance":"V15 native clear z11 2×2 mosaic, real source DSM"},
+    "cloud-raster": {"root":"workspace","path":".monaco-v14-z11-wide/v15-proof/z11-raster-mosaic.png","provenance":"V15 native software Vulkan PBR PNG z11 2×2 mosaic, simulated clouds"},
+    "cloud-raytrace": {"root":"workspace","path":".monaco-v14-z11-wide/v15-proof/z11-raytrace-mosaic.png","provenance":"V15 native CPU BVH PNG z11 2×2 mosaic, simulated clouds"},
+    "live-native": {"root":"temp","path":"v12-01-live-native.png","provenance":"V12 actual Chromium Live 3D, source-derived GLB local region, approximate effect parity"},
+    "live-hybrid": {"root":"temp","path":"v12-02-live-real-imagery.png","provenance":"V12 actual Chromium Live GLB + real authorized georeferenced IGN BD ORTHO imagery"},
+    "live-cloud": {"root":"temp","path":"v14-cloud-v2-proof/cloudy-65.png","provenance":"V14 actual Chromium Live volumetric cloud on local GLB; scene-scaled simulation"}
+  }
+}

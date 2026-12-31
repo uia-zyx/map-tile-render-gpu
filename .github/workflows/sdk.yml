@@ -93,7 +93,7 @@ jobs:
     env:
       CARGO_PROFILE_DEV_DEBUG: '0'
       CARGO_PROFILE_DEV_INCREMENTAL: 'false'
-      SDK_PROFILE: ${{ github.event_name == 'release' && 'release' || 'debug' }}
+      SDK_PROFILE: ${{ (github.event_name == 'release' || (github.event_name == 'workflow_dispatch' && startsWith(github.ref, 'refs/tags/v'))) && 'release' || 'debug' }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
       - uses: dtolnay/rust-toolchain@e7034d06f556bc56f6786eea364de027532b4da5

@@ -3,7 +3,24 @@
 <p align="center">Rust · wgpu · CUDA · PostGIS · Tegola · GDAL · MapLibre GL · React</p>
 <p align="center"><a href="README.md">Русский README</a> · <a href="#quick-start">Quick start</a> · <a href="#regional-example">Regional example</a> · <a href="#workspace-guide">Workspace guide</a> · <a href="#api">API</a> · <a href="docs/CODE_LAYOUT.md">Code layout</a> · <a href="sdk/README.md">SDK</a></p>
 
-<p align="center"><img src="docs/showcase/monaco/monaco-studio-workflow.gif" width="100%" alt="Real Studio views of Monaco imported into PostGIS"></p>
+<p align="center"><a href="docs/showcase/3d/showcase.mp4"><img src="docs/showcase/3d/preview.gif" width="100%" alt="Actual captures of 2D cartography, native 3D PNG, terrain, solar lighting, clouds and Live 3D"></a></p>
+<p align="center"><a href="docs/showcase/3d/showcase.mp4">▶ 1080p presentation (silent)</a> · <a href="docs/showcase/3d/poster.webp">Still poster</a> · <a href="docs/showcase/3d/README.md">Capture provenance</a> · <a href="examples/scene3d/README.md">Ready 3D example</a></p>
+
+**One Studio, several rendering paths.** Project sources and universal style definitions can feed 2D cartography, server 3D PNG and interactive geometry. The regional 3D example provides five editable projects (Natural, Aerial, Cartographic, Night, Terrain) and 69 camera/render presets. The presentation includes actual V17 HTTP renders of four simulated cloud profiles (cumulus, stratus, cirrus, cumulonimbus) and a roof-detail verification; earlier captures are individually versioned and labeled. The rendering paths have different supported effects; this is not a claim of full visual parity.
+
+## From project data to 2D and 3D output
+
+<p align="center"><img src="docs/showcase/3d/architecture.svg" width="100%" alt="RustMap source, shared project style, 2D and 3D renderer, and output architecture"></p>
+
+| Mode | Output | Features |
+| --- | --- | --- |
+| **2D PNG / WMS / Atlas** | Server raster tiles and map sheets | Layer styles, generalization, masks, symbols, labels, grid and scale; up to 10K sheets where supported |
+| **PBF + JSON** | MapLibre GL vector tiles/style and MBTiles | Compatible vector layers; managed Tegola cache or explicit direct SQL |
+| **Server 3D PNG** | Ready raster XYZ tiles | Source mesh, elevation, PBR materials, day/dawn/sunset/night, simulated clouds and optical effects; raster/PBR or experimental CPU BVH ray tracing |
+| **Live 3D** | GLB / OGC 3D Tiles local region | Interactive geometry and orbit camera, supported terrain and materials; effects may differ from server PNG |
+
+3D scenes, atmospheric effects and estimated untagged heights are **illustrations**, not satellite observations or survey measurements. Georeferenced imagery can be a real input texture; Copernicus GLO30 is a DSM with approximate grounding, not a guaranteed DTM. Experimental CPU tracing has BVH intersections, hard shadows and a bounded mirror bounce; no hardware RT or full GI claim. Software Vulkan and CPU showcase captures are not a physical GPU performance benchmark. [3D engine detail](docs/3d-engine-comparison.md) · [Terrain and imagery](docs/3d-georeferenced-imagery.md) · [Earlier verified 2D Studio animation](docs/showcase/monaco/monaco-studio-workflow.gif).
+
 
 The independent Rust engine combines thematic layers into one server-rendered PNG: vector geometry, imagery, rasters, hillshade, symbols and labels. Create a project in React Studio, connect data, design map styles without writing code, and export one region or an original framed print sheet. The engine does not need externally rendered basemap tiles to generate its own maps.
 

@@ -18,6 +18,7 @@ import tempfile
 import time
 import urllib.parse
 import urllib.request
+import urllib.error
 
 REPOSITORY = "uia-zyx/rust-map-studio"
 IMAGE = "ghcr.io/" + REPOSITORY
@@ -89,17 +90,98 @@ def git(*args):
     return run(["git", *args], capture=True).stdout.strip()
 
 
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def github_api(method: str, suffix: str, payload=None, *, missing_ok=False):
+    """Fixed canonical repository API; never log tokens or accept redirects."""
+    if method not in ("GET", "POST") or not suffix.startswith("/") or "://" in suffix:
+        raise ReleaseError("Unexpected GitHub API operation.")
+    token = os.environ.get("GH_TOKEN")
+    if not token:
+        raise ReleaseError("Repository Actions token unavailable.")
+    data = None if payload is None else json.dumps(payload).encode("utf-8")
+    request = urllib.request.Request(
+        "https://api.github.com/repos/" + REPOSITORY + suffix,
+        data=data, method=method, headers={"Authorization": "Bearer " + token,
+        "Accept": "application/vnd.github+json", "Content-Type": "application/json",
+        "X-GitHub-Api-Version": "2022-11-28",
+        "User-Agent": "RustMap-Studio-release-gate"})
+    try:
+        with urllib.request.build_opener(NoRedirect()).open(request, timeout=30) as response:
+            content = response.read(4 * 1024 * 1024 + 1)
+            if len(content) > 4 * 1024 * 1024:
+                raise ReleaseError("GitHub API response exceeds metadata limit.")
+            if method == "GET" and not content:
+                raise ReleaseError("GitHub metadata response was empty.")
+            return json.loads(content) if content else None
+    except urllib.error.HTTPError as error:
+        if missing_ok and method == "GET" and error.code == 404:
+            return None
+        # Response bodies can include private details. Status and fixed
+        # endpoint are enough to identify a permission/conflict failure.
+        raise ReleaseError(f"GitHub API {method} {suffix}: HTTP {error.code}") from None
+    except (OSError, ValueError):
+        raise ReleaseError(f"GitHub API {method} {suffix}: invalid/unavailable response") from None
+
+
+def published_release(version: str) -> dict:
+    version = release_version(version)
+    release = github_api("GET", "/releases/tags/" + urllib.parse.quote(version, safe=""))
+    if (not isinstance(release, dict) or release.get("tag_name") != version
+            or release.get("draft") is not False
+            or not isinstance(release.get("published_at"), str) or not release["published_at"]):
+        raise ReleaseError("Expected an already published, non-draft release for this exact tag.")
+    return release
+
+
+def remote_tag_commit(version: str) -> str:
+    version = release_version(version)
+    ref = github_api("GET", "/git/ref/tags/" + urllib.parse.quote(version, safe=""))
+    if not isinstance(ref, dict) or ref.get("ref") != "refs/tags/" + version:
+        raise ReleaseError("Canonical remote tag does not exist.")
+    obj = ref.get("object")
+    # Handle annotated tags without trusting target_commitish or a
+    # mutable branch name. Resolve to an actual commit in bounded steps.
+    seen = set()
+    for _ in range(8):
+        if not isinstance(obj, dict) or not SHA.fullmatch(str(obj.get("sha", ""))):
+            break
+        sha = obj["sha"]
+        if obj.get("type") == "commit":
+            return sha
+        if obj.get("type") != "tag" or sha in seen:
+            break
+        seen.add(sha)
+        annotated = github_api("GET", "/git/tags/" + sha)
+        if not isinstance(annotated, dict) or annotated.get("sha") != sha:
+            break
+        obj = annotated.get("object")
+    raise ReleaseError("Canonical remote tag does not resolve to a commit.")
+
+
 def validate_ref() -> tuple[str, str]:
-    # Only the canonical repository's published Release event may publish.
+    # Only the canonical repository's published Release event or explicitly
+    # dispatched *already published* tag may publish assets/images.
+    event_name = os.environ.get("GITHUB_EVENT_NAME")
     if (os.environ.get("GITHUB_ACTIONS") != "true" or
-            os.environ.get("GITHUB_EVENT_NAME") != "release" or
+            event_name not in ("release", "workflow_dispatch") or
             os.environ.get("GITHUB_REPOSITORY") != REPOSITORY):
-        raise ReleaseError("This operation is restricted to the canonical published Release workflow.")
-    event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
-    release = event.get("release", {})
-    if event.get("action") != "published" or release.get("draft") is not False:
-        raise ReleaseError("The Release must be explicitly published and not a draft.")
-    version = release_version(release.get("tag_name"))
+        raise ReleaseError("This operation is restricted to canonical published Release/tag dispatch.")
+    if event_name == "release":
+        # Preserve the existing published Release event contract.
+        event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
+        release = event.get("release", {})
+        if event.get("action") != "published" or release.get("draft") is not False:
+            raise ReleaseError("The Release must be explicitly published and not a draft.")
+        version = release_version(release.get("tag_name"))
+    else:
+        ref = os.environ.get("GITHUB_REF", "")
+        if not ref.startswith("refs/tags/"):
+            raise ReleaseError("Manual release dispatch requires a canonical version tag ref, never a branch.")
+        version = release_version(ref.removeprefix("refs/tags/"))
     revision = os.environ.get("GITHUB_SHA", "")
     if not SHA.fullmatch(revision) or git("rev-parse", "HEAD") != revision:
         raise ReleaseError("Checked out commit does not match the Release event.")
@@ -108,7 +190,99 @@ def validate_ref() -> tuple[str, str]:
     if run(["git", "merge-base", "--is-ancestor", revision, "refs/remotes/origin/main"],
            check=False).returncode:
         raise ReleaseError("Release commit is not in canonical main history.")
+    if event_name == "workflow_dispatch":
+        published_release(version)
+        if remote_tag_commit(version) != revision:
+            raise ReleaseError("Canonical remote tag no longer matches the dispatched commit.")
     return version, revision
+
+
+BOOTSTRAP_VERSION = "v0.2.0"
+RELEASE_WORKFLOWS = ("release-images.yml", "release-sdk.yml")
+
+
+def bootstrap_v020():
+    """One-time, narrowly scoped user-authorized release from latest main.
+
+    GITHUB_TOKEN-created release events intentionally do not trigger other
+    workflows; explicitly dispatch each gated workflow at the published tag.
+    Never update/delete a tag or existing release, including a draft.
+    """
+    import tomllib
+    if (os.environ.get("GITHUB_ACTIONS") != "true" or
+            os.environ.get("GITHUB_EVENT_NAME") != "push" or
+            os.environ.get("GITHUB_REPOSITORY") != REPOSITORY or
+            os.environ.get("GITHUB_REF") != "refs/heads/main"):
+        raise ReleaseError("One-time 0.2.0 publication requires canonical main push.")
+    revision = os.environ.get("GITHUB_SHA", "")
+    event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
+    if (not SHA.fullmatch(revision) or event.get("after") != revision
+            or event.get("ref") != "refs/heads/main" or event.get("deleted") is not False
+            or event.get("forced") is True or git("rev-parse", "HEAD") != revision):
+        raise ReleaseError("Unexpected main push or checkout commit for one-time release.")
+    package = tomllib.loads(Path("Cargo.toml").read_text())["package"]["version"]
+    python = tomllib.loads(Path("sdk/python/pyproject.toml").read_text())["project"]["version"]
+    if "v" + package != BOOTSTRAP_VERSION or python != package:
+        raise ReleaseError("One-time release requires exactly synchronized 0.2.0 manifests.")
+
+    # Confirm the existing published/draft release list and tag are empty for
+    # this version. API errors (other than explicit GET 404) fail closed.
+    if github_api("GET", "/git/ref/tags/" + BOOTSTRAP_VERSION, missing_ok=True) is not None:
+        raise ReleaseError("Version tag already exists; refusing to re-tag or redispatch.")
+    if github_api("GET", "/releases/tags/" + BOOTSTRAP_VERSION, missing_ok=True) is not None:
+        raise ReleaseError("Version release already exists; refusing to overwrite or redispatch.")
+    for page in range(1, 21):
+        releases = github_api("GET", f"/releases?per_page=100&page={page}")
+        if not isinstance(releases, list):
+            raise ReleaseError("Cannot verify existing release list.")
+        if any(isinstance(v, dict) and v.get("tag_name") == BOOTSTRAP_VERSION for v in releases):
+            raise ReleaseError("Version release/draft already exists; refusing to overwrite.")
+        if len(releases) < 100:
+            break
+    else:
+        raise ReleaseError("Cannot completely verify existing release list within bounded scan.")
+
+    # Wait briefly for the two newly changed default-branch workflow files
+    # to be registered before any tag or release mutation.
+    for workflow in RELEASE_WORKFLOWS:
+        for attempt in range(12):
+            registered = github_api("GET", "/actions/workflows/" + workflow, missing_ok=True)
+            if (isinstance(registered, dict) and registered.get("state") == "active"
+                    and registered.get("path") == ".github/workflows/" + workflow):
+                break
+            if attempt < 11:
+                time.sleep(5)
+        else:
+            raise ReleaseError("Release workflow is not registered/active: " + workflow)
+
+    main = github_api("GET", "/git/ref/heads/main")
+    if (not isinstance(main, dict) or main.get("ref") != "refs/heads/main"
+            or main.get("object", {}).get("type") != "commit"
+            or main["object"].get("sha") != revision):
+        raise ReleaseError("Main advanced; no release was created from a stale push.")
+    note = Path("docs/release-v0.2.0.md").read_text(encoding="utf-8")
+    note += ("\n\n**SDK/Docker assets are built by the exact-tag validation workflows. "
+             "Assets and GHCR digests are published only after those checks succeed.**\n"
+             f"Source commit: `{revision}`.\n")
+    # Atomic create-only ref: GitHub rejects an existing name (never PATCH).
+    # If publishing later fails, retain the tag and surface the exact failure.
+    github_api("POST", "/git/refs", {"ref": "refs/tags/" + BOOTSTRAP_VERSION, "sha": revision})
+    if remote_tag_commit(BOOTSTRAP_VERSION) != revision:
+        raise ReleaseError("Created tag does not resolve to the authorized main commit.")
+    github_api("POST", "/releases", {"tag_name": BOOTSTRAP_VERSION,
+        "target_commitish": revision, "name": "RustMap Studio 0.2.0",
+        "body": note, "draft": False, "prerelease": False,
+        "generate_release_notes": False})
+    published_release(BOOTSTRAP_VERSION)
+    if remote_tag_commit(BOOTSTRAP_VERSION) != revision:
+        raise ReleaseError("Published tag changed; no asset workflows dispatched.")
+    print("Published", BOOTSTRAP_VERSION, "at", revision, flush=True)
+    # Explicit dispatch is supported for a tag ref even when creation used
+    # the repository's normal GITHUB_TOKEN rather than a personal token.
+    for workflow in RELEASE_WORKFLOWS:
+        github_api("POST", "/actions/workflows/" + workflow + "/dispatches",
+                   {"ref": BOOTSTRAP_VERSION})
+        print("Dispatched exact tag workflow:", workflow, flush=True)
 
 
 def validation_status(runs: list[dict], revision: str) -> str:
@@ -395,10 +569,11 @@ def publish():
 
 def main(argv=None):
     parser=argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command",choices=("gate","publish","context-check"))
+    parser.add_argument("command",choices=("gate","publish","context-check","bootstrap-v0.2.0"))
     args=parser.parse_args(argv)
     try:
         if args.command=="gate":gate()
+        elif args.command=="bootstrap-v0.2.0":bootstrap_v020()
         elif args.command=="publish":publish()
         else:
             revision=git("rev-parse","HEAD")

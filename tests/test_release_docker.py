@@ -13,6 +13,114 @@ REV="a"*40
 DIG="sha256:"+"b"*64
 
 class ReleaseTests(unittest.TestCase):
+    def _env(self, path, event="workflow_dispatch", ref="refs/tags/v0.2.0"):
+        return dict(GITHUB_ACTIONS="true", GITHUB_EVENT_NAME=event, GITHUB_REF=ref,
+                    GITHUB_REPOSITORY=rel.REPOSITORY, GITHUB_SHA=REV, GITHUB_EVENT_PATH=str(path))
+
+    def test_dispatch_requires_exact_published_canonical_remote_tag(self):
+        release={"tag_name":"v0.2.0","draft":False,"published_at":"2026-12-31T00:00:00Z"}
+        tag={"ref":"refs/tags/v0.2.0","object":{"type":"commit","sha":REV}}
+        done=subprocess.CompletedProcess([],0,"","")
+        with tempfile.TemporaryDirectory() as temp:
+            path=Path(temp)/"event.json";path.write_text("{}")
+            with (patch.dict(os.environ,self._env(path),clear=True),
+                  patch.object(rel,"git",return_value=REV),patch.object(rel,"run",return_value=done),
+                  patch.object(rel,"github_api",side_effect=[release,tag]) as api):
+                self.assertEqual(rel.validate_ref(),("v0.2.0",REV))
+                self.assertEqual(api.call_args_list[0].args,("GET","/releases/tags/v0.2.0"))
+            for env in (self._env(path,ref="refs/heads/main"),
+                        dict(self._env(path),GITHUB_REPOSITORY="other/repo"),
+                        self._env(path,ref="refs/tags/latest")):
+                with (patch.dict(os.environ,env,clear=True),
+                      patch.object(rel,"github_api") as api):
+                    with self.assertRaises(rel.ReleaseError):rel.validate_ref()
+                    api.assert_not_called()
+            for bad in (dict(release,draft=True),dict(release,published_at=None),
+                        dict(release,tag_name="v0.1.0"),None):
+                with (patch.dict(os.environ,self._env(path),clear=True),
+                      patch.object(rel,"git",return_value=REV),patch.object(rel,"run",return_value=done),
+                      patch.object(rel,"github_api",return_value=bad)):
+                    with self.assertRaisesRegex(rel.ReleaseError,"published"):rel.validate_ref()
+            with (patch.dict(os.environ,self._env(path),clear=True),
+                  patch.object(rel,"git",return_value=REV),patch.object(rel,"run",return_value=done),
+                  patch.object(rel,"github_api",side_effect=[release,dict(tag,object={"type":"commit","sha":"b"*40})])):
+                with self.assertRaisesRegex(rel.ReleaseError,"no longer matches"):rel.validate_ref()
+            with (patch.dict(os.environ,self._env(path),clear=True),
+                  patch.object(rel,"git",side_effect=[REV,"b"*40]),patch.object(rel,"run",return_value=done),
+                  patch.object(rel,"github_api") as api):
+                with self.assertRaisesRegex(rel.ReleaseError,"exact event commit"):rel.validate_ref()
+                api.assert_not_called()
+            with (patch.dict(os.environ,self._env(path),clear=True),
+                  patch.object(rel,"git",return_value=REV),
+                  patch.object(rel,"run",return_value=subprocess.CompletedProcess([],1,"","")),
+                  patch.object(rel,"github_api") as api):
+                with self.assertRaisesRegex(rel.ReleaseError,"not in canonical main"):rel.validate_ref()
+                api.assert_not_called()
+
+    def test_existing_release_event_path_unchanged(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path=Path(temp)/"event.json"
+            path.write_text(json.dumps({"action":"published","release":{"tag_name":"v0.1.0","draft":False}}))
+            with (patch.dict(os.environ,self._env(path,event="release",ref="refs/tags/v0.1.0"),clear=True),
+                  patch.object(rel,"git",return_value=REV),
+                  patch.object(rel,"run",return_value=subprocess.CompletedProcess([],0,"","")),
+                  patch.object(rel,"github_api") as api):
+                self.assertEqual(rel.validate_ref(),("v0.1.0",REV))
+                api.assert_not_called()
+
+    def test_dispatch_annotated_tag_peeled_exact_commit(self):
+        annotated="b"*40
+        with patch.object(rel,"github_api",side_effect=[
+            {"ref":"refs/tags/v0.2.0","object":{"type":"tag","sha":annotated}},
+            {"sha":annotated,"object":{"type":"commit","sha":REV}}]):
+            self.assertEqual(rel.remote_tag_commit("v0.2.0"),REV)
+
+    def test_one_time_bootstrap_never_retags_or_overwrites(self):
+        base={"deleted":False,"forced":False,"ref":"refs/heads/main","after":REV}
+        main={"ref":"refs/heads/main","object":{"type":"commit","sha":REV}}
+        tag={"ref":"refs/tags/v0.2.0","object":{"type":"commit","sha":REV}}
+        release={"tag_name":"v0.2.0","draft":False,"published_at":"2026-12-31T00:00:00Z"}
+        with tempfile.TemporaryDirectory() as temp:
+            path=Path(temp)/"event.json";path.write_text(json.dumps(base))
+            env=self._env(path,event="push",ref="refs/heads/main")
+            def body(existing_tag=None,existing_release=None,listed=None,main_ref=main):
+                calls=[];created=False;published=False
+                def api(method,suffix,payload=None,**kwargs):
+                    nonlocal created,published
+                    calls.append((method,suffix,payload))
+                    if method=="POST":
+                        if suffix=="/git/refs":created=True
+                        elif suffix=="/releases":published=True
+                        return {}
+                    if suffix=="/git/ref/tags/v0.2.0":return tag if created else existing_tag
+                    if suffix=="/releases/tags/v0.2.0":return release if published else existing_release
+                    if suffix.startswith("/releases?"):return listed or []
+                    if suffix=="/git/ref/heads/main":return main_ref
+                    if suffix.startswith("/actions/workflows/"):
+                        return {"state":"active","path":".github/workflows/"+suffix.split("/")[-1]}
+                    raise AssertionError(suffix)
+                return calls,api
+            for kwargs in ({"existing_tag":tag},{"existing_release":release},
+                           {"listed":[dict(release,draft=True)]},
+                           {"main_ref":dict(main,object={"type":"commit","sha":"b"*40})}):
+                calls,api=body(**kwargs)
+                with (patch.dict(os.environ,env,clear=True),patch.object(rel,"git",return_value=REV),
+                      patch.object(rel,"github_api",side_effect=api)):
+                    with self.assertRaises(rel.ReleaseError):rel.bootstrap_v020()
+                    self.assertFalse(any(c[0]=="POST" for c in calls))
+            calls,api=body()
+            with (patch.dict(os.environ,env,clear=True),patch.object(rel,"git",return_value=REV),
+                  patch.object(rel,"github_api",side_effect=api)):
+                rel.bootstrap_v020()
+            writes=[c for c in calls if c[0]=="POST"]
+            self.assertEqual([c[1] for c in writes],["/git/refs","/releases",
+                "/actions/workflows/release-images.yml/dispatches","/actions/workflows/release-sdk.yml/dispatches"])
+            self.assertEqual(writes[0][2],{"ref":"refs/tags/v0.2.0","sha":REV})
+            self.assertEqual(writes[1][2]["target_commitish"],REV)
+            self.assertFalse(writes[1][2]["draft"])
+            self.assertEqual(writes[2][2],{"ref":"v0.2.0"})
+            self.assertEqual(writes[3][2],{"ref":"v0.2.0"})
+
     def test_only_versioned_family_tags(self):
         for v in ("v1.2.3","v0.0.0","v1.2.3-rc.1"):
             self.assertEqual(rel.release_version(v),v)

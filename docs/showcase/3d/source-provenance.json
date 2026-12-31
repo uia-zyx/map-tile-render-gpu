@@ -1,0 +1,1010 @@
+{
+  "schema": 1,
+  "kind": "Silent montage of actual captures; not screen recording or performance benchmark",
+  "cloud_evidence": "V17 native software Vulkan HTTP PNG · z11 mosaic",
+  "extra_evidence": "V17 native HTTP PNG · z19 · software Vulkan",
+  "extra_note": "182 source roof faces → +1,456 added geometry triangles. The rendered tile has identical SHA-256 to relief disabled at this resolution. No visible pixel change is claimed.",
+  "sources": {
+    "cartographic": {
+      "file": "showcase-russian-topo-style-editor-z18.webp",
+      "size": [
+        2560,
+        1440
+      ],
+      "sha256": "83ea5d341c83f41ab34fa4960b5ee24f5c58e11f452c7e8b341ec3b643161f54",
+      "provenance": "Real Monaco OSM/PostGIS CPU capture, original showcase commit 7295fb0; DEM off; older UI",
+      "replacement": false
+    },
+    "liquid-ui": {
+      "file": "Liquid-Glass-desktop-dark.png",
+      "size": [
+        1440,
+        900
+      ],
+      "sha256": "ed4f602055042b5e077bc37e33aec1aa48b7ac4a118f22cf360e4dcdeff14238",
+      "provenance": "Actual Chromium Liquid Glass Studio verification; synthetic UI test fixture (not observed geography)",
+      "replacement": false
+    },
+    "atlas": {
+      "file": "soviet-50000.webp",
+      "size": [
+        2000,
+        2000
+      ],
+      "sha256": "aa2970059efd57dfe37d92cf9d42df46394899f32aba67bf81c38e143c229d92",
+      "provenance": "Existing verified 2K map sheet gallery, Tula, 1:50,000; see topographic README/source metadata",
+      "replacement": false
+    },
+    "solid": {
+      "file": "z18-01-3d-day-d1666b35fc48.png",
+      "size": [
+        512,
+        512
+      ],
+      "sha256": "9bae143ec2299c89a152f252d7de897f684807dba5717169f1d351e4e155803b",
+      "provenance": "V12 native 3D PNG, real Monaco OSM + Copernicus GLO30 approximate DSM, illustrative assets",
+      "replacement": false
+    },
+    "relief": {
+      "file": "z18-11-relief-01bb9688298c.png",
+      "size": [
+        512,
+        512
+      ],
+      "sha256": "b83d060cc23fd146d640db8e2e3e30d4585c2147bba77f22f83ccf363082c277",
+      "provenance": "V12 native 3D PNG relief variant, real Monaco OSM + Copernicus GLO30 approximate DSM",
+      "replacement": false
+    },
+    "raster": {
+      "file": "city-z17-raster-day-clear.png",
+      "size": [
+        256,
+        256
+      ],
+      "sha256": "e594e686d56f659ff2f46a85057cd757cf8f0e77909346f5940b1641407578a4",
+      "provenance": "V15 native server HTTP PNG, wgpu-vulkan-software PBR, tile z17/68240/47792",
+      "replacement": false,
+      "native_http_proof": {
+        "name": "city-z17-raster-day-clear",
+        "tile": [
+          17,
+          68240,
+          47792
+        ],
+        "params": {
+          "renderer": "raster",
+          "lighting": "day",
+          "weather": "clear",
+          "weather_intensity": 45,
+          "weather_seed": 5,
+          "light_quality": 0,
+          "shadow": 75,
+          "shadow_softness": 3,
+          "ambient": 50
+        },
+        "sha256": "e594e686d56f659ff2f46a85057cd757cf8f0e77909346f5940b1641407578a4",
+        "headers": {
+          "x-map-3d-cache": "rendered",
+          "x-map-3d-terrain": "dem",
+          "x-map-3d-terrain-surface": "dsm",
+          "x-map-3d-terrain-grounding": "approximate-dsm",
+          "x-map-3d-backend": "wgpu-vulkan-software",
+          "x-map-3d-material-profile": "photoscan-pbr",
+          "x-map-3d-aa-requested": "1",
+          "x-map-3d-aa-samples": "1",
+          "x-map-3d-detail-profile": "full"
+        }
+      }
+    },
+    "raytrace": {
+      "file": "city-z17-raytrace-day-clear.png",
+      "size": [
+        256,
+        256
+      ],
+      "sha256": "5a54fc4cb60a1e573150e37eafe6efd37dd9893bf1d850769fa79092d6c30def",
+      "provenance": "V15 native server HTTP PNG, experimental CPU BVH ray tracing, tile z17/68240/47792",
+      "replacement": false,
+      "native_http_proof": {
+        "name": "city-z17-raytrace-day-clear",
+        "tile": [
+          17,
+          68240,
+          47792
+        ],
+        "params": {
+          "renderer": "raytrace",
+          "lighting": "day",
+          "weather": "clear",
+          "weather_intensity": 45,
+          "weather_seed": 5,
+          "light_quality": 0,
+          "shadow": 75,
+          "shadow_softness": 3,
+          "ambient": 50,
+          "ray_relief": 150
+        },
+        "sha256": "5a54fc4cb60a1e573150e37eafe6efd37dd9893bf1d850769fa79092d6c30def",
+        "headers": {
+          "x-map-3d-cache": "rendered",
+          "x-map-3d-terrain": "dem",
+          "x-map-3d-terrain-surface": "dsm",
+          "x-map-3d-terrain-grounding": "approximate-dsm",
+          "x-map-3d-backend": "cpu-bvh-raytrace",
+          "x-map-3d-raytrace": "cpu-bvh-pbr-primary-shadow-rough-reflection-volume",
+          "x-map-3d-material-profile": "photoscan-pbr-cpu",
+          "x-map-3d-aa-requested": "1",
+          "x-map-3d-aa-samples": "1",
+          "x-map-3d-detail-profile": "full"
+        }
+      }
+    },
+    "dawn": {
+      "file": "city-z17-raster-dawn-clear.png",
+      "size": [
+        256,
+        256
+      ],
+      "sha256": "7492c8d4f677070a66b076919fa6a16f91089e79af44024c190789b73df1c973",
+      "provenance": "V15 native wgpu-vulkan-software PBR dawn, same tile",
+      "replacement": false,
+      "native_http_proof": {
+        "name": "city-z17-raster-dawn-clear",
+        "tile": [
+          17,
+          68240,
+          47792
+        ],
+        "params": {
+          "renderer": "raster",
+          "lighting": "dawn",
+          "weather": "clear",
+          "weather_intensity": 45,
+          "weather_seed": 5,
+          "light_quality": 0,
+          "shadow": 75,
+          "shadow_softness": 3,
+          "ambient": 50
+        },
+        "sha256": "7492c8d4f677070a66b076919fa6a16f91089e79af44024c190789b73df1c973",
+        "headers": {
+          "x-map-3d-cache": "rendered",
+          "x-map-3d-terrain": "dem",
+          "x-map-3d-terrain-surface": "dsm",
+          "x-map-3d-terrain-grounding": "approximate-dsm",
+          "x-map-3d-backend": "wgpu-vulkan-software",
+          "x-map-3d-material-profile": "photoscan-pbr",
+          "x-map-3d-aa-requested": "1",
+          "x-map-3d-aa-samples": "1",
+          "x-map-3d-detail-profile": "full"
+        }
+      }
+    },
+    "day": {
+      "file": "city-z17-raster-day-clear.png",
+      "size": [
+        256,
+        256
+      ],
+      "sha256": "e594e686d56f659ff2f46a85057cd757cf8f0e77909346f5940b1641407578a4",
+      "provenance": "V15 native wgpu-vulkan-software PBR day, same tile",
+      "replacement": false,
+      "native_http_proof": {
+        "name": "city-z17-raster-day-clear",
+        "tile": [
+          17,
+          68240,
+          47792
+        ],
+        "params": {
+          "renderer": "raster",
+          "lighting": "day",
+          "weather": "clear",
+          "weather_intensity": 45,
+          "weather_seed": 5,
+          "light_quality": 0,
+          "shadow": 75,
+          "shadow_softness": 3,
+          "ambient": 50
+        },
+        "sha256": "e594e686d56f659ff2f46a85057cd757cf8f0e77909346f5940b1641407578a4",
+        "headers": {
+          "x-map-3d-cache": "rendered",
+          "x-map-3d-terrain": "dem",
+          "x-map-3d-terrain-surface": "dsm",
+          "x-map-3d-terrain-grounding": "approximate-dsm",
+          "x-map-3d-backend": "wgpu-vulkan-software",
+          "x-map-3d-material-profile": "photoscan-pbr",
+          "x-map-3d-aa-requested": "1",
+          "x-map-3d-aa-samples": "1",
+          "x-map-3d-detail-profile": "full"
+        }
+      }
+    },
+    "bright": {
+      "file": "city-z17-raster-bright-clear.png",
+      "size": [
+        256,
+        256
+      ],
+      "sha256": "05ce2ac1edddcc19d76bebbce97fa6a53fbdc3fd864f9f75d991a83eccf9dc69",
+      "provenance": "V15 native wgpu-vulkan-software PBR bright sun, same tile",
+      "replacement": false,
+      "native_http_proof": {
+        "name": "city-z17-raster-bright-clear",
+        "tile": [
+          17,
+          68240,
+          47792
+        ],
+        "params": {
+          "renderer": "raster",
+          "lighting": "bright",
+          "weather": "clear",
+          "weather_intensity": 45,
+          "weather_seed": 5,
+          "light_quality": 0,
+          "shadow": 75,
+          "shadow_softness": 3,
+          "ambient": 50
+        },
+        "sha256": "05ce2ac1edddcc19d76bebbce97fa6a53fbdc3fd864f9f75d991a83eccf9dc69",
+        "headers": {
+          "x-map-3d-cache": "rendered",
+          "x-map-3d-terrain": "dem",
+          "x-map-3d-terrain-surface": "dsm",
+          "x-map-3d-terrain-grounding": "approximate-dsm",
+          "x-map-3d-backend": "wgpu-vulkan-software",
+          "x-map-3d-material-profile": "photoscan-pbr",
+          "x-map-3d-aa-requested": "1",
+          "x-map-3d-aa-samples": "1",
+          "x-map-3d-detail-profile": "full"
+        }
+      }
+    },
+    "sunset": {
+      "file": "city-z17-raster-sunset-clear.png",
+      "size": [
+        256,
+        256
+      ],
+      "sha256": "103a7fe05a33fa770552f158093a91aad4ab892af47184e089b6a30fa666919b",
+      "provenance": "V15 native wgpu-vulkan-software PBR sunset, same tile",
+      "replacement": false,
+      "native_http_proof": {
+        "name": "city-z17-raster-sunset-clear",
+        "tile": [
+          17,
+          68240,
+          47792
+        ],
+        "params": {
+          "renderer": "raster",
+          "lighting": "sunset",
+          "weather": "clear",
+          "weather_intensity": 45,
+          "weather_seed": 5,
+          "light_quality": 0,
+          "shadow": 75,
+          "shadow_softness": 3,
+          "ambient": 50
+        },
+        "sha256": "103a7fe05a33fa770552f158093a91aad4ab892af47184e089b6a30fa666919b",
+        "headers": {
+          "x-map-3d-cache": "rendered",
+          "x-map-3d-terrain": "dem",
+          "x-map-3d-terrain-surface": "dsm",
+          "x-map-3d-terrain-grounding": "approximate-dsm",
+          "x-map-3d-backend": "wgpu-vulkan-software",
+          "x-map-3d-material-profile": "photoscan-pbr",
+          "x-map-3d-aa-requested": "1",
+          "x-map-3d-aa-samples": "1",
+          "x-map-3d-detail-profile": "full"
+        }
+      }
+    },
+    "night": {
+      "file": "city-z17-raster-night-clear.png",
+      "size": [
+        256,
+        256
+      ],
+      "sha256": "286bf18f39cb1a83a0741da1b4d30e40280b6d4fb52ea08abf7b22091bf002c9",
+      "provenance": "V15 native wgpu-vulkan-software PBR night, same tile",
+      "replacement": false,
+      "native_http_proof": {
+        "name": "city-z17-raster-night-clear",
+        "tile": [
+          17,
+          68240,
+          47792
+        ],
+        "params": {
+          "renderer": "raster",
+          "lighting": "night",
+          "weather": "clear",
+          "weather_intensity": 45,
+          "weather_seed": 5,
+          "light_quality": 0,
+          "shadow": 75,
+          "shadow_softness": 3,
+          "ambient": 50
+        },
+        "sha256": "286bf18f39cb1a83a0741da1b4d30e40280b6d4fb52ea08abf7b22091bf002c9",
+        "headers": {
+          "x-map-3d-cache": "rendered",
+          "x-map-3d-terrain": "dem",
+          "x-map-3d-terrain-surface": "dsm",
+          "x-map-3d-terrain-grounding": "approximate-dsm",
+          "x-map-3d-backend": "wgpu-vulkan-software",
+          "x-map-3d-material-profile": "photoscan-pbr",
+          "x-map-3d-aa-requested": "1",
+          "x-map-3d-aa-samples": "1",
+          "x-map-3d-detail-profile": "full"
+        }
+      }
+    },
+    "hybrid-rgb": {
+      "file": "z18-39-hybrid-roof-rgb-f96986311fb0.png",
+      "size": [
+        512,
+        512
+      ],
+      "sha256": "0bd2df2b071340cc4d2edc2c72046aa3922a7447136e4f91dc0379f474c74c68",
+      "provenance": "V12 native 3D PNG with real authorized IGN BD ORTHO aerial texture on DSM/roofs; hybrid visualization, not an original satellite observation",
+      "replacement": false
+    },
+    "hybrid-mono": {
+      "file": "z18-40-hybrid-roof-mono-5f6451a8c96b.png",
+      "size": [
+        512,
+        512
+      ],
+      "sha256": "7f7c4ae96ad1f49857d23e1a5fd2139bfcde3a7842a4e682f51dd0a4254df17f",
+      "provenance": "V12 native hybrid monochrome optical simulation using same authorized aerial imagery; not an original satellite observation",
+      "replacement": false
+    },
+    "live-native": {
+      "file": "v12-01-live-native.png",
+      "size": [
+        1000,
+        643
+      ],
+      "sha256": "a753a09d5fa5f4b6f4cbe9a26a35f6a4cc6613ddc3b487a5235df9ec844677d8",
+      "provenance": "V12 actual Chromium Live 3D, source-derived GLB local region, approximate effect parity",
+      "replacement": false
+    },
+    "live-hybrid": {
+      "file": "v12-02-live-real-imagery.png",
+      "size": [
+        1000,
+        643
+      ],
+      "sha256": "3c7e0541fa6cdc2a5778894b41cdb7024dcfb7e616bf187c5dc508b156ac514f",
+      "provenance": "V12 actual Chromium Live GLB + real authorized georeferenced IGN BD ORTHO imagery",
+      "replacement": false
+    },
+    "live-cloud": {
+      "file": "cloudy-65.png",
+      "size": [
+        558,
+        632
+      ],
+      "sha256": "b64ab8b717be06b914183e8daa6d9a3be59ffbca374d31169cd1f290b60d68bc",
+      "provenance": "V14 actual Chromium Live volumetric cloud on local GLB; scene-scaled simulation",
+      "replacement": false
+    },
+    "cloud-profile-1": {
+      "file": "z11-raster-cumulus-mosaic.png",
+      "size": [
+        512,
+        512
+      ],
+      "sha256": "9e170ed74765173ce54c26a1d21ddd4c50411eb97483888dd72af97ae008b13d",
+      "provenance": "V17 native software Vulkan HTTP PNG · z11 mosaic",
+      "panel_label": "Cumulus",
+      "replacement": true,
+      "native_http_mosaic_proof": [
+        {
+          "name": "z11-raster-cumulus-1065-745",
+          "tile": [
+            11,
+            1065,
+            745
+          ],
+          "params": {
+            "tilt": 0,
+            "renderer": "raster",
+            "weather": "cloudy",
+            "cloud_type": "cumulus",
+            "weather_intensity": 85,
+            "weather_seed": 42
+          },
+          "sha256": "fdec31d1941aeebca3829791e8365461da630be04b477f18e1c075efd47cf687",
+          "headers": {
+            "x-map-3d-cache": "rendered",
+            "x-map-3d-terrain": "dem",
+            "x-map-3d-cloud-type": "cumulus",
+            "x-map-3d-terrain-surface": "dsm",
+            "x-map-3d-terrain-grounding": "approximate-dsm",
+            "x-map-3d-backend": "wgpu-vulkan-software",
+            "x-map-3d-material-profile": "photoscan-pbr",
+            "x-map-3d-aa-requested": "1",
+            "x-map-3d-aa-samples": "1",
+            "x-map-3d-detail-profile": "full"
+          }
+        },
+        {
+          "name": "z11-raster-cumulus-1066-745",
+          "tile": [
+            11,
+            1066,
+            745
+          ],
+          "params": {
+            "tilt": 0,
+            "renderer": "raster",
+            "weather": "cloudy",
+            "cloud_type": "cumulus",
+            "weather_intensity": 85,
+            "weather_seed": 42
+          },
+          "sha256": "2f42644cd933b03d89f5a8402e4a0d187c26fe3c80238819cfef4008d2e3dc87",
+          "headers": {
+            "x-map-3d-cache": "rendered",
+            "x-map-3d-terrain": "dem",
+            "x-map-3d-cloud-type": "cumulus",
+            "x-map-3d-terrain-surface": "dsm",
+            "x-map-3d-terrain-grounding": "approximate-dsm",
+            "x-map-3d-backend": "wgpu-vulkan-software",
+            "x-map-3d-material-profile": "photoscan-pbr",
+            "x-map-3d-aa-requested": "1",
+            "x-map-3d-aa-samples": "1",
+            "x-map-3d-detail-profile": "full"
+          }
+        },
+        {
+          "name": "z11-raster-cumulus-1065-746",
+          "tile": [
+            11,
+            1065,
+            746
+          ],
+          "params": {
+            "tilt": 0,
+            "renderer": "raster",
+            "weather": "cloudy",
+            "cloud_type": "cumulus",
+            "weather_intensity": 85,
+            "weather_seed": 42
+          },
+          "sha256": "8b6836b45c68058f76adbe07e69e34408a176ba3bd59a574d7651f30dae24fb9",
+          "headers": {
+            "x-map-3d-cache": "rendered",
+            "x-map-3d-terrain": "dem",
+            "x-map-3d-cloud-type": "cumulus",
+            "x-map-3d-terrain-surface": "dsm",
+            "x-map-3d-terrain-grounding": "approximate-dsm",
+            "x-map-3d-backend": "wgpu-vulkan-software",
+            "x-map-3d-material-profile": "photoscan-pbr",
+            "x-map-3d-aa-requested": "1",
+            "x-map-3d-aa-samples": "1",
+            "x-map-3d-detail-profile": "full"
+          }
+        },
+        {
+          "name": "z11-raster-cumulus-1066-746",
+          "tile": [
+            11,
+            1066,
+            746
+          ],
+          "params": {
+            "tilt": 0,
+            "renderer": "raster",
+            "weather": "cloudy",
+            "cloud_type": "cumulus",
+            "weather_intensity": 85,
+            "weather_seed": 42
+          },
+          "sha256": "03f5a561cf57c46a9b65dd11247ea3ca3ad0c0d50a90f5b8400501aaf3f60f50",
+          "headers": {
+            "x-map-3d-cache": "rendered",
+            "x-map-3d-terrain": "dem",
+            "x-map-3d-cloud-type": "cumulus",
+            "x-map-3d-terrain-surface": "dsm",
+            "x-map-3d-terrain-grounding": "approximate-dsm",
+            "x-map-3d-backend": "wgpu-vulkan-software",
+            "x-map-3d-material-profile": "photoscan-pbr",
+            "x-map-3d-aa-requested": "1",
+            "x-map-3d-aa-samples": "1",
+            "x-map-3d-detail-profile": "full"
+          }
+        }
+      ]
+    },
+    "cloud-profile-2": {
+      "file": "z11-raster-stratus-mosaic.png",
+      "size": [
+        512,
+        512
+      ],
+      "sha256": "ca71d5230e0c6e4f0656175fe09b43ca51dfd660760b71845f9dc3c8d76a433b",
+      "provenance": "V17 native software Vulkan HTTP PNG · z11 mosaic",
+      "panel_label": "Stratus",
+      "replacement": true,
+      "native_http_mosaic_proof": [
+        {
+          "name": "z11-raster-stratus-1065-745",
+          "tile": [
+            11,
+            1065,
+            745
+          ],
+          "params": {
+            "tilt": 0,
+            "renderer": "raster",
+            "weather": "cloudy",
+            "cloud_type": "stratus",
+            "weather_intensity": 85,
+            "weather_seed": 42
+          },
+          "sha256": "d99e10cb711c69e404ffd0424f409839af79c8b3935d8ad5c306ae27ddc8f723",
+          "headers": {
+            "x-map-3d-cache": "rendered",
+            "x-map-3d-terrain": "dem",
+            "x-map-3d-cloud-type": "stratus",
+            "x-map-3d-terrain-surface": "dsm",
+            "x-map-3d-terrain-grounding": "approximate-dsm",
+            "x-map-3d-backend": "wgpu-vulkan-software",
+            "x-map-3d-material-profile": "photoscan-pbr",
+            "x-map-3d-aa-requested": "1",
+            "x-map-3d-aa-samples": "1",
+            "x-map-3d-detail-profile": "full"
+          }
+        },
+        {
+          "name": "z11-raster-stratus-1066-745",
+          "tile": [
+            11,
+            1066,
+            745
+          ],
+          "params": {
+            "tilt": 0,
+            "renderer": "raster",
+            "weather": "cloudy",
+            "cloud_type": "stratus",
+            "weather_intensity": 85,
+            "weather_seed": 42
+          },
+          "sha256": "78e28a477b644c88c165e2091c75badcb529978f694e8d38e6575b7444c0d17b",
+          "headers": {
+            "x-map-3d-cache": "rendered",
+            "x-map-3d-terrain": "dem",
+            "x-map-3d-cloud-type": "stratus",
+            "x-map-3d-terrain-surface": "dsm",
+            "x-map-3d-terrain-grounding": "approximate-dsm",
+            "x-map-3d-backend": "wgpu-vulkan-software",
+            "x-map-3d-material-profile": "photoscan-pbr",
+            "x-map-3d-aa-requested": "1",
+            "x-map-3d-aa-samples": "1",
+            "x-map-3d-detail-profile": "full"
+          }
+        },
+        {
+          "name": "z11-raster-stratus-1065-746",
+          "tile": [
+            11,
+            1065,
+            746
+          ],
+          "params": {
+            "tilt": 0,
+            "renderer": "raster",
+            "weather": "cloudy",
+            "cloud_type": "stratus",
+            "weather_intensity": 85,
+            "weather_seed": 42
+          },
+          "sha256": "c4300a00af3a17e04dd28e1c182ef0d18c2c86b18ce2bc58c2d305c2e8670e60",
+          "headers": {
+            "x-map-3d-cache": "rendered",
+            "x-map-3d-terrain": "dem",
+            "x-map-3d-cloud-type": "stratus",
+            "x-map-3d-terrain-surface": "dsm",
+            "x-map-3d-terrain-grounding": "approximate-dsm",
+            "x-map-3d-backend": "wgpu-vulkan-software",
+            "x-map-3d-material-profile": "photoscan-pbr",
+            "x-map-3d-aa-requested": "1",
+            "x-map-3d-aa-samples": "1",
+            "x-map-3d-detail-profile": "full"
+          }
+        },
+        {
+          "name": "z11-raster-stratus-1066-746",
+          "tile": [
+            11,
+            1066,
+            746
+          ],
+          "params": {
+            "tilt": 0,
+            "renderer": "raster",
+            "weather": "cloudy",
+            "cloud_type": "stratus",
+            "weather_intensity": 85,
+            "weather_seed": 42
+          },
+          "sha256": "bd12f068226c44686318edd40d40f39dd6b2bdb3000355658ebdc99320e41ccd",
+          "headers": {
+            "x-map-3d-cache": "rendered",
+            "x-map-3d-terrain": "dem",
+            "x-map-3d-cloud-type": "stratus",
+            "x-map-3d-terrain-surface": "dsm",
+            "x-map-3d-terrain-grounding": "approximate-dsm",
+            "x-map-3d-backend": "wgpu-vulkan-software",
+            "x-map-3d-material-profile": "photoscan-pbr",
+            "x-map-3d-aa-requested": "1",
+            "x-map-3d-aa-samples": "1",
+            "x-map-3d-detail-profile": "full"
+          }
+        }
+      ]
+    },
+    "cloud-profile-3": {
+      "file": "z11-raster-cirrus-mosaic.png",
+      "size": [
+        512,
+        512
+      ],
+      "sha256": "8b913aa897305700903626e4226eeae302f0d661843aa2441d6c40dbdecc58ac",
+      "provenance": "V17 native software Vulkan HTTP PNG · z11 mosaic",
+      "panel_label": "Cirrus",
+      "replacement": true,
+      "native_http_mosaic_proof": [
+        {
+          "name": "z11-raster-cirrus-1065-745",
+          "tile": [
+            11,
+            1065,
+            745
+          ],
+          "params": {
+            "tilt": 0,
+            "renderer": "raster",
+            "weather": "cloudy",
+            "cloud_type": "cirrus",
+            "weather_intensity": 85,
+            "weather_seed": 42
+          },
+          "sha256": "141f7d2dade464cbb96904cd505b86c65ddbc956c4f7a7a9a2aaa9466108dc53",
+          "headers": {
+            "x-map-3d-cache": "rendered",
+            "x-map-3d-terrain": "dem",
+            "x-map-3d-cloud-type": "cirrus",
+            "x-map-3d-terrain-surface": "dsm",
+            "x-map-3d-terrain-grounding": "approximate-dsm",
+            "x-map-3d-backend": "wgpu-vulkan-software",
+            "x-map-3d-material-profile": "photoscan-pbr",
+            "x-map-3d-aa-requested": "1",
+            "x-map-3d-aa-samples": "1",
+            "x-map-3d-detail-profile": "full"
+          }
+        },
+        {
+          "name": "z11-raster-cirrus-1066-745",
+          "tile": [
+            11,
+            1066,
+            745
+          ],
+          "params": {
+            "tilt": 0,
+            "renderer": "raster",
+            "weather": "cloudy",
+            "cloud_type": "cirrus",
+            "weather_intensity": 85,
+            "weather_seed": 42
+          },
+          "sha256": "95a596194e17120303c229183a78e9eded6d9e9d9a07754f7d47498afbf57232",
+          "headers": {
+            "x-map-3d-cache": "rendered",
+            "x-map-3d-terrain": "dem",
+            "x-map-3d-cloud-type": "cirrus",
+            "x-map-3d-terrain-surface": "dsm",
+            "x-map-3d-terrain-grounding": "approximate-dsm",
+            "x-map-3d-backend": "wgpu-vulkan-software",
+            "x-map-3d-material-profile": "photoscan-pbr",
+            "x-map-3d-aa-requested": "1",
+            "x-map-3d-aa-samples": "1",
+            "x-map-3d-detail-profile": "full"
+          }
+        },
+        {
+          "name": "z11-raster-cirrus-1065-746",
+          "tile": [
+            11,
+            1065,
+            746
+          ],
+          "params": {
+            "tilt": 0,
+            "renderer": "raster",
+            "weather": "cloudy",
+            "cloud_type": "cirrus",
+            "weather_intensity": 85,
+            "weather_seed": 42
+          },
+          "sha256": "991e7a753eca0b8740c8f52c27fc7f783b6ef9daf271e8f68f29cef8b3841115",
+          "headers": {
+            "x-map-3d-cache": "rendered",
+            "x-map-3d-terrain": "dem",
+            "x-map-3d-cloud-type": "cirrus",
+            "x-map-3d-terrain-surface": "dsm",
+            "x-map-3d-terrain-grounding": "approximate-dsm",
+            "x-map-3d-backend": "wgpu-vulkan-software",
+            "x-map-3d-material-profile": "photoscan-pbr",
+            "x-map-3d-aa-requested": "1",
+            "x-map-3d-aa-samples": "1",
+            "x-map-3d-detail-profile": "full"
+          }
+        },
+        {
+          "name": "z11-raster-cirrus-1066-746",
+          "tile": [
+            11,
+            1066,
+            746
+          ],
+          "params": {
+            "tilt": 0,
+            "renderer": "raster",
+            "weather": "cloudy",
+            "cloud_type": "cirrus",
+            "weather_intensity": 85,
+            "weather_seed": 42
+          },
+          "sha256": "5907b8691c651c7290e685b937e7a922d1f2feeb270e654ba8e7c9040dba8fce",
+          "headers": {
+            "x-map-3d-cache": "rendered",
+            "x-map-3d-terrain": "dem",
+            "x-map-3d-cloud-type": "cirrus",
+            "x-map-3d-terrain-surface": "dsm",
+            "x-map-3d-terrain-grounding": "approximate-dsm",
+            "x-map-3d-backend": "wgpu-vulkan-software",
+            "x-map-3d-material-profile": "photoscan-pbr",
+            "x-map-3d-aa-requested": "1",
+            "x-map-3d-aa-samples": "1",
+            "x-map-3d-detail-profile": "full"
+          }
+        }
+      ]
+    },
+    "cloud-profile-4": {
+      "file": "z11-raster-cumulonimbus-mosaic.png",
+      "size": [
+        512,
+        512
+      ],
+      "sha256": "7b6313fbe5359a5c7d0ea87bba1bc22e22f0e1e91f698b5c1dc8c7e0dfa41529",
+      "provenance": "V17 native software Vulkan HTTP PNG · z11 mosaic",
+      "panel_label": "Cumulonimbus",
+      "replacement": true,
+      "native_http_mosaic_proof": [
+        {
+          "name": "z11-raster-cumulonimbus-1065-745",
+          "tile": [
+            11,
+            1065,
+            745
+          ],
+          "params": {
+            "tilt": 0,
+            "renderer": "raster",
+            "weather": "cloudy",
+            "cloud_type": "cumulonimbus",
+            "weather_intensity": 85,
+            "weather_seed": 42
+          },
+          "sha256": "df293a8666a7865c23855b05f62bd9c6f98f15b5ffe396b978e058e1a38d086c",
+          "headers": {
+            "x-map-3d-cache": "rendered",
+            "x-map-3d-terrain": "dem",
+            "x-map-3d-cloud-type": "cumulonimbus",
+            "x-map-3d-terrain-surface": "dsm",
+            "x-map-3d-terrain-grounding": "approximate-dsm",
+            "x-map-3d-backend": "wgpu-vulkan-software",
+            "x-map-3d-material-profile": "photoscan-pbr",
+            "x-map-3d-aa-requested": "1",
+            "x-map-3d-aa-samples": "1",
+            "x-map-3d-detail-profile": "full"
+          }
+        },
+        {
+          "name": "z11-raster-cumulonimbus-1066-745",
+          "tile": [
+            11,
+            1066,
+            745
+          ],
+          "params": {
+            "tilt": 0,
+            "renderer": "raster",
+            "weather": "cloudy",
+            "cloud_type": "cumulonimbus",
+            "weather_intensity": 85,
+            "weather_seed": 42
+          },
+          "sha256": "d498cdccdff4667d488d50549fca6d4107f772b586cdc4304a6c8461a50a7811",
+          "headers": {
+            "x-map-3d-cache": "rendered",
+            "x-map-3d-terrain": "dem",
+            "x-map-3d-cloud-type": "cumulonimbus",
+            "x-map-3d-terrain-surface": "dsm",
+            "x-map-3d-terrain-grounding": "approximate-dsm",
+            "x-map-3d-backend": "wgpu-vulkan-software",
+            "x-map-3d-material-profile": "photoscan-pbr",
+            "x-map-3d-aa-requested": "1",
+            "x-map-3d-aa-samples": "1",
+            "x-map-3d-detail-profile": "full"
+          }
+        },
+        {
+          "name": "z11-raster-cumulonimbus-1065-746",
+          "tile": [
+            11,
+            1065,
+            746
+          ],
+          "params": {
+            "tilt": 0,
+            "renderer": "raster",
+            "weather": "cloudy",
+            "cloud_type": "cumulonimbus",
+            "weather_intensity": 85,
+            "weather_seed": 42
+          },
+          "sha256": "1b36a00b8e2d7c4797073e38b1fd2a47fb46c4e053e5567d078e184a5e44f0cd",
+          "headers": {
+            "x-map-3d-cache": "rendered",
+            "x-map-3d-terrain": "dem",
+            "x-map-3d-cloud-type": "cumulonimbus",
+            "x-map-3d-terrain-surface": "dsm",
+            "x-map-3d-terrain-grounding": "approximate-dsm",
+            "x-map-3d-backend": "wgpu-vulkan-software",
+            "x-map-3d-material-profile": "photoscan-pbr",
+            "x-map-3d-aa-requested": "1",
+            "x-map-3d-aa-samples": "1",
+            "x-map-3d-detail-profile": "full"
+          }
+        },
+        {
+          "name": "z11-raster-cumulonimbus-1066-746",
+          "tile": [
+            11,
+            1066,
+            746
+          ],
+          "params": {
+            "tilt": 0,
+            "renderer": "raster",
+            "weather": "cloudy",
+            "cloud_type": "cumulonimbus",
+            "weather_intensity": 85,
+            "weather_seed": 42
+          },
+          "sha256": "a2ba09d892ddac567e530f774d3e2bbdad3f41346e422a1f2179435ca781b381",
+          "headers": {
+            "x-map-3d-cache": "rendered",
+            "x-map-3d-terrain": "dem",
+            "x-map-3d-cloud-type": "cumulonimbus",
+            "x-map-3d-terrain-surface": "dsm",
+            "x-map-3d-terrain-grounding": "approximate-dsm",
+            "x-map-3d-backend": "wgpu-vulkan-software",
+            "x-map-3d-material-profile": "photoscan-pbr",
+            "x-map-3d-aa-requested": "1",
+            "x-map-3d-aa-samples": "1",
+            "x-map-3d-detail-profile": "full"
+          }
+        }
+      ]
+    },
+    "native-detail-1": {
+      "file": "roof-z19-relief-30.png",
+      "size": [
+        256,
+        256
+      ],
+      "sha256": "35f62000ae2c0eb25276178ed611ab670e9a29113007ae7119eb83fc523552e5",
+      "provenance": "V17 native HTTP PNG · z19 · software Vulkan",
+      "panel_label": "Roof relief 30 cm",
+      "replacement": true,
+      "native_http_proof": {
+        "name": "roof-z19-relief-30",
+        "tile": [
+          19,
+          272967,
+          191164
+        ],
+        "params": {
+          "renderer": "raster",
+          "tilt": 45,
+          "quality": "high",
+          "geometry_relief_cm": 30,
+          "lighting": "bright"
+        },
+        "sha256": "35f62000ae2c0eb25276178ed611ab670e9a29113007ae7119eb83fc523552e5",
+        "headers": {
+          "x-map-3d-cache": "rendered",
+          "x-map-3d-terrain": "dem",
+          "x-map-3d-cloud-type": "auto",
+          "x-map-3d-terrain-surface": "dsm",
+          "x-map-3d-terrain-grounding": "approximate-dsm",
+          "x-map-3d-backend": "wgpu-vulkan-software",
+          "x-map-3d-material-profile": "photoscan-pbr",
+          "x-map-3d-aa-requested": "4",
+          "x-map-3d-aa-samples": "4",
+          "x-map-3d-detail-profile": "full",
+          "x-map-3d-geometry-relief": "synthetic-roof-only;requested-cm=30;source-faces=182;added-triangles=1456"
+        }
+      },
+      "baseline_native_http_proof": {
+        "name": "roof-z19-relief-0",
+        "tile": [
+          19,
+          272967,
+          191164
+        ],
+        "params": {
+          "renderer": "raster",
+          "tilt": 45,
+          "quality": "high",
+          "geometry_relief_cm": 0,
+          "lighting": "bright"
+        },
+        "sha256": "35f62000ae2c0eb25276178ed611ab670e9a29113007ae7119eb83fc523552e5",
+        "headers": {
+          "x-map-3d-cache": "rendered",
+          "x-map-3d-terrain": "dem",
+          "x-map-3d-cloud-type": "auto",
+          "x-map-3d-terrain-surface": "dsm",
+          "x-map-3d-terrain-grounding": "approximate-dsm",
+          "x-map-3d-backend": "wgpu-vulkan-software",
+          "x-map-3d-material-profile": "photoscan-pbr",
+          "x-map-3d-aa-requested": "4",
+          "x-map-3d-aa-samples": "4",
+          "x-map-3d-detail-profile": "full"
+        }
+      },
+      "byte_identical_to_baseline": true
+    }
+  },
+  "credits": [
+    "© OpenStreetMap contributors (ODbL 1.0); Geofabrik OSM extract",
+    "Produced using Copernicus WorldDEM-30 © DLR e.V. 2010–2014 and © Airbus Defence and Space GmbH 2014–2018 provided under COPERNICUS by the European Union and ESA; all rights reserved. The organisations in charge of the Copernicus programme by law or by delegation do not incur any liability for any use of the Copernicus WorldDEM-30.",
+    "IGN BD ORTHO / Géoplateforme (Licence Ouverte)",
+    "Poly Haven CC0 material/foliage derivatives; illustrative assets",
+    "Liquid Glass UI and RustMap Studio; original and source licenses retained"
+  ],
+  "output": {
+    "showcase.mp4": {
+      "bytes": 5345439,
+      "sha256": "df390614868494b2d4c7c603bbb81741b60732f8d6871f2fcc68ded5ef04d16d",
+      "derivative": "H.264 1080p CRF26 slow; no audio; same complete timeline"
+    },
+    "preview.gif": {
+      "bytes": 1782705,
+      "sha256": "db0ea1c4696f8a3c9beaabf65d5b6bfc8da85a1fe7a96799501a4d746563487e"
+    },
+    "poster.webp": {
+      "bytes": 164864,
+      "sha256": "915f8eeb4a463a1fea91acaaca80d1f427a770a69c9289de47c067fc6f842063"
+    }
+  },
+  "original_master": {
+    "bytes": 7569753,
+    "sha256": "c85e39d77c26601e9cda88608ad16c6ad8e5460aad637325375dbaddb996784d",
+    "note": "Full-quality original, not included in repository derivative bundle"
+  }
+}

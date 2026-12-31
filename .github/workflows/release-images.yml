@@ -2,6 +2,7 @@ name: Publish versioned RustMap Studio images
 on:
   release:
     types: [published]
+  workflow_dispatch:
 permissions:
   contents: read
 concurrency:
@@ -123,6 +124,8 @@ jobs:
           docker buildx create --name rustmap-release --driver docker-container --use
           docker buildx inspect --bootstrap
       - name: Build, smoke-test, then publish immutable version tags
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: python3 tools/release_docker.py publish
       - if: always()
         run: |

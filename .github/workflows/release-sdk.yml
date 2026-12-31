@@ -2,6 +2,7 @@ name: Publish versioned SDK release assets
 on:
   release:
     types: [published]
+  workflow_dispatch:
 permissions:
   contents: read
 concurrency:
@@ -22,6 +23,8 @@ jobs:
           persist-credentials: false
       - name: Verify canonical released main commit and synchronized package versions
         id: version
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           python3 - <<'PY'
           import os, tomllib
@@ -51,6 +54,11 @@ jobs:
       actions: read
       contents: write
     steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
       - name: Collect only verified artifacts from this exact release run
         env:
           GH_TOKEN: ${{ github.token }}
@@ -59,6 +67,14 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          python3 - <<'PY'
+          import os
+          from tools.release_docker import validate_ref, published_release
+          version,revision=validate_ref()
+          assert version=="v"+os.environ["VERSION"] and revision==os.environ["GITHUB_SHA"]
+          if published_release(version).get("immutable") is True:
+              raise SystemExit("Cannot attach assets after publication: repository enabled immutable releases. No policy change attempted.")
+          PY
           root="$RUNNER_TEMP/sdk-release"
           mkdir -p "$root"/{python,rust,linux,windows,upload}
           gh run download "$GITHUB_RUN_ID" --name python-sdk-internal --dir "$root/python"
