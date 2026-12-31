@@ -1401,7 +1401,12 @@ impl Scene {
     pub fn append_oblique_mesh(&self,tile:Tile,pad:f64,style:&Style,
         building_hint:bool,default_height_m:f64,order:u32,mesh:&mut super::oblique_raster::Mesh,
         stats:&mut super::oblique_scene::SceneStats)->Result<()> {
-        use super::{oblique_scene::{Role,SceneStyle},oblique_raster as r};
+        self.append_oblique_mesh_with_terrain(tile,pad,style,building_hint,default_height_m,order,mesh,stats,None)
+    }
+    pub fn append_oblique_mesh_with_terrain(&self,tile:Tile,pad:f64,style:&Style,
+        building_hint:bool,default_height_m:f64,order:u32,mesh:&mut super::oblique_raster::Mesh,
+        stats:&mut super::oblique_scene::SceneStats,terrain:Option<&super::oblique_terrain::TerrainGrid>)->Result<()> {
+        use super::{oblique_scene::{Role,SceneStyle},oblique_raster as r,scene_assets::{Placement,PlacementBudget,asset_pad}};
         let options=style.scene3d.as_ref().cloned().unwrap_or(SceneStyle{fallback_height_m:default_height_m,..Default::default()});
         options.validate()?;if options.role==Role::Omit{return Ok(())}
         let [a,b,c,d]=tile.padded_bounds(pad);
@@ -1420,7 +1425,11 @@ impl Scene {
         let m=r::metres_per_pixel(tile.z);let mut visible:Vec<_>=self.tree.locate_in_envelope_intersecting(&AABB::from_corners([a,b],[c,d])).filter(|item|item.visible_at(style,tile.z)).collect();
         anyhow::ensure!(visible.len()<=20_000,"3D source part budget; zoom in");
         visible.sort_unstable_by_key(|i|i.order);
+        let mut terrain_work=0u64;let mut asset_budget=PlacementBudget::default();
+        let ground=|p:[f64;2]|terrain.and_then(|dem|dem.sample(p[0],p[1]));
+        let ground_sampler=terrain.map(|_|&ground as &dyn Fn([f64;2])->Option<f64>);
         for item in visible {
+            let start=mesh.triangles().len();
             let paint=style.resolved_for_properties(&item.properties,tile.z);
             let is_building=options.role==Role::Building||(options.role==Role::Auto&&(item.building||building_hint));
             match &item.shape {
@@ -1432,6 +1441,7 @@ impl Scene {
                 Shape::Line(points) if paint.width>0.&&paint.stroke[3]>0.=>{
                     let color=options.color.unwrap_or_else(||rgb(paint.stroke));mesh.road(points,paint.width*m,color,order)?;stats.roads+=1;
                 },
+                Shape::Point(_) if options.assets.as_ref().is_some_and(|v|v.placement==Placement::Points)=>{},
                 Shape::Point(p) if options.role==Role::Tree||(options.role==Role::Auto&&feature_property(&item.properties,"natural").and_then(|v|v.as_str())==Some("tree"))=>{
                     let h=height(item,true,stats);let rad=h*0.24;let c=options.color.unwrap_or([83,125,70]);
                     let trunk=[[p[0]-h*0.05,p[1]-h*0.05],[p[0]+h*0.05,p[1]-h*0.05],[p[0]+h*0.05,p[1]+h*0.05],[p[0]-h*0.05,p[1]+h*0.05]];
@@ -1440,6 +1450,32 @@ impl Scene {
                         mesh.triangle([pa,pb,[p[0],p[1],h]],c,order,true)?;mesh.triangle([pb,pa,[p[0],p[1],h*0.31]],c,order,true)?;}
                     stats.trees+=1;
                 },_=>{}
+            }
+            if let Some(dem)=terrain{
+                if mesh.triangles().len()>start{
+                    match &item.shape{
+                        Shape::Polygon{..} if is_building=>{
+                            let anchor=[(item.bounds.lower()[0]+item.bounds.upper()[0])*0.5,(item.bounds.lower()[1]+item.bounds.upper()[1])*0.5];
+                            if !dem.ground_building(mesh,start,anchor)?{stats.terrain_skipped+=1}
+                        }
+                        Shape::Point(p)=>{if !dem.ground_rigid(mesh,start,*p)?{stats.terrain_skipped+=1}}
+                        _=>dem.drape(mesh,start,&mut terrain_work)?,
+                    }
+                }
+            }
+            // Instance geometry is rigidly placed at its own DEM pivot AFTER
+            // draping the source, so crowns/vehicles are never flattened twice.
+            if let Some(assets)=&options.assets {
+                match &item.shape {
+                    Shape::Polygon{rings,..} if !is_building&&assets.placement==Placement::Scatter=>{
+                        let [x0,y0]=item.bounds.lower();let [x1,y1]=item.bounds.upper();
+                        let tile_bounds=tile.padded_bounds(asset_pad(assets,tile.z,y0.abs().max(y1.abs())).min(pad));
+                        stats.asset_instances+=asset_budget.scatter_grounded(assets,rings,tile_bounds,[x0,y0,x1,y1],tile.z,order,options.color,mesh,ground_sampler)?;
+                    },
+                    Shape::Point(p) if assets.placement==Placement::Points=>{
+                        if asset_budget.point_grounded(assets,*p,tile.z,order,options.color,mesh,ground_sampler)?{stats.asset_instances+=1;}
+                    },_=>{}
+                }
             }
         }Ok(())
     }

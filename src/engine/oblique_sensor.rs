@@ -25,18 +25,18 @@ pub fn apply(source:&[u8],rect:TileRect,sensor:Sensor)->Result<Vec<u8>,Error>{
  let sum=weights[0]+2.*weights.iter().skip(1).sum::<f32>();for w in &mut weights{*w/=sum}
  let decode:[f32;256]=std::array::from_fn(|i|{let v=i as f32/255.;if v<=0.04045{v/12.92}else{((v+0.055)/1.055).powf(2.4)}});
  let encode:[f32;4097]=std::array::from_fn(|i|{let v=i as f32/4096.;if v<=0.0031308{12.92*v}else{1.055*v.powf(1./2.4)-0.055}});
- let mut linear=vec![[0f32;3];n*n];for(i,p)in source.chunks_exact(4).enumerate(){
+ let mut linear=vec![[0f32;4];n*n];for(i,p)in source.chunks_exact(4).enumerate(){
     let rgb=[p[0],p[1],p[2]].map(|v|decode[v as usize]);
-    linear[i]=if s.mode==2{[rgb[0]*0.2126+rgb[1]*0.7152+rgb[2]*0.0722;3]}else{rgb};
+    let rgb=if s.mode==2{[rgb[0]*0.2126+rgb[1]*0.7152+rgb[2]*0.0722;3]}else{rgb};let a=p[3] as f32/255.;linear[i]=[rgb[0]*a,rgb[1]*a,rgb[2]*a,a];
  }
- let mut tmp=vec![[0f32;3];n*n];
- for y in 0..n{for x in radius..n-radius{for c in 0..3{let i=y*n+x;let mut v=linear[i][c]*weights[0];for d in 1..=radius{v+=(linear[i-d][c]+linear[i+d][c])*weights[d]}tmp[i][c]=v;}}}
- let mut blurred=vec![[0f32;3];core*core];
- for y in 0..core{for x in 0..core{for c in 0..3{let i=(y+halo)*n+x+halo;let mut v=tmp[i][c]*weights[0];for d in 1..=radius{v+=(tmp[i-d*n][c]+tmp[i+d*n][c])*weights[d]}blurred[y*core+x][c]=v;}}}
+ let mut tmp=vec![[0f32;4];n*n];
+ for y in 0..n{for x in radius..n-radius{for c in 0..4{let i=y*n+x;let mut v=linear[i][c]*weights[0];for d in 1..=radius{v+=(linear[i-d][c]+linear[i+d][c])*weights[d]}tmp[i][c]=v;}}}
+ let mut blurred=vec![[0f32;4];core*core];
+ for y in 0..core{for x in 0..core{for c in 0..4{let i=(y+halo)*n+x+halo;let mut v=tmp[i][c]*weights[0];for d in 1..=radius{v+=(tmp[i-d*n][c]+tmp[i+d*n][c])*weights[d]}blurred[y*core+x][c]=v;}}}
  let g=s.footprint(rect.z);let mut out=vec![255u8;core*core*4];let [ox,oy]=[rect.x as i64*256,rect.y as i64*256];let haze=s.haze as f32/100.;
  for by in (0..core).step_by(g){for bx in (0..core).step_by(g){
-  let mut mean=[0.;3];for y in by..by+g{for x in bx..bx+g{for c in 0..3{mean[c]+=blurred[y*core+x][c]}}}
-  for c in 0..3{let v=mean[c]/(g*g) as f32;let v=v*(1.-haze)+[0.68,0.73,0.80][if s.mode==2{1}else{c}]*haze;
+  let mut mean=[0.;4];for y in by..by+g{for x in bx..bx+g{for c in 0..4{mean[c]+=blurred[y*core+x][c]}}}
+  for c in 0..3{let v=if mean[3]>1e-8{mean[c]/mean[3]}else{0.};let v=v*(1.-haze)+[0.68,0.73,0.80][if s.mode==2{1}else{c}]*haze;
    let encoded=encode[(v.clamp(0.,1.)*4096.).round() as usize];
    let channel=if s.mode==2{0}else{c as u8};let gx=(ox+bx as i64)/g as i64;let gy=(oy+by as i64)/g as i64;
    let rand=random(gx,gy,rect.z,channel);
@@ -48,11 +48,17 @@ pub fn apply(source:&[u8],rect:TileRect,sensor:Sensor)->Result<Vec<u8>,Error>{
    if s.mode==3{mean[c]=(mean[c]/36.42857).round()*36.42857;}
 
   }
-  for y in by..by+g{for x in bx..bx+g{let i=(y*core+x)*4;for c in 0..3{out[i+c]=mean[c] as u8}}}
+  for y in by..by+g{for x in bx..bx+g{let i=(y*core+x)*4;let a=source[((y+halo)*n+x+halo)*4+3];out[i+3]=a;for c in 0..3{out[i+c]=if a==0{0}else{mean[c] as u8}}}}
  }}
  Ok(out)
 }
 #[cfg(test)]mod tests{use super::*;
+ #[test]fn nodata_stays_transparent_with_psf(){
+ let rect=TileRect::new(16,123,456,1).unwrap().with_halo(32).unwrap();
+ let n=rect.size();let mut src=vec![0;n*n*4];for y in 0..n{for x in 0..n/2{let i=(y*n+x)*4;src[i..i+4].copy_from_slice(&[200,140,80,255]);}}
+ let dst=apply(&src,rect,Sensor{mode:1,blur:8,..Default::default()}).unwrap();
+ assert!(dst.chunks_exact(4).enumerate().all(|(i,p)|if i%256>=128{p==[0,0,0,0]}else{p[3]==255&&p[0]>160}));
+ }
  #[test]fn seam_identical_and_gray(){
  let s=Sensor{mode:2,gsd_cm:1000,blur:8,..Default::default()};
  let make=|rect:TileRect|{let n=rect.size();let [ox,oy]=rect.origin();let mut src=vec![255;n*n*4];for y in 0..n{for x in 0..n{let i=(y*n+x)*4;src[i]=(ox+x as i64).rem_euclid(251) as u8;src[i+1]=(oy+y as i64).rem_euclid(243) as u8;src[i+2]=92}}apply(&src,rect,s).unwrap()};

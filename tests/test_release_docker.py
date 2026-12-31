@@ -53,6 +53,9 @@ class ReleaseTests(unittest.TestCase):
         self.assertFalse(rel.allowed_path("web/unreviewed.txt",False))
         self.assertTrue(rel.allowed_path(rel.REVIEWED_EXACT_SHADER,False))
         self.assertFalse(rel.allowed_path("src/private/unreviewed.wgsl",False))
+        self.assertEqual(len(rel.REVIEWED_PBR_MAPS),9)
+        for path in rel.REVIEWED_PBR_MAPS:self.assertTrue(rel.allowed_path(path,False),path)
+        self.assertFalse(rel.allowed_path("src/engine/material_assets/unknown.jpg",False))
         root=Path(__file__).resolve().parents[1]
         self.assertEqual((root/"web/src/vendor/liquid-glass/LICENSE").read_bytes(),
                          (root/"web/public/third-party/liquid-glass-LICENSE.txt").read_bytes())

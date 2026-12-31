@@ -109,7 +109,7 @@ fn local_path(root: &Path, path: &Path, window_enabled: bool) -> anyhow::Result<
     anyhow::ensure!(physical_tiff(&magic),"DEM must be a physical GeoTIFF");
     Ok(canonical)
 }
-pub fn router() -> anyhow::Result<Router> {
+fn registry_sources() -> anyhow::Result<Vec<Dem>> {
     let mut list = Vec::new();
     if let Some(registry) = std::env::var_os("MAP_DEM_CONFIG") {
         let path = PathBuf::from(registry).canonicalize()?;
@@ -136,8 +136,9 @@ pub fn router() -> anyhow::Result<Router> {
             dem.path = local_path(parent, &dem.path, dem.units.as_deref()==Some("metres"))?;
         }
     }
-    Ok(router_with(list))
+    Ok(list)
 }
+pub fn router() -> anyhow::Result<Router> { Ok(router_with(registry_sources()?)) }
 fn router_with(list: Vec<Dem>) -> Router {
     let state = Arc::new(Terrain {
         sources: list.into_iter().map(|d| (d.id.clone(), d)).collect(),
@@ -551,6 +552,152 @@ async fn metric_window(dem:&Dem,meta:&Value,bounds:[f64;4],res:f64,dir:&Path)->R
     }
     Ok((w,h))
 }
+
+/// A selected existing DEM, not a path supplied to GDAL by the browser.
+/// Source revision participates in the separate 3D PNG cache key.
+#[derive(Clone)]
+pub(super) struct ObliqueDem {
+    source: Dem,
+    pub identity: [u8;32],
+    project_asset: bool,
+}
+#[derive(Clone,Copy,Debug)]
+pub(super) struct ObliqueDemProfile {
+    pub(super) reference_m:f64,
+    min_m:f64,
+    max_m:f64,
+    pub max_relative_projected_m:f64,
+    pub max_structure_projected_m:f64,
+}
+fn dem_identity(dem:&Dem)->anyhow::Result<[u8;32]> {
+    use sha2::{Digest,Sha256};
+    let meta=std::fs::symlink_metadata(&dem.path)?;
+    anyhow::ensure!(meta.is_file()&&!meta.file_type().is_symlink(),"DEM source changed");
+    let mut h=Sha256::new();
+    h.update(b"oblique-physical-dem-source-v1");
+    h.update(dem.id.as_bytes());
+    h.update(dem.path.to_string_lossy().as_bytes());
+    h.update(dem.target_epsg.to_le_bytes());h.update(meta.len().to_le_bytes());
+    h.update(format!("{:?}",meta.modified()?).as_bytes());
+    #[cfg(unix)] {use std::os::unix::fs::MetadataExt;h.update(meta.dev().to_le_bytes());h.update(meta.ino().to_le_bytes());h.update(meta.ctime().to_le_bytes());h.update(meta.ctime_nsec().to_le_bytes());}
+    Ok(h.finalize().into())
+}
+impl ObliqueDem {
+    pub fn unchanged(&self)->bool {dem_identity(&self.source).ok()==Some(self.identity)}
+}
+/// Auto uses a single project DEM first; if there is no project DEM, a
+/// single validated operator DEM registry source. Multiple
+/// sources are never guessed. Explicit IDs are resolved in their own scope.
+pub(super) fn select_oblique_dem(project:Option<&str>,requested:Option<&str>)->anyhow::Result<Option<ObliqueDem>>{
+    let choice=requested.unwrap_or("auto");
+    if choice=="off"{return Ok(None)}
+    anyhow::ensure!(choice.len()<=256,"invalid 3D DEM selector");
+    if choice.starts_with("project:")||choice=="auto"&&project.is_some(){
+        if let Some(key)=project{
+            let store=map_tile_render_gpu::project::ProjectStore::from_env()?;
+            let candidates=store.dem_asset_ids(key)?;
+            let selected=if let Some(asset)=choice.strip_prefix("project:"){
+                anyhow::ensure!(candidates.iter().any(|a|a==asset),"unknown project DEM");Some(asset.to_owned())
+            }else if candidates.len()==1{Some(candidates[0].clone())}else{None};
+            if let Some(asset)=selected{
+                let path=store.resolve_dem_asset(key,&asset)?;
+                let source=Dem{id:asset,title:"Project elevation".into(),path,target_epsg:0,units:Some("metres".into())};
+                return Ok(Some(ObliqueDem{identity:dem_identity(&source)?,source,project_asset:true}));
+            }
+            if !candidates.is_empty(){return Ok(None)}
+        }else{anyhow::bail!("project DEM requires a project")}
+    }
+    let candidates:Vec<_>=registry_sources()?.into_iter().filter(|d|d.units.as_deref().is_none_or(|u|u=="metres")).collect();
+    let source=if choice=="auto"{if candidates.len()==1{candidates.into_iter().next()}else{None}}
+        else if let Some(id)=choice.strip_prefix("registry:"){
+            anyhow::ensure!(safe_id(id),"invalid DEM identifier");
+            Some(candidates.into_iter().find(|d|d.id==id).ok_or_else(||anyhow::anyhow!("unknown registered DEM"))?)
+        }else{anyhow::bail!("invalid 3D DEM selector")};
+    source.map(|source|Ok(ObliqueDem{identity:dem_identity(&source)?,source,project_asset:false})).transpose()
+}
+pub(super) async fn oblique_dem_profile(dem:&ObliqueDem)->Result<ObliqueDemProfile>{
+    static PROFILES:std::sync::OnceLock<std::sync::Mutex<HashMap<[u8;32],ObliqueDemProfile>>>=std::sync::OnceLock::new();
+    if !dem.unchanged(){return Err(bad("3D DEM changed"))}
+    let profiles=PROFILES.get_or_init(||std::sync::Mutex::new(HashMap::new()));
+    if let Some(v)=profiles.lock().map_err(|_|failed())?.get(&dem.identity).copied(){return Ok(v)}
+    let _permit=terrain_permit()?;
+    let profile=tokio::time::timeout(TIME_LIMIT,async{
+        let meta=info(&dem.source.path).await?;
+        let (w,h)=(meta["size"][0].as_u64().unwrap_or(0),meta["size"][1].as_u64().unwrap_or(0));
+        if dem.project_asset{project_dem_metadata(&meta)?;}else{
+            // The common source validator also enforces a safe internal
+            // overview pyramid for large registered DEMs. 3D itself samples
+            // EPSG:3857 and therefore never treats this UTM as the output CRS.
+            let epsg=dem.source.target_epsg;
+            let center=-183.0+f64::from(epsg%100)*6.;
+            let lat=if epsg<32700{1.}else{-1.};
+            validate_window_source(&meta,epsg,[center-0.01,lat-0.01,center+0.01,lat+0.01])?;
+        }
+        let coords=meta["wgs84Extent"]["coordinates"][0].as_array().ok_or_else(||bad("DEM geographic extent missing"))?;
+        let mut max_lat:f64=0.;
+        for p in coords{let v=p[1].as_f64().filter(|v|v.is_finite()&&v.abs()<=90.).ok_or_else(||bad("invalid DEM geographic extent"))?;max_lat=max_lat.max(v.abs());}
+        // Compute exact physical extrema for bounded small assets once. Large
+        // sources use a conservative terrestrial range; no expensive whole
+        // raster scan and no trust in possibly stale metadata statistics.
+        let (min_m,max_m)=if w.checked_mul(h).is_some_and(|n|n<=MAX_CELLS as u64){
+            let out=command("gdalinfo",&["-json".into(),"-nomd".into(),"-noct".into(),"-norat".into(),"-nogcp".into(),"-mm".into(),"-if".into(),"GTiff".into(),string_path(&dem.source.path)?]).await?;
+            let v:Value=serde_json::from_slice(&out).map_err(|_|failed())?;
+            let band=&v["bands"][0];
+            let min=band["computedMin"].as_f64().filter(|v|(-12000.0..=10000.).contains(v)).ok_or_else(||bad("DEM has no valid bounded minimum"))?;
+            let max=band["computedMax"].as_f64().filter(|v|(*v>=min)&&(-12000.0..=10000.).contains(v)).ok_or_else(||bad("DEM has no valid bounded maximum"))?;
+            (min,max)
+        }else{(-12000.,10000.)};
+        // A single, source-wide vertical datum keeps tile seams aligned. Only
+        // a constant vertical origin is translated; relief is not fabricated.
+        let reference_m=(min_m+max_m)*0.5;
+        let latitude=max_lat.min(85.0511287798066).to_radians();
+        let max_relative_projected_m=((max_m-min_m)*0.5+0.02)/latitude.cos();
+        Ok::<_,TerrainError>(ObliqueDemProfile{reference_m,min_m,max_m,max_relative_projected_m,max_structure_projected_m:300./latitude.cos()})
+    }).await.map_err(|_|TerrainError(StatusCode::GATEWAY_TIMEOUT,"3D DEM profiling timed out"))??;
+    if !dem.unchanged(){return Err(bad("3D DEM changed during profiling"))}
+    let mut cache=profiles.lock().map_err(|_|failed())?;if cache.len()>=16{cache.clear()}cache.insert(dem.identity,profile);
+    Ok(profile)
+}
+/// Fixed global metre grid at this zoom and DEM displacement budget. Bounds
+/// are XYZ-derived, not client path/window commands. Adjacent independent
+/// tiles use the same nodes, physical data and facet diagonal.
+pub(super) async fn oblique_dem_grid(dem:&ObliqueDem,profile:ObliqueDemProfile,tile:map_tile_render_gpu::tile::Tile,pad_px:f64)->Result<map_tile_render_gpu::engine::oblique_terrain::TerrainGrid>{
+    use map_tile_render_gpu::engine::{oblique_raster as r,oblique_terrain::TerrainGrid};
+    let _permit=terrain_permit()?;
+    let grid=tokio::time::timeout(TIME_LIMIT,async{
+        let m=r::metres_per_pixel(tile.z);let mut step=m*8.;
+        while (512.+2.*pad_px)*m/step+3.>128.{step*=2.;}
+        let [a,b,c,d]=tile.padded_bounds(pad_px);
+        let snap=|v:f64,up:bool|{let v=(v+r::WORLD)/step;if up{v.ceil()}else{v.floor()}};
+        let x0=snap(a,false);let y0=snap(b,false);let x1=snap(c,true);let y1=snap(d,true);
+        let w=(x1-x0)as usize+1;let h=(y1-y0)as usize+1;
+        if !(2..=160).contains(&w)||!(2..=160).contains(&h){return Err(bad("3D DEM sample grid exceeds working size"))}
+        let xmin=-r::WORLD+x0*step;let ymin=-r::WORLD+y0*step;let xmax=-r::WORLD+x1*step;let ymax=-r::WORLD+y1*step;
+        let dir=tempfile::tempdir().map_err(|_|failed())?;let warped=dir.path().join("dem.tif");
+        // Cell centres coincide with global grid vertices (half-cell expanded
+        // output extent). Fixed TS bounds decoding; output cells <=25,600.
+        let mut args=vec!["-q".into(),"-of".into(),"GTiff".into(),"-if".into(),"GTiff".into(),"-t_srs".into(),"EPSG:3857".into(),"-novshift".into(),"-te".into()];
+        args.extend([xmin-step*0.5,ymin-step*0.5,xmax+step*0.5,ymax+step*0.5].into_iter().map(|v|v.to_string()));
+        args.extend(["-ts".into(),w.to_string(),h.to_string(),"-r".into(),"bilinear".into(),"-ovr".into(),"AUTO".into(),"-wm".into(),"64".into(),"-dstnodata".into(),NODATA.to_string(),"-ot".into(),"Float32".into(),string_path(&dem.source.path)?,string_path(&warped)?]);
+        command("gdalwarp",&args).await?;
+        let meta=info(&warped).await?;
+        let gt:[f64;6]=serde_json::from_value(meta["geoTransform"].clone()).map_err(|_|failed())?;
+        if meta["size"][0].as_u64()!=Some(w as u64)||meta["size"][1].as_u64()!=Some(h as u64)||meta["bands"][0]["noDataValue"].as_f64()!=Some(NODATA)
+            ||(gt[1]-step).abs()>step*1e-8||(gt[5]+step).abs()>step*1e-8||(gt[0]-(xmin-step*0.5)).abs()>step*1e-6||(gt[3]-(ymax+step*0.5)).abs()>step*1e-6||gt[2]!=0.||gt[4]!=0.{return Err(bad("GDAL changed 3D DEM sample lattice"))}
+        let samples=read_binary_samples(&warped,dir.path(),w,h).await?;
+        let source:Vec<_>=samples.values().collect();
+        let mut values=Vec::with_capacity(w*h);
+        for y in (0..h).rev(){for z in &source[y*w..(y+1)*w]{
+            if *z==NODATA||z.is_nan(){values.push(None)}
+            else if !z.is_finite()||*z<profile.min_m-0.02||*z>profile.max_m+0.02||!(-12000.0..=10000.).contains(z){return Err(bad("3D DEM sample outside measured/terrestrial elevation range"))}
+            else{values.push(Some(*z))}
+        }}
+        TerrainGrid::from_meters([xmin,ymin],step,w,h,values,profile.reference_m).map_err(|_|bad("invalid 3D DEM sample lattice"))
+    }).await.map_err(|_|TerrainError(StatusCode::GATEWAY_TIMEOUT,"3D DEM sampling timed out"))??;
+    if !dem.unchanged(){return Err(bad("3D DEM changed during sampling"))}
+    Ok(grid)
+}
+
 fn terrain_permit() -> Result<tokio::sync::SemaphorePermit<'static>> {
     PROCESSOR.try_acquire().map_err(|_| {
         TerrainError(StatusCode::TOO_MANY_REQUESTS, "terrain processor busy")

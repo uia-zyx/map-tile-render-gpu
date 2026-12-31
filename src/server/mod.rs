@@ -1183,6 +1183,7 @@ pub(crate) async fn run() -> Result<()> {
         .route("/mvt-composite/{z}/{x}/{y}", get(mvt::aggregate))
         .route("/tiles3d/capabilities", get(oblique::capabilities))
         .route("/tiles3d/{z}/{x}/{y}", get(oblique::tile))
+        .route("/scene3d/{z}/{x}/{y}/{file}", get(oblique::live))
         .route("/metatiles/capabilities", get(metatile::capabilities))
         .route("/metatiles/{z}/{x}/{y}", get(metatile::render))
         .route(

@@ -51,6 +51,11 @@ IMPORT_PATHS = tuple("examples/" + name for name in (
     "tests/test_import_auto.py",
 ))
 REVIEWED_EXACT_SHADER = "src/engine/oblique_pbr.wgsl"
+REVIEWED_PBR_MAPS = {
+    f"src/engine/material_assets/{material}-{channel}" for material in
+    ("aerial_grass_rock", "forest_ground_04", "roof_tiles") for channel in
+    ("diff.jpg", "normal.png", "rough.png")
+}
 REVIEWED_VENDOR_NOTICES = {"web/src/vendor/liquid-glass/LICENSE", "web/public/third-party/liquid-glass-LICENSE.txt"}
 SOURCE_SUFFIXES = {".rs", ".cu", ".py", ".ts", ".tsx", ".css", ".html",
                    ".json", ".svg", ".md"}
@@ -164,7 +169,7 @@ def allowed_path(name: str, importer: bool) -> bool:
             or any(p.startswith(".") for p in path.parts if p != ".gitignore")):
         return False
     if name.startswith(("src/", "web/", "examples/presets/")):
-        return name in REVIEWED_VENDOR_NOTICES or name == REVIEWED_EXACT_SHADER or path.suffix.lower() in SOURCE_SUFFIXES or path.name == ".gitignore"
+        return name in REVIEWED_VENDOR_NOTICES or name == REVIEWED_EXACT_SHADER or name in REVIEWED_PBR_MAPS or path.suffix.lower() in SOURCE_SUFFIXES or path.name == ".gitignore"
     return False
 
 

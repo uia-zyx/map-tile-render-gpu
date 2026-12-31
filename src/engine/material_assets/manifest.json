@@ -1,0 +1,131 @@
+{
+  "provenance": "Downloaded original 1K JPG files through Poly Haven official files API, MD5/size verified; local 256x256 runtime derivatives resized from those exact files. Diffuse JPEG quality 88, normal and roughness lossless PNG derivatives. Size/scale are stylized projected metres, not measured geographic imagery.",
+  "textures": [
+    {
+      "asset": "aerial_grass_rock",
+      "role": "grass",
+      "license": "CC0-1.0",
+      "source_page": "https://polyhaven.com/a/aerial_grass_rock",
+      "license_page": "https://polyhaven.com/license",
+      "projected_repeat_m": 16,
+      "linear_diffuse_mean": [
+        0.16967470014961306,
+        0.12165190251182059,
+        0.025994863561690368
+      ],
+      "maps": {
+        "diff": {
+          "size": 666655,
+          "md5": "e920ce36afd0abff000b8366d3d768d3",
+          "url": "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/aerial_grass_rock/aerial_grass_rock_diff_1k.jpg",
+          "sha256": "57b8041bfe0d0f01430e4dbaad45e7ddddf0a9fc97317f90dbc51f7b0d9e1b5d",
+          "derivative": "aerial_grass_rock-diff.jpg",
+          "derivative_sha256": "0596de46a2fb2b7ad00ce67f0e8aa40765f86188b235fd417692c24750954e9c",
+          "derivative_bytes": 24285
+        },
+        "normal": {
+          "size": 904956,
+          "md5": "c8aa4c4f09b113cc7edef89ddeaccad9",
+          "url": "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/aerial_grass_rock/aerial_grass_rock_nor_gl_1k.jpg",
+          "sha256": "1aa3e23bff453f152e089b9f83aa36b4901651e019f7e2ca01d5331a9bbbda78",
+          "derivative": "aerial_grass_rock-normal.png",
+          "derivative_sha256": "7621180a96f71493420e3e26377ab2b204ff2e8d0403407828b5e85f99b9491a",
+          "derivative_bytes": 125019
+        },
+        "rough": {
+          "size": 362214,
+          "md5": "f78c5cdc565f990299ae7c5a81f68cf7",
+          "url": "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/aerial_grass_rock/aerial_grass_rock_rough_1k.jpg",
+          "sha256": "b9f3f76aba74007f708333c0dbe73c52eb83ea0c4187a13e2e994f888a25114a",
+          "derivative": "aerial_grass_rock-rough.png",
+          "derivative_sha256": "991afa52af0726cc549082260c78f6eec1eda939a46dc5d5992ff3a4e998b9ee",
+          "derivative_bytes": 35806
+        }
+      }
+    },
+    {
+      "asset": "forest_ground_04",
+      "role": "ground",
+      "license": "CC0-1.0",
+      "source_page": "https://polyhaven.com/a/forest_ground_04",
+      "license_page": "https://polyhaven.com/license",
+      "projected_repeat_m": 8,
+      "linear_diffuse_mean": [
+        0.1478530565368231,
+        0.10457586142430926,
+        0.05975306852385896
+      ],
+      "maps": {
+        "diff": {
+          "url": "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/forest_ground_04/forest_ground_04_diff_1k.jpg",
+          "size": 1113899,
+          "md5": "6ad9df4d731a238299806f739a26af83",
+          "sha256": "50a4dda30875020c64385261aa7e00e2155b592302fa6794165f58fae73cbd2c",
+          "derivative": "forest_ground_04-diff.jpg",
+          "derivative_sha256": "4a8f47969535bbcfc6856a6e78a37d0011d0a7364b8419c86c287898898e3c66",
+          "derivative_bytes": 24826
+        },
+        "normal": {
+          "url": "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/forest_ground_04/forest_ground_04_nor_gl_1k.jpg",
+          "size": 1326812,
+          "md5": "a010a0802c2d9a930c6f00d3b1f196d2",
+          "sha256": "9c3a0200e02ce40edffbbf9f5f623ef08ea9b1b7812b556182ec978f88887151",
+          "derivative": "forest_ground_04-normal.png",
+          "derivative_sha256": "d8f99b00f8f41e701e1b26a242824da485cb98e120f8eb07a990cab0255976e7",
+          "derivative_bytes": 140830
+        },
+        "rough": {
+          "url": "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/forest_ground_04/forest_ground_04_rough_1k.jpg",
+          "size": 627507,
+          "md5": "b5c7ba5c16f00261e9a765d52cf7e0ac",
+          "sha256": "89d4d50395eb92824a64132c4bc8a5a09009071e0b325ab66dc3104c7a3090ed",
+          "derivative": "forest_ground_04-rough.png",
+          "derivative_sha256": "a1dfec1837d76d9b421cf713f95e2016f5de34069d6be1351917fd6e6b2e81eb",
+          "derivative_bytes": 34628
+        }
+      }
+    },
+    {
+      "asset": "roof_tiles",
+      "role": "roof",
+      "license": "CC0-1.0",
+      "source_page": "https://polyhaven.com/a/roof_tiles",
+      "license_page": "https://polyhaven.com/license",
+      "projected_repeat_m": 4,
+      "linear_diffuse_mean": [
+        0.43330565630846574,
+        0.2779215737402181,
+        0.15936791081727464
+      ],
+      "maps": {
+        "diff": {
+          "url": "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/roof_tiles/roof_tiles_diff_1k.jpg",
+          "md5": "525e8cac13027e36f47844f3240fdde8",
+          "size": 1105673,
+          "sha256": "1b30c1f0a9d3f761afb1354d95b36990fc670fac5f811889af8cb2ab682c8e66",
+          "derivative": "roof_tiles-diff.jpg",
+          "derivative_sha256": "dd509ef444f95a3199bc6e55c6c02950253621fdfe08854f34b1b5741bbc62a8",
+          "derivative_bytes": 34095
+        },
+        "normal": {
+          "url": "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/roof_tiles/roof_tiles_nor_gl_1k.jpg",
+          "md5": "4123966e766370bd7d4b107c97a2ed97",
+          "size": 883229,
+          "sha256": "1eb4e911e3d1b38c7c3b06bdecb6fde5f9646dca5498caf67ffa651cb6cb8d8c",
+          "derivative": "roof_tiles-normal.png",
+          "derivative_sha256": "e544e20ff771d4fec2a0f6d0925b67b5f20de337a213c16da1cc06a581ae6da4",
+          "derivative_bytes": 101250
+        },
+        "rough": {
+          "url": "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/roof_tiles/roof_tiles_rough_1k.jpg",
+          "md5": "e51bb9f619ec07ea6a38b2daab56cbb8",
+          "size": 919232,
+          "sha256": "b4e832d544fb663728128fe178919d1c9be4d937236d8e8d3f7669a8b896e86c",
+          "derivative": "roof_tiles-rough.png",
+          "derivative_sha256": "0903a7a4adde9334c5ed5b9673770a80fca1b5200108b24e4ea6bac0a4e9654b",
+          "derivative_bytes": 45494
+        }
+      }
+    }
+  ]
+}
