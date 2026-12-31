@@ -19,8 +19,11 @@ pub struct SceneStyle {
     /// Saved procedural GPU PBR surface; CPU reference ignores it.
     #[serde(skip_serializing_if="Option::is_none")]
     pub material: Option<super::oblique_pbr::PbrMaterial>,
+    /// Authored illustrative asset placement; absent leaves existing geometry unchanged.
+    #[serde(skip_serializing_if="Option::is_none")]
+    pub assets: Option<super::scene_assets::AssetPlacement>,
 }
-impl Default for SceneStyle { fn default()->Self { Self{role:Role::Auto,height_field:"height".into(),levels_field:"building:levels".into(),level_height_m:3.2,fixed_height_m:None,fallback_height_m:10.,color:None,material:None} } }
+impl Default for SceneStyle { fn default()->Self { Self{role:Role::Auto,height_field:"height".into(),levels_field:"building:levels".into(),level_height_m:3.2,fixed_height_m:None,fallback_height_m:10.,color:None,material:None,assets:None} } }
 impl SceneStyle {
  pub fn validate(&self)->anyhow::Result<()> {
   let field=|s:&str|!s.is_empty()&&s.len()<=128&&s.chars().all(|c|c.is_alphanumeric()||matches!(c,'_'|':'|'.'|'-'));
@@ -28,11 +31,12 @@ impl SceneStyle {
   let height=|n:f64|n.is_finite()&&(0.5..=super::oblique_raster::MAX_HEIGHT_M).contains(&n);
   anyhow::ensure!(height(self.fallback_height_m)&&self.fixed_height_m.is_none_or(height)&&self.level_height_m.is_finite()&&(1.0..=8.0).contains(&self.level_height_m),"invalid bounded 3D height");
   if let Some(material)=self.material {material.validate()?;anyhow::ensure!(material.displacement_m==0.,"saved 3D tile sources are not yet tessellated DEM surfaces; vertex displacement is available through the native mesh API only");}
+  if let Some(assets)=&self.assets{assets.validate()?;}
   Ok(())
  }
 }
 #[derive(Default,Debug,Serialize)]
-pub struct SceneStats { pub supplied_height:usize, pub inferred_levels:usize,pub estimated_height:usize,pub height_capped:usize,pub buildings:usize,pub trees:usize,pub surfaces:usize,pub roads:usize }
+pub struct SceneStats { pub supplied_height:usize, pub inferred_levels:usize,pub estimated_height:usize,pub height_capped:usize,pub buildings:usize,pub trees:usize,pub surfaces:usize,pub roads:usize,pub asset_instances:usize }
 
 #[cfg(test)]
 mod tests {

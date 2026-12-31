@@ -1401,7 +1401,7 @@ impl Scene {
     pub fn append_oblique_mesh(&self,tile:Tile,pad:f64,style:&Style,
         building_hint:bool,default_height_m:f64,order:u32,mesh:&mut super::oblique_raster::Mesh,
         stats:&mut super::oblique_scene::SceneStats)->Result<()> {
-        use super::{oblique_scene::{Role,SceneStyle},oblique_raster as r};
+        use super::{oblique_scene::{Role,SceneStyle},oblique_raster as r,scene_assets::{Placement,PlacementBudget,asset_pad}};
         let options=style.scene3d.as_ref().cloned().unwrap_or(SceneStyle{fallback_height_m:default_height_m,..Default::default()});
         options.validate()?;if options.role==Role::Omit{return Ok(())}
         let [a,b,c,d]=tile.padded_bounds(pad);
@@ -1420,6 +1420,7 @@ impl Scene {
         let m=r::metres_per_pixel(tile.z);let mut visible:Vec<_>=self.tree.locate_in_envelope_intersecting(&AABB::from_corners([a,b],[c,d])).filter(|item|item.visible_at(style,tile.z)).collect();
         anyhow::ensure!(visible.len()<=20_000,"3D source part budget; zoom in");
         visible.sort_unstable_by_key(|i|i.order);
+        let mut asset_budget=PlacementBudget::default();
         for item in visible {
             let paint=style.resolved_for_properties(&item.properties,tile.z);
             let is_building=options.role==Role::Building||(options.role==Role::Auto&&(item.building||building_hint));
@@ -1428,9 +1429,17 @@ impl Scene {
                     let color=options.color.unwrap_or_else(||rgb(paint.fill));
                     if is_building {mesh.prism(tri,rings,height(item,false,stats),color,order)?;stats.buildings+=1;}
                     else {for p in tri.chunks_exact(3){mesh.triangle([[p[0][0],p[0][1],0.],[p[1][0],p[1][1],0.],[p[2][0],p[2][1],0.]],color,order,false)?;}stats.surfaces+=1;}
+                    if !is_building {if let Some(assets)=options.assets.as_ref().filter(|v|v.placement==Placement::Scatter){
+                        let [x0,y0]=item.bounds.lower();let [x1,y1]=item.bounds.upper();
+                        let tile_bounds=tile.padded_bounds(asset_pad(assets,tile.z,y0.abs().max(y1.abs())).min(pad));
+                        stats.asset_instances+=asset_budget.scatter(assets,rings,tile_bounds,[x0,y0,x1,y1],tile.z,order,options.color,mesh)?;
+                    }}
                 },
                 Shape::Line(points) if paint.width>0.&&paint.stroke[3]>0.=>{
                     let color=options.color.unwrap_or_else(||rgb(paint.stroke));mesh.road(points,paint.width*m,color,order)?;stats.roads+=1;
+                },
+                Shape::Point(p) if options.assets.as_ref().is_some_and(|v|v.placement==Placement::Points)=>{
+                    if asset_budget.point(options.assets.as_ref().unwrap(),*p,tile.z,order,options.color,mesh)?{stats.asset_instances+=1;}
                 },
                 Shape::Point(p) if options.role==Role::Tree||(options.role==Role::Auto&&feature_property(&item.properties,"natural").and_then(|v|v.as_str())==Some("tree"))=>{
                     let h=height(item,true,stats);let rad=h*0.24;let c=options.color.unwrap_or([83,125,70]);
