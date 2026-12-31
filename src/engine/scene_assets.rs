@@ -74,11 +74,14 @@ impl PlacementBudget{
    self.point_grounded(opts,p,z,order,tint,mesh,None)
  }
  pub fn point_grounded(&mut self,opts:&AssetPlacement,p:[f64;2],z:u8,order:u32,tint:Option<[u8;3]>,mesh:&mut Mesh,ground:Option<&dyn Fn([f64;2])->Option<f64>>)->anyhow::Result<bool>{
+   self.point_grounded_heading(opts,p,z,order,tint,mesh,ground,None)
+ }
+ pub fn point_grounded_heading(&mut self,opts:&AssetPlacement,p:[f64;2],z:u8,order:u32,tint:Option<[u8;3]>,mesh:&mut Mesh,ground:Option<&dyn Fn([f64;2])->Option<f64>>,heading:Option<f64>)->anyhow::Result<bool>{
    if z<opts.min_zoom{return Ok(false)}
    let elevation=match ground{Some(sample)=>match sample(p).filter(|e|e.is_finite()){Some(e)=>e,None=>return Ok(false)},None=>0.};
    let hash=cell_hash((p[0]*100.).round() as i64,(p[1]*100.).round() as i64,opts.seed);
    self.instances+=1;anyhow::ensure!(self.instances<=MAX_INSTANCES,"3D model instance budget; zoom in");
-   emit(opts,p,z,order,hash,tint,mesh,false,elevation,ground.is_some())?;Ok(true)
+   emit(opts,p,z,order,hash,tint,mesh,false,elevation,ground.is_some(),heading)?;Ok(true)
  }
  pub fn scatter(&mut self,opts:&AssetPlacement,rings:&[Vec<[f64;2]>],bbox:[f64;4],source_bounds:[f64;4],z:u8,order:u32,tint:Option<[u8;3]>,mesh:&mut Mesh)->anyhow::Result<usize>{
   self.scatter_grounded(opts,rings,bbox,source_bounds,z,order,tint,mesh,None)
@@ -101,15 +104,17 @@ impl PlacementBudget{
    if p[0]<minx||p[0]>maxx||p[1]<miny||p[1]>maxy||!inside_polygon(p,rings)||!self.seen.insert((x,y)){continue}
    let elevation=match ground{Some(sample)=>match sample(p).filter(|e|e.is_finite()){Some(e)=>e,None=>continue},None=>0.};
    self.instances+=1;anyhow::ensure!(self.instances<=MAX_INSTANCES,"3D vegetation instance budget; zoom in");
-   emit(opts,p,z,order,hash,tint,mesh,true,elevation,ground.is_some())?;count+=1;
+   emit(opts,p,z,order,hash,tint,mesh,true,elevation,ground.is_some(),None)?;count+=1;
   }}Ok(count)
  }
 }
-fn emit(opts:&AssetPlacement,p:[f64;2],z:u8,order:u32,hash:u64,tint:Option<[u8;3]>,mesh:&mut Mesh,scatter:bool,elevation:f64,terrain:bool)->anyhow::Result<()>{
+fn emit(opts:&AssetPlacement,p:[f64;2],z:u8,order:u32,hash:u64,tint:Option<[u8;3]>,mesh:&mut Mesh,scatter:bool,elevation:f64,terrain:bool,heading:Option<f64>)->anyhow::Result<()>{
  let model=model(opts.asset.model(hash));
  let variant=if opts.asset.vegetation(){0.78+unit(mix(hash^0x542a))*0.44}else{1.};
  let h=r::mercator_height(opts.height_m*variant,p[1]);
- let angle=unit(mix(hash^0x9876))*std::f64::consts::TAU;let(s,c)=angle.sin_cos();
+ // Kenney vehicle long axis is local Y. Clockwise from north on the source
+ // maps to clockwise XY rotation. Other point assets retain seeded orientation.
+ let angle=heading.filter(|h|matches!(opts.asset,Asset::Sedan|Asset::Van)&&h.is_finite()&&(0.0..360.).contains(h)).map(|h|-h.to_radians()).unwrap_or_else(||unit(mix(hash^0x9876))*std::f64::consts::TAU);let(s,c)=angle.sin_cos();
  let coord=|v:[i16;3]|{let x=v[0] as f64/4096.*h;let y=v[1] as f64/4096.*h;
   [p[0]+x*c-y*s,p[1]+x*s+y*c,elevation+v[2] as f64/4096.*h]};
  let full=z>=opts.detail_zoom&&(!scatter||effective_spacing(opts,z)>=8.||z>=21);
@@ -181,6 +186,15 @@ mod tests{
   let mut ground_mesh=Mesh::default();
   assert!(b.scatter_grounded(&opts,&rings,bb,bb,20,1,None,&mut ground_mesh,Some(&sample)).unwrap()>0);
   assert!(ground_mesh.triangles().iter().all(|t|!t.shadow&&t.vertices.iter().all(|v|v[2]>0.)));
+ }
+
+ #[test]fn source_vehicle_heading_aligns_long_axis(){
+  let opts=AssetPlacement{asset:Asset::Sedan,placement:Placement::Points,min_zoom:15,detail_zoom:18,..Default::default()};
+  let mut n=Mesh::default();let mut e=Mesh::default();let mut budget=PlacementBudget::default();
+  budget.point_grounded_heading(&opts,[0.,0.],20,1,None,&mut n,None,Some(0.)).unwrap();
+  budget.point_grounded_heading(&opts,[0.,0.],20,1,None,&mut e,None,Some(90.)).unwrap();
+  let width=|m:&Mesh,a:usize|{let v=m.triangles().iter().flat_map(|t|t.vertices).map(|p|p[a]);v.clone().fold(f64::NEG_INFINITY,f64::max)-v.fold(f64::INFINITY,f64::min)};
+  assert!(width(&n,0)<width(&n,1));assert!(width(&e,0)>width(&e,1));
  }
 
 }

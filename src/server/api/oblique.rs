@@ -5,12 +5,14 @@ use super::*;
 use map_tile_render_gpu::engine::{oblique_raster as r,oblique_scene::{Role,SceneStats},oblique_pbr::{GpuPbrRenderer,MaterialKind,MaterialPalette,PbrMaterial}};
 use std::time::{Duration,Instant};
 use map_tile_render_gpu::engine::oblique_sensor::{self,Sensor};
+use map_tile_render_gpu::engine::oblique_lighting::{self,LightingOptions};
+use map_tile_render_gpu::engine::oblique_weather::{self,WeatherOptions};
 #[derive(Deserialize)]
 #[serde(default,deny_unknown_fields)]
-pub(super) struct Params { tilt:u8,azimuth:u16,lighting:String,fallback_height:u16,layers:Option<String>,dem:Option<String>,mesh_revision:Option<String>,sensor:String,gsd_cm:u16,blur:u8,haze:u8,noise:u8,noise_kind:u8 }
-impl Default for Params{fn default()->Self {Self{tilt:45,azimuth:135,lighting:"day".into(),fallback_height:10,layers:None,dem:None,mesh_revision:None,sensor:"none".into(),gsd_cm:100,blur:2,haze:8,noise:3,noise_kind:1}}}
+pub(super) struct Params { tilt:u8,azimuth:u16,lighting:String,fallback_height:u16,layers:Option<String>,dem:Option<String>,mesh_revision:Option<String>,sensor:String,gsd_cm:u16,blur:u8,haze:u8,noise:u8,noise_kind:u8,imagery:Option<String>,imagery_opacity:u8,imagery_blend:String,quality:String,light_quality:u8,ambient:u8,ao:u8,shadow:u8,shadow_softness:u8,motion:u8,motion_angle:u16,weather:String,weather_intensity:u8,season:String,weather_seed:u32,gsd_latitude:Option<f64>,contrast:u16,exposure:i16,saturation:u16 }
+impl Default for Params{fn default()->Self {Self{tilt:45,azimuth:135,lighting:"day".into(),fallback_height:10,layers:None,dem:None,mesh_revision:None,sensor:"none".into(),gsd_cm:100,blur:2,haze:8,noise:3,noise_kind:1,imagery:None,imagery_opacity:100,imagery_blend:"normal".into(),quality:"auto".into(),light_quality:0,ambient:50,ao:60,shadow:70,shadow_softness:2,motion:0,motion_angle:0,weather:"clear".into(),weather_intensity:50,season:"summer".into(),weather_seed:1,gsd_latitude:None,contrast:100,exposure:0,saturation:100}}}
 static COLD:std::sync::OnceLock<tokio::sync::Mutex<()>>=std::sync::OnceLock::new();
-const VERSION:u8=7;
+const VERSION:u8=10;
 #[derive(Clone)]
 enum Backend{Cpu,Gpu{device:Arc<std::sync::Mutex<GpuPbrRenderer>>,identity:wgpu::AdapterInfo}}
 impl Backend{
@@ -22,7 +24,7 @@ impl Backend{
   }
  }}
  fn material_identity(&self,app:&App,ids:&[usize])->anyhow::Result<[u8;32]>{
-  use sha2::{Digest,Sha256};let mut h=Sha256::new();h.update(b"3d-engine-material-v7");h.update(self.label().as_bytes());
+  use sha2::{Digest,Sha256};let mut h=Sha256::new();h.update(b"3d-engine-material-v10");h.update(self.label().as_bytes());
   if let Self::Gpu{identity,..}=self{h.update(format!("{identity:?}").as_bytes());}
   // Scope also includes the saved project revision; explicit material/style
   // lineage ensures no accidental CPU/GPU or material cache aliases.
@@ -47,12 +49,21 @@ async fn backend()->ApiResult<Backend>{
 
 fn disabled()->ApiError{ApiError(StatusCode::FORBIDDEN,"Experimental 3D rendering is disabled in public viewer".into())}
 fn work_limit(e:impl ToString)->ApiError{ApiError(StatusCode::UNPROCESSABLE_ENTITY,e.to_string())}
-fn reply(bytes:Arc<Vec<u8>>,hit:bool,elapsed:Duration,backend:&Backend,sensor:Sensor,terrain_kind:&str)->Response{
+fn reply(bytes:Arc<Vec<u8>>,hit:bool,elapsed:Duration,backend:&Backend,sensor:Sensor,terrain_kind:&str,real_imagery:bool,z:u8,aa_requested:u32,aa_actual:Option<u32>)->Response{
  let mut response=( [(header::CONTENT_TYPE,"image/png"),(header::CACHE_CONTROL,"no-store")],(*bytes).clone()).into_response();
  response.headers_mut().insert("x-map-3d-cache",if hit{"hit"}else{"rendered"}.parse().unwrap());
  response.headers_mut().insert("x-map-3d-terrain",terrain_kind.parse().unwrap());
  response.headers_mut().insert("x-map-3d-backend",backend.label().parse().unwrap());
- if sensor.mode!=0{response.headers_mut().insert("x-map-imagery","synthetic-scene-not-satellite".parse().unwrap());}
+ response.headers_mut().insert("x-map-3d-aa-requested",aa_requested.to_string().parse().unwrap());
+ if let Some(samples)=aa_actual{response.headers_mut().insert("x-map-3d-aa-samples",samples.to_string().parse().unwrap());}
+ if matches!(sensor.mode,1|2|3){
+  let g=sensor.sampling(z,sensor.required_halo(z));
+  for (key,value) in [("x-map-3d-gsd-requested-m",g.requested_ground_m),("x-map-3d-gsd-effective-ground-m",g.effective_ground_m),("x-map-3d-gsd-effective-projected-m",g.effective_projected_m),("x-map-3d-gsd-source-ground-m",g.source_ground_m)]{response.headers_mut().insert(key,format!("{value:.4}").parse().unwrap());}
+  response.headers_mut().insert("x-map-3d-gsd-limit",g.limited.parse().unwrap());
+  response.headers_mut().insert("x-map-3d-gsd-reference-latitude",format!("{:.6}",f64::from(sensor.reference_lat_e6)/1e6).parse().unwrap());
+ }
+
+ if real_imagery||sensor.mode!=0{response.headers_mut().insert("x-map-imagery",match(real_imagery,sensor.mode!=0){(true,true)=>"georeferenced-raster-drape-with-simulated-sensor",(true,false)=>"georeferenced-raster-drape",_=>"synthetic-scene-not-satellite"}.parse().unwrap());}
  if let Ok(t)=format!("oblique;dur={:.3}",elapsed.as_secs_f64()*1000.).parse(){response.headers_mut().insert("server-timing",t);}
  response
 }
@@ -60,7 +71,7 @@ pub(super) async fn capabilities()->ApiResult<Json<serde_json::Value>>{
  let enabled=!request_guard::public_viewer_enabled();
  let selected=if enabled{Some(backend().await?)}else{None};
  let adapter=match &selected{Some(Backend::Gpu{identity,..})=>Some(serde_json::json!({"backend":format!("{:?}",identity.backend),"name":identity.name,"vendor":identity.vendor,"device_type":format!("{:?}",identity.device_type),"hardware":map_tile_render_gpu::gpu::is_hardware(identity)})),_=>None};
- Ok(Json(serde_json::json!({"enabled":enabled,"experimental":true,"renderer":selected.as_ref().map(Backend::label).unwrap_or("disabled"),"adapter":adapter,"pbr":matches!(&selected,Some(Backend::Gpu{..})),"projection":"ground_registered_orthographic","maxzoom":22,"tilt":[0,30,45,60],"azimuth":[0,45,90,135,180,225,270,315],"lighting":["day","night"],"tile_size":256,"height_fallback":"explicit_estimate","terrain_source":"project_or_registered_dem","dem_selectors":["auto","off","project:<asset>","registry:<id>"],"obj_upload":false,"sensor":{"synthetic":true,"modes":["none","optical","pan","pixel"],"gsd_cm":[10,1000],"blur":[0,8],"haze":[0,60],"noise":[0,20],"noise_kind":[0,1,2,3]},"version":VERSION})))
+ Ok(Json(serde_json::json!({"enabled":enabled,"experimental":true,"renderer":selected.as_ref().map(Backend::label).unwrap_or("disabled"),"adapter":adapter,"pbr":matches!(&selected,Some(Backend::Gpu{..})),"projection":"ground_registered_orthographic","maxzoom":22,"tilt":[0,30,45,60],"azimuth":[0,45,90,135,180,225,270,315],"lighting":["day","night"],"tile_size":256,"height_fallback":"explicit_estimate","terrain_source":"project_or_registered_dem","imagery":{"source":"saved-local-geotiff-cog","selector":["none","auto","layer-id"],"max_layers":4,"opacity":[0,100],"blend":["normal","multiply"],"requires_dem":true,"georeferenced":true},"dem_selectors":["auto","off","project:<asset>","registry:<id>"],"obj_upload":false,"sensor":{"synthetic":true,"modes":["none","optical","pan","pixel","mono"],"gsd_cm":[10,1000],"blur":[0,8],"haze":[0,60],"noise":[0,20],"noise_kind":[0,1,2,3],"motion":[0,8],"motion_angle":[0,359],"contrast":[0,200],"exposure":[-100,100],"saturation":[0,200],"gsd_reference":"fixed_ground_latitude"},"quality":["auto","performance","high"],"geometry_lighting":{"quality":[0,1,2,3],"ambient":[0,100],"ao":[0,100],"shadow":[0,100],"shadow_softness":[0,8],"model":"geometry_depth_pcf_and_visible_horizon_ao"},"weather":{"modes":["clear","cloudy","fog","rain","snow"],"seasons":["spring","summer","autumn","winter"],"intensity":[0,100],"synthetic":true},"version":VERSION})))
 }
 fn layer_ids(app:&App,p:&Params,z:u8)->ApiResult<Vec<usize>>{
  let mut ids=Vec::new();
@@ -121,19 +132,30 @@ pub(super) async fn tile(State(app):State<Shared>,AxPath((z,x,y)):AxPath<(u8,u32
  let t=Tile::new(z,x,y).map_err(bad)?;let camera=r::Camera::new(p.tilt,p.azimuth).map_err(bad)?;
  let light=match p.lighting.as_str(){"day"=>r::Lighting::Day,"night"=>r::Lighting::Night,_=>return Err(bad("invalid 3D lighting"))};
  if !(1..=300).contains(&p.fallback_height){return Err(bad("estimated building height must be 1..300 m"))}
- let sensor=Sensor{mode:match p.sensor.as_str(){"none"=>0,"optical"=>1,"pan"=>2,"pixel"=>3,_=>return Err(bad("invalid synthetic sensor mode"))},gsd_cm:p.gsd_cm,blur:p.blur,haze:p.haze,noise:p.noise,noise_kind:p.noise_kind}.validate().map_err(bad)?;
- let start=Instant::now();let ids=layer_ids(&app,&p,z)?;let backend=backend().await?;let material_stamp=backend.material_identity(&app,&ids).map_err(fail)?;
+ let reference_lat=p.gsd_latitude.or(app.view.map(|v|v.lat)).unwrap_or(0.);
+ if !reference_lat.is_finite()||reference_lat.abs()>85.051129{return Err(bad("3D sensor reference latitude outside Mercator"))}
+ let sensor=Sensor{mode:match p.sensor.as_str(){"none"=>0,"optical"=>1,"pan"=>2,"pixel"=>3,"mono"=>4,_=>return Err(bad("invalid synthetic sensor mode"))},gsd_cm:p.gsd_cm,blur:p.blur,haze:p.haze,noise:p.noise,noise_kind:p.noise_kind,motion:p.motion,motion_angle:p.motion_angle,reference_lat_e6:(reference_lat*1e6).round() as i32,context_margin:if p.light_quality!=0{10}else{0},contrast:p.contrast,exposure:p.exposure,saturation:p.saturation}.validate().map_err(bad)?;
+ let aa_samples:u32=match p.quality.as_str(){"auto"=>0,"performance"=>1,"high"=>4,_=>return Err(bad("invalid 3D quality"))};
+ let light_options=LightingOptions{quality:p.light_quality,ambient:p.ambient,ao:p.ao,shadow:p.shadow,softness:p.shadow_softness}.validate().map_err(bad)?;
+ let weather=WeatherOptions::from_names(&p.weather,p.weather_intensity,&p.season,p.weather_seed).map_err(bad)?;
+ let extra_halo=f64::from(sensor.required_halo(z).max(if light_options.quality!=0{32}else{0}));
+ let start=Instant::now();let ids=layer_ids(&app,&p,z)?;
+ let imagery=oblique_imagery::select(&app,p.imagery.as_deref(),p.imagery_opacity,&p.imagery_blend,z)?;
+ let real_imagery=!imagery.empty();
+ let backend=backend().await?;
+ let material_stamp=backend.material_identity(&app,&ids).map_err(fail)?;
  let dem=tokio::task::spawn_blocking({let project=app.project_slug.clone();let choice=p.dem.clone();move||terrain::select_oblique_dem(project.as_deref(),choice.as_deref())}).await.map_err(|e|fail(e.into()))?.map_err(|_|bad("invalid or unavailable 3D DEM selector"))?;
  let terrain_kind=if dem.is_some(){"dem"}else{"flat"};
- let render_stamp={use sha2::{Digest,Sha256};let mut h=Sha256::new();h.update(b"physical-dem-v1");h.update(material_stamp);
- if let Some(d)=&dem{h.update(d.identity)}else{h.update(b"flat")}if sensor.mode!=0{h.update(b"synthetic-optical-v3");h.update(sensor.bytes());}let result:[u8;32]=h.finalize().into();result};
- let policy=composite::final_source_stamp(&app,t,&ids).ok();
+ if real_imagery&&dem.is_none(){return Err(work_limit("3D georeferenced imagery requires a measured DEM"));}
+ let render_stamp={use sha2::{Digest,Sha256};let mut h=Sha256::new();h.update(b"physical-dem-v1");h.update(material_stamp);if real_imagery{h.update(imagery.stamp(&app).map_err(fail)?);}
+ if let Some(d)=&dem{h.update(d.identity)}else{h.update(b"flat")}if sensor.mode!=0{h.update(b"synthetic-optical-v5");h.update(sensor.bytes());}h.update(aa_samples.to_le_bytes());if light_options.quality!=0{h.update(b"geometry-lighting-v1");h.update(light_options.bytes());}if weather.active(){h.update(b"procedural-atmosphere-v1");h.update(weather.bytes());}let result:[u8;32]=h.finalize().into();result};
+ let policy=if imagery.versioned(){composite::final_source_stamp(&app,t,&ids).ok()}else{None};
  let night=light==r::Lighting::Night;let cache_key=key(t,&ids,camera,night,p.fallback_height,render_stamp,policy.and_then(|v|v.stamp));
- let current=||composite::final_source_stamp(&app,t,&ids).ok()==policy&&dem.as_ref().is_none_or(|d|d.unchanged());
- if policy.is_some(){if let Some(hit)=cached(&app,&cache_key).await.filter(|_|current()){return Ok(reply(hit,true,start.elapsed(),&backend,sensor,terrain_kind));}}
+ let current=||composite::final_source_stamp(&app,t,&ids).ok()==policy&&dem.as_ref().is_none_or(|d|d.unchanged())&&(!real_imagery||imagery.current());
+ if policy.is_some(){if let Some(hit)=cached(&app,&cache_key).await.filter(|_|current()){return Ok(reply(hit,true,start.elapsed(),&backend,sensor,terrain_kind,real_imagery,z,aa_samples,None));}}
  // Bound all experimental cold render work process-wide.
  let _flight=tokio::time::timeout(Duration::from_secs(30),COLD.get_or_init(||tokio::sync::Mutex::new(())).lock()).await.map_err(|_|ApiError(StatusCode::SERVICE_UNAVAILABLE,"3D renderer busy".into()))?;
- if policy.is_some(){if let Some(hit)=cached(&app,&cache_key).await.filter(|_|current()){return Ok(reply(hit,true,start.elapsed(),&backend,sensor,terrain_kind));}}
+ if policy.is_some(){if let Some(hit)=cached(&app,&cache_key).await.filter(|_|current()){return Ok(reply(hit,true,start.elapsed(),&backend,sensor,terrain_kind,real_imagery,z,aa_samples,None));}}
  let permit=app.permits.clone().acquire_owned().await.map_err(|_|ApiError(StatusCode::SERVICE_UNAVAILABLE,"3D renderer stopped".into()))?;
  let managed=ids.iter().any(|&i|app.layers[i].dsn.is_some()&&tegola_live::required(&app,&app.layers[i]));
  // The ordinary frozen Tegola generation may have exact-XYZ-only schedules;
@@ -142,14 +164,15 @@ pub(super) async fn tile(State(app):State<Shared>,AxPath((z,x,y)):AxPath<(u8,u32
  let view=if policy.is_some()&&z>0&&!managed{Tile::metatile(z,x&!1,y&!1,2).map_err(bad)?}else{t};
  let bounds=view.bounds();let max_lat_scale=r::mercator_height(r::MAX_HEIGHT_M,bounds[1].abs().max(bounds[3].abs())+10_000.);
  let profile=if let Some(d)=&dem{Some(terrain::oblique_dem_profile(d).await?)}else{None};
- let pad=(if let Some(profile)=profile{(profile.max_relative_projected_m+profile.max_structure_projected_m)*(f64::from(camera.tilt).to_radians().tan())/r::metres_per_pixel(z)+128.}else{camera.query_pad_px(z,max_lat_scale)})+if sensor.mode!=0{32.}else{0.};if pad>50_000.{return Err(work_limit("3D source buffer too large at this zoom/latitude"));}
- let terrain_grid=if let (Some(d),Some(profile))=(&dem,profile){{let mut grid=terrain::oblique_dem_grid(d,profile,view,pad).await?;grid.set_visibility(r::TileRect::new(z,view.x,view.y,view.span()).map_err(bad)?,camera,if sensor.mode!=0{32.}else{0.});Some(grid)}}else{None};
+ let pad=(if let Some(profile)=profile{(profile.max_relative_projected_m+profile.max_structure_projected_m)*(f64::from(camera.tilt).to_radians().tan()+if light_options.quality!=0{1.54}else{0.})/r::metres_per_pixel(z)+128.}else{camera.query_pad_px(z,max_lat_scale)})+extra_halo;if pad>50_000.{return Err(work_limit("3D source buffer too large at this zoom/latitude"));}
+ let terrain_grid=if let (Some(d),Some(profile))=(&dem,profile){{let mut grid=terrain::oblique_dem_grid(d,profile,view,pad).await?;grid.set_visibility(r::TileRect::new(z,view.x,view.y,view.span()).map_err(bad)?,camera,extra_halo);Some(grid)}}else{None};
+ let image_grid=imagery.warp(&app,view.padded_bounds(pad),z).await?;
  let (scenes,flat_clipped)=prepare_scenes(&app,view,pad,&ids,terrain_grid.as_ref().is_none_or(|g|g.has_faces())).await?;
  let disk_ticket=disk_binding(&app).map(|d|d.generation());let fallback=p.fallback_height;let worker_backend=backend.clone();
- let outputs=tokio::task::spawn_blocking(move||->anyhow::Result<_>{
+ let (outputs,actual_samples)=tokio::task::spawn_blocking(move||->anyhow::Result<_>{
     let _permit=permit;let mut mesh=r::Mesh::default();let mut stats=SceneStats::default();
-    let mut palette=MaterialPalette::new();
-    let terrain_faces=if let Some(d)=&terrain_grid{palette.insert(0,PbrMaterial::preset(MaterialKind::Ground));d.append(&mut mesh,[166,170,144])?}else{0};
+    let mut palette=MaterialPalette::new();if let Some(im)=image_grid{mesh.set_imagery(im);}
+    let terrain_faces=if let Some(d)=&terrain_grid{palette.insert(0,PbrMaterial::preset(MaterialKind::Ground));d.append_with_occluders(&mut mesh,[166,170,144],light_options.quality!=0&&light_options.shadow!=0&&light==r::Lighting::Day)?}else{0};
     for (scene,style,hint,order) in scenes{
       if let Some(opts)=&style.scene3d{
        if let Some(mat)=opts.material{palette.insert(order,mat);}
@@ -159,25 +182,30 @@ pub(super) async fn tile(State(app):State<Shared>,AxPath((z,x,y)):AxPath<(u8,u32
       }
       scene.append_oblique_mesh_with_terrain(view,pad,&style,hint,fallback as f64,order,&mut mesh,&mut stats,terrain_grid.as_ref())?;
     }
-    let render_started=Instant::now();let rect=r::TileRect::new(z,view.x,view.y,view.span())?.with_halo(if sensor.mode==0{0}else{32})?;
-    let (rgba_source,size,triangles,submitted,tested,uploaded)=match &worker_backend{
-     Backend::Cpu=>{let output=r::render_with_light(&mesh,rect,camera,[229,231,211],light)?;(output.rgba,output.size,output.triangles,None,Some(output.tested_samples),None)},
-     Backend::Gpu{device,..}=>{let output=device.lock().map_err(|_|anyhow::anyhow!("3D GPU lock poisoned"))?.render(&mesh,rect,camera,[229,231,211],light,&palette)?;(output.rgba,output.size,output.triangles,Some(output.submitted_triangles),None,Some(output.upload_bytes))}
+    let render_started=Instant::now();let rect=r::TileRect::new(z,view.x,view.y,view.span())?.with_halo(extra_halo as u8)?;if light_options.quality!=0{mesh.clear_flat_shadow_geometry();}
+    let (mut rgba_source,size,triangles,submitted,tested,uploaded,actual_samples)=match &worker_backend{
+     Backend::Cpu=>{let output=r::render_with_quality(&mesh,rect,camera,[229,231,211],light,aa_samples)?;(output.rgba,output.size,output.triangles,None,Some(output.tested_samples),None,output.aa_samples)},
+     Backend::Gpu{device,..}=>{let output=device.lock().map_err(|_|anyhow::anyhow!("3D GPU lock poisoned"))?.render_with_quality_and_shadows(&mesh,rect,camera,[229,231,211],light,&palette,true,light_options.quality==0,aa_samples)?;(output.rgba,output.size,output.triangles,Some(output.submitted_triangles),None,Some(output.upload_bytes),output.aa_samples)}
     };
-    let (rgba_source,size)=if sensor.mode==0{(rgba_source,size)}else{(oblique_sensor::apply(&rgba_source,rect,sensor)?,256*view.span() as usize)};
+    if light_options.quality!=0{let t=Instant::now();let m=oblique_lighting::apply(&mesh,rect,camera,light,light_options,&mut rgba_source)?;tracing::debug!(target:"map_tile_render_gpu::oblique",elapsed_ms=t.elapsed().as_secs_f64()*1000.,quality=light_options.quality,raster_samples=m.raster_samples,shadow_samples=m.shadow_samples,shaded_pixels=m.shaded_pixels,"geometry lighting pass");}
+    oblique_weather::apply(rect,camera,light,weather,&mut rgba_source)?;
+    let (rgba_source,size)=if sensor.mode!=0{(oblique_sensor::apply(&rgba_source,rect,sensor)?,256*view.span() as usize)}else if rect.halo!=0{
+       let core=256*view.span() as usize;let halo=rect.halo as usize;let mut crop=Vec::with_capacity(core*core*4);
+       for y in 0..core{let start=((y+halo)*size+halo)*4;crop.extend_from_slice(&rgba_source[start..start+core*4]);}(crop,core)
+    }else{(rgba_source,size)};
     let mut result=Vec::new();
     for dy in 0..u32::from(view.span()){for dx in 0..u32::from(view.span()){
         let mut rgba=Vec::with_capacity(256*256*4);for iy in 0..256{let offset=((dy as usize*256+iy)*size+dx as usize*256)*4;rgba.extend_from_slice(&rgba_source[offset..offset+1024]);}
         result.push((Tile::new(z,view.x+dx,view.y+dy)?,Arc::new(png(&rgba)?)));
     }}
-    tracing::debug!(target:"map_tile_render_gpu::oblique",elapsed_ms=render_started.elapsed().as_secs_f64()*1000.,backend=worker_backend.label(),triangles,?submitted,?tested,?uploaded,buildings=stats.buildings,trees=stats.trees,supplied_height=stats.supplied_height,estimated_height=stats.estimated_height,inferred_levels=stats.inferred_levels,height_capped=stats.height_capped,terrain_faces,terrain_skipped=stats.terrain_skipped,asset_instances=stats.asset_instances,flat_clipped,"oblique 3D render");Ok(result)
+    tracing::debug!(target:"map_tile_render_gpu::oblique",elapsed_ms=render_started.elapsed().as_secs_f64()*1000.,backend=worker_backend.label(),triangles,?submitted,?tested,?uploaded,buildings=stats.buildings,trees=stats.trees,supplied_height=stats.supplied_height,estimated_height=stats.estimated_height,inferred_levels=stats.inferred_levels,height_capped=stats.height_capped,terrain_faces,terrain_skipped=stats.terrain_skipped,asset_instances=stats.asset_instances,flat_clipped,actual_samples,"oblique 3D render");Ok((result,actual_samples))
  }).await.map_err(|_|work_limit("3D worker failed"))?.map_err(|e|work_limit(e.to_string()))?;
  let result=outputs.iter().find(|(child,_)|*child==t).map(|(_,png)|png.clone()).ok_or_else(||work_limit("missing 3D tile crop"))?;
  if policy.is_some()&&current(){for(child,png) in outputs{
     let k=key(child,&ids,camera,night,fallback,render_stamp,policy.and_then(|p|p.stamp));
     app.cache.lock().unwrap().put(k.clone(),png.clone());if let (Some(d),Some(ticket))=(disk_binding(&app),disk_ticket){d.store_with_age(&k,ticket,png,None).await;}
  }}
- Ok(reply(result,false,start.elapsed(),&backend,sensor,terrain_kind))
+ Ok(reply(result,false,start.elapsed(),&backend,sensor,terrain_kind,real_imagery,z,aa_samples,Some(actual_samples)))
 }
 
 /// Same saved layers and authorized source geometry as PNG, not a tilted raster.
@@ -187,18 +215,22 @@ pub(super) async fn live(State(app):State<Shared>,AxPath((z,x,y,file)):AxPath<(u
  if !(11..=22).contains(&z){return Err(bad("live 3D requires zoom 11–22"))}
  if !(1..=300).contains(&p.fallback_height){return Err(bad("estimated building height must be 1..300 m"))}
  let view=Tile::new(z,x,y).map_err(bad)?;let ids=layer_ids(&app,&p,z)?;
+ let imagery=oblique_imagery::select(&app,p.imagery.as_deref(),p.imagery_opacity,&p.imagery_blend,z)?;
  let _flight=tokio::time::timeout(Duration::from_secs(30),COLD.get_or_init(||tokio::sync::Mutex::new(())).lock()).await.map_err(|_|ApiError(StatusCode::SERVICE_UNAVAILABLE,"3D renderer busy".into()))?;
  let permit=app.permits.clone().acquire_owned().await.map_err(|_|ApiError(StatusCode::SERVICE_UNAVAILABLE,"3D renderer stopped".into()))?;
  let pad=32.;
  let dem=tokio::task::spawn_blocking({let project=app.project_slug.clone();let choice=p.dem.clone();move||terrain::select_oblique_dem(project.as_deref(),choice.as_deref())}).await.map_err(|e|fail(e.into()))?.map_err(|_|bad("invalid or unavailable 3D DEM selector"))?;
  let profile=if let Some(d)=&dem{Some(terrain::oblique_dem_profile(d).await?)}else{None};
  let reference=profile.map(|p|p.reference_m).unwrap_or(0.);
+ if !imagery.empty()&&dem.is_none(){return Err(work_limit("3D georeferenced imagery requires a measured DEM"));}
  let terrain_grid=if let (Some(d),Some(profile))=(&dem,profile){Some(terrain::oblique_dem_grid(d,profile,view,pad).await?)}else{None};
+ let image_grid=imagery.warp(&app,view.padded_bounds(pad),z).await?;
  let (scenes,_)=prepare_scenes(&app,view,pad,&ids,terrain_grid.as_ref().is_none_or(|g|g.has_faces())).await?;let fallback=p.fallback_height;
  let mut uri=if p.layers.is_none(){format!("model.glb?fallback_height={fallback}")}else{format!("model.glb?fallback_height={fallback}&layers={}",percent_encode_layers(p.layers.as_deref().unwrap_or_default()))};
  if let Some(d)=&p.dem{uri.push_str(&format!("&dem={}",percent_encode_layers(d)));}
- let mut result=tokio::task::spawn_blocking(move||->anyhow::Result<_>{let _permit=permit;let mut mesh=r::Mesh::default();let mut stats=SceneStats::default();if let Some(d)=&terrain_grid{d.append(&mut mesh,[166,170,144])?;}for(scene,style,hint,order)in scenes{scene.append_oblique_mesh_with_terrain(view,pad,&style,hint,fallback as f64,order,&mut mesh,&mut stats,terrain_grid.as_ref())?;}map_tile_render_gpu::engine::live_scene::export_with_reference(&mesh,view.bounds(),&uri,reference)}).await.map_err(|_|work_limit("live 3D worker failed"))?.map_err(|e|work_limit(e.to_string()))?;
- if dem.as_ref().is_some_and(|d|!d.unchanged()){return Err(ApiError(StatusCode::CONFLICT,"3D DEM revised; reload tileset".into()))}
+ if let Some(i)=&p.imagery{uri.push_str(&format!("&imagery={}&imagery_opacity={}&imagery_blend={}",percent_encode_layers(i),p.imagery_opacity,percent_encode_layers(&p.imagery_blend)));}
+ let mut result=tokio::task::spawn_blocking(move||->anyhow::Result<_>{let _permit=permit;let mut mesh=r::Mesh::default();if let Some(im)=image_grid{mesh.set_imagery(im);}let mut stats=SceneStats::default();if let Some(d)=&terrain_grid{d.append(&mut mesh,[166,170,144])?;}for(scene,style,hint,order)in scenes{scene.append_oblique_mesh_with_terrain(view,pad,&style,hint,fallback as f64,order,&mut mesh,&mut stats,terrain_grid.as_ref())?;}map_tile_render_gpu::engine::live_scene::export_with_reference(&mesh,view.bounds(),&uri,reference)}).await.map_err(|_|work_limit("live 3D worker failed"))?.map_err(|e|work_limit(e.to_string()))?;
+ if (!imagery.empty()&&imagery.versioned()&&!imagery.current())||dem.as_ref().is_some_and(|d|!d.unchanged()){return Err(ApiError(StatusCode::CONFLICT,"3D DEM revised; reload tileset".into()))}
  // No GLB cache is written until a revision-aware cache is introduced; bind
  // the standard tileset to exact content so a changed source cannot silently
  // produce geometry under stale bounds. Clients may access fresh GLBs directly.

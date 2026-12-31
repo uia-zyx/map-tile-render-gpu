@@ -1435,7 +1435,15 @@ impl Scene {
             match &item.shape {
                 Shape::Polygon{rings,tri} if paint.fill[3]>0.||options.color.is_some()=>{
                     let color=options.color.unwrap_or_else(||rgb(paint.fill));
-                    if is_building {mesh.prism(tri,rings,height(item,false,stats),color,order)?;stats.buildings+=1;}
+                    if is_building {
+                        let h=height(item,false,stats);
+                        if let Some(appearance)=options.building_appearance {
+                            use super::building_appearance::{self,Hints};
+                            let tag=|key:&str|feature_property(&item.properties,key).or_else(||item.properties.get("tags").and_then(|v|v.get(key))).and_then(|v|v.as_str());
+                            building_appearance::append(mesh,tri,rings,h,order,tile.z,appearance,Hints{building:tag("building"),roof_shape:tag("roof:shape"),roof_material:tag("roof:material"),roof_color:tag("roof:colour").or_else(||tag("roof:color")),wall_material:tag("building:material"),wall_color:tag("building:colour").or_else(||tag("building:color"))},options.color)?;
+                        }else{mesh.prism(tri,rings,h,color,order)?;}
+                        stats.buildings+=1;
+                    }
                     else {for p in tri.chunks_exact(3){mesh.triangle([[p[0][0],p[0][1],0.],[p[1][0],p[1][1],0.],[p[2][0],p[2][1],0.]],color,order,false)?;}stats.surfaces+=1;}
                 },
                 Shape::Line(points) if paint.width>0.&&paint.stroke[3]>0.=>{
@@ -1473,7 +1481,15 @@ impl Scene {
                         stats.asset_instances+=asset_budget.scatter_grounded(assets,rings,tile_bounds,[x0,y0,x1,y1],tile.z,order,options.color,mesh,ground_sampler)?;
                     },
                     Shape::Point(p) if assets.placement==Placement::Points=>{
-                        if asset_budget.point_grounded(assets,*p,tile.z,order,options.color,mesh,ground_sampler)?{stats.asset_instances+=1;}
+                        let heading=feature_property(&item.properties,"heading_deg").and_then(numeric_property);
+                        if matches!(assets.asset,super::scene_assets::Asset::Sedan|super::scene_assets::Asset::Van){
+                            // Only nearby vehicles need an expensive high-detail mesh;
+                            // conservative camera tilt <=60°, including relative DEM Z.
+                            let extra=ground(*p).unwrap_or(0.).abs()*2./m;
+                            let [a,b,c,d]=tile.padded_bounds((asset_pad(assets,tile.z,p[1])+extra).min(pad));
+                            if p[0]<a||p[0]>c||p[1]<b||p[1]>d{continue}
+                        }
+                        if asset_budget.point_grounded_heading(assets,*p,tile.z,order,options.color,mesh,ground_sampler,heading)?{stats.asset_instances+=1;}
                     },_=>{}
                 }
             }

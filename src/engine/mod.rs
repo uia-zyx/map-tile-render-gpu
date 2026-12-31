@@ -20,5 +20,11 @@ pub mod oblique_scene;
 pub mod oblique_pbr;
 
 pub mod oblique_sensor;
+pub mod oblique_imagery;
+pub mod oblique_gpu_imagery;
+pub mod oblique_lighting;
+pub mod oblique_weather;
 mod material_assets;
 pub mod scene_assets;
+
+pub mod building_appearance;

@@ -1,0 +1,7 @@
+# Explicit independent CPU reference renderer; no device reservation.
+services:
+  renderer:
+    environment:
+      MAP_RENDERER: cpu
+      MAP_OBLIQUE_BACKEND: cpu
+      MAP_REQUIRE_HARDWARE_GPU: "0"

@@ -4,6 +4,10 @@ mod drawings;
 mod place_search;
 #[path = "api/oblique.rs"]
 mod oblique;
+#[path = "api/oblique_imagery.rs"]
+mod oblique_imagery;
+#[path = "api/scene_gallery.rs"]
+mod scene_gallery;
 #[path = "render/admission.rs"]
 mod admission;
 #[path = "ai/ai.rs"]
@@ -1203,6 +1207,7 @@ pub(crate) async fn run() -> Result<()> {
         .route("/tiles3d/capabilities", get(oblique::capabilities))
         .route("/tiles3d/{z}/{x}/{y}", get(oblique::tile))
         .route("/scene3d/{z}/{x}/{y}/{file}", get(oblique::live))
+        .route("/scene3d/gallery/{file}", get(scene_gallery::serve))
         .route("/metatiles/capabilities", get(metatile::capabilities))
         .route("/metatiles/{z}/{x}/{y}", get(metatile::render))
         .route(

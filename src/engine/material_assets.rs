@@ -60,7 +60,7 @@ fn upload_mips(queue:&wgpu::Queue,texture:&wgpu::Texture,layer:u32,mut data:Vec<
     }
 }
 impl MaterialTextures{
-    pub(crate) fn new(device:&wgpu::Device,queue:&wgpu::Queue)->Result<Self>{
+    pub(crate) fn with_anisotropy(device:&wgpu::Device,queue:&wgpu::Queue,anisotropy:u16)->Result<Self>{
         let texture=|label,format|device.create_texture(&wgpu::TextureDescriptor{label:Some(label),size:wgpu::Extent3d{width:DIM,height:DIM,depth_or_array_layers:MAPS.len() as u32},mip_level_count:MIPS,sample_count:1,dimension:wgpu::TextureDimension::D2,format,usage:wgpu::TextureUsages::TEXTURE_BINDING|wgpu::TextureUsages::COPY_DST,view_formats:&[]});
         let diffuse=texture("CC0 material diffuse atlas",wgpu::TextureFormat::Rgba8UnormSrgb);
         let packed=texture("CC0 material normal/roughness atlas",wgpu::TextureFormat::Rgba8Unorm);
@@ -69,7 +69,7 @@ impl MaterialTextures{
         }
         let view=wgpu::TextureViewDescriptor{dimension:Some(wgpu::TextureViewDimension::D2Array),..Default::default()};
         let diffuse_view=diffuse.create_view(&view);let packed_view=packed.create_view(&view);
-        let sampler=device.create_sampler(&wgpu::SamplerDescriptor{label:Some("PBR trilinear repeat sampler"),address_mode_u:wgpu::AddressMode::Repeat,address_mode_v:wgpu::AddressMode::Repeat,mag_filter:wgpu::FilterMode::Linear,min_filter:wgpu::FilterMode::Linear,mipmap_filter:wgpu::FilterMode::Linear,..Default::default()});
+        let sampler=device.create_sampler(&wgpu::SamplerDescriptor{label:Some("PBR trilinear/anisotropic repeat sampler"),address_mode_u:wgpu::AddressMode::Repeat,address_mode_v:wgpu::AddressMode::Repeat,mag_filter:wgpu::FilterMode::Linear,min_filter:wgpu::FilterMode::Linear,mipmap_filter:wgpu::FilterMode::Linear,anisotropy_clamp:anisotropy,..Default::default()});
         Ok(Self{_diffuse:diffuse,_packed:packed,diffuse_view,packed_view,sampler})
     }
 }

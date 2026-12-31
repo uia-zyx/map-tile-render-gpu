@@ -3,51 +3,34 @@
 from osgeo import ogr,gdal
 from pathlib import Path
 import json,re,hashlib,collections,subprocess,math
-import argparse, tempfile, urllib.request
-
-SCRIPT = Path(__file__).resolve().parent
-PBF = ("https://download.geofabrik.de/europe/monaco/monaco-261230.osm.pbf", "9f15a769c9d95ca453044715339aa6b60498ac6715c2df13e8f0036840b47249", 8 * 1024**2)
-DEM = ("https://copernicus-dem-30m.s3.amazonaws.com/Copernicus_DSM_COG_10_N43_00_E007_00_DEM/Copernicus_DSM_COG_10_N43_00_E007_00_DEM.tif", "234bb778988bde3a554a45184b8328e67accd8187d2b8745a4c456d41edd6466", 32 * 1024**2)
-LICENSE = "https://documentation.dataspace.copernicus.eu/APIs/SentinelHub/Data/DEM/resources/license/License-COPDEM-30.pdf"
-
-def sha(path):
-    with path.open('rb') as f:
-        h = hashlib.sha256()
-        for chunk in iter(lambda: f.read(1024**2), b''): h.update(chunk)
-    return h.hexdigest()
-
-def acquire(path, record, local):
-    url, expected, limit = record
-    if path.exists():
-        if path.is_file() and path.stat().st_size <= limit and sha(path) == expected: return
-        raise SystemExit(f"Existing input differs from pinned fixture, not overwritten: {path}. Use a new --work directory.")
-    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as tmp:
-        temp = Path(tmp.name)
-        try:
-            source = Path(local).open('rb') if local else urllib.request.urlopen(url, timeout=60)
-            with source:
-                n = 0
-                while chunk := source.read(1024**2):
-                    n += len(chunk)
-                    if n > limit: raise ValueError(f"Input exceeds {limit} bytes")
-                    tmp.write(chunk)
-            tmp.flush()
-            tmp.close()
-            if sha(temp) != expected: raise ValueError(f"Source hash differs from pinned fixture: {url}")
-            temp.chmod(0o644)
-            temp.rename(path)
-        except BaseException:
-            temp.unlink(missing_ok=True)
-            raise
-
-parser = argparse.ArgumentParser(description=__doc__)
-parser.add_argument('--work', type=Path, default=SCRIPT/'work')
-parser.add_argument('--pbf', type=Path, help='Use previously downloaded exact pinned PBF, no network for this file')
-parser.add_argument('--dem', type=Path, help='Use previously downloaded exact pinned DEM, no network for this file')
-parser.add_argument('--accept-dem-license', action='store_true', help=f'Confirm operator accepts DEM license {LICENSE}')
-args = parser.parse_args()
-if not args.accept_dem_license:
-    raise SystemExit(f"Read DEM license {LICENSE}, then rerun with --accept-dem-license. No download performed.")
+import argparse, tempfile, math
+from synthetic_vehicles import illustrative_vehicles, vehicle_layers
+from regional_sources import (PBF_URL,PBF_SHA,DEM_ROOT,MONACO_DEM_SHA,LICENSE,PBF_CAP,DEM_TILE_CAP,DEM_TOTAL_CAP,
+    sha,atomic_json,pbf_url,acquire,checked_bbox,bbox_intersection,pbf_header_bounds,dem_tiles,validate_dem_tile)
+SCRIPT=Path(__file__).resolve().parent
+parser=argparse.ArgumentParser(description='Prepare isolated 3D demo from a regional OSM PBF and matching public DEM')
+parser.add_argument('--work',type=Path,default=SCRIPT/'work')
+source=parser.add_mutually_exclusive_group()
+source.add_argument('--pbf',type=Path,help='Local regional OSM PBF; any region within example limits')
+source.add_argument('--pbf-url',help='Explicit public HTTPS Geofabrik OSM PBF URL')
+parser.add_argument('--pbf-sha256',help='Optional independently known SHA256 for custom PBF')
+parser.add_argument('--bbox',nargs=4,type=float,metavar=('WEST','SOUTH','EAST','NORTH'),help='Optional subset of PBF extent; defaults to full header bbox')
+dem=parser.add_mutually_exclusive_group()
+dem.add_argument('--dem',type=Path,help='Previously downloaded matching Copernicus tile if selected extent needs exactly one')
+dem.add_argument('--dem-dir',type=Path,help='Use exact public Copernicus tile filenames in this directory; offline mode')
+parser.add_argument('--sea-seed',nargs=2,type=float,metavar=('LON','LAT'),help='Optional known sea point used only if real OSM coastline fully partitions selected bbox')
+parser.add_argument('--vehicles-per-km',type=float,default=5,help='Illustrative sparse road models per km; 0 disables, max 30')
+parser.add_argument('--vehicle-seed',type=int,default=1,help='Deterministic illustrative placement seed')
+parser.add_argument('--imagery',type=Path,help='Optional operator-owned/licensed local georeferenced GeoTIFF/COG')
+parser.add_argument('--imagery-attribution',help='Required source credit/licence for a new imagery input')
+parser.add_argument('--accept-dem-license',action='store_true',help=f'Confirm operator accepts DEM license {LICENSE}')
+args=parser.parse_args()
+if not 0<=args.vehicles_per_km<=30 or not 0<=args.vehicle_seed<=0xffffffff:parser.error("vehicles-per-km 0..30, vehicle-seed uint32")
+if args.imagery and not args.imagery_attribution:parser.error('--imagery-attribution is required with --imagery')
+if args.imagery_attribution and (len(args.imagery_attribution)>500 or any(ord(c)<32 for c in args.imagery_attribution)):parser.error('Invalid imagery credit')
+if not args.accept_dem_license: raise SystemExit(f'Read DEM license {LICENSE}, then rerun with --accept-dem-license. No download performed.')
+if args.pbf_url: pbf_url(args.pbf_url)
+if args.bbox: checked_bbox(args.bbox); dem_tiles(args.bbox)
 root=args.work.resolve(); root.mkdir(parents=True,exist_ok=True)
 marker=root/'.rustmap-monaco-scene3d'
 if not marker.exists():
@@ -60,23 +43,78 @@ for child in root.iterdir():
 data=root/'data'; src=root/'source'; data.mkdir(exist_ok=True); src.mkdir(exist_ok=True)
 for child in (*data.iterdir(), *src.iterdir()):
     if child.is_symlink(): raise SystemExit(f'Refusing symlinked fixture output: {child}')
-acquire(src/'monaco.osm.pbf',PBF,args.pbf)
-acquire(src/'copdem-glo30-n43e007.tif',DEM,args.dem)
+ledger_path=src/'sources.json'
+ledger=json.loads(ledger_path.read_text(encoding='utf-8')) if ledger_path.exists() else {}
+# Version-1 fixture migration: only verified original pinned bytes qualify for adoption.
+old_pbf=src/'monaco.osm.pbf'
+if old_pbf.exists() and not (src/'region.osm.pbf').exists():
+    if sha(old_pbf)!=PBF_SHA: raise ValueError('Old fixture PBF does not match pinned bytes; choose a fresh --work')
+    old_pbf.rename(src/'region.osm.pbf')
+    ledger['pbf']={'url':PBF_URL,'file':'region.osm.pbf','bytes':(src/'region.osm.pbf').stat().st_size,'sha256':PBF_SHA,'checksum_basis':'expected SHA256 verified','etag':None}
+    atomic_json(ledger_path,ledger)
+custom=bool(args.pbf or args.pbf_url)
+url=args.pbf_url or (None if args.pbf else ledger.get('pbf',{}).get('url') if ledger.get('pbf') else PBF_URL)
+if args.pbf_url and ledger.get('pbf') and ledger['pbf'].get('url')!=args.pbf_url:raise ValueError('Requested URL differs from initialized fixture; choose a fresh --work')
+expected=args.pbf_sha256.lower() if args.pbf_sha256 else PBF_SHA if not custom and not ledger.get('pbf') else None
+pbf=src/'region.osm.pbf'
+pbf_record=acquire(pbf,url=url,expected=expected,cap=PBF_CAP,local=args.pbf,ledger=ledger,key='pbf')
+if pbf_record['sha256']==PBF_SHA:pbf_record['publisher_md5']='6de4ee2f1049aef660f4361beac2f0a4'
+atomic_json(ledger_path,ledger)
+header_bbox=pbf_header_bounds(pbf)
+if header_bbox and args.bbox and bbox_intersection(header_bbox,args.bbox)!=list(args.bbox):
+    raise ValueError('--bbox must be entirely within the OSM PBF header extent')
+previous=json.loads((root/'manifest.json').read_text(encoding='utf-8')) if (root/'manifest.json').exists() else {}
+previous_bbox=previous.get('bbox')
+if header_bbox:
+    selected=checked_bbox(args.bbox or previous_bbox or header_bbox)
+    if previous_bbox and previous_bbox!=selected:raise ValueError('Selected bbox differs from prepared fixture; choose a fresh --work')
+    if bbox_intersection(header_bbox,selected)!=selected:raise ValueError('Selected bbox outside PBF extent')
+    basis='explicit PBF subset' if args.bbox or selected!=header_bbox else 'OSM PBF header bbox'
+    tile_plan=dem_tiles(selected) # fail before expensive extraction or any DEM download
+else:selected=None
 ogr.UseExceptions(); gdal.UseExceptions()
 # Regenerate only a disposable staging GPKG. The pinned inputs and operator
 # projects are never removed. Persist final generated data only in --work.
+import shutil
+if shutil.disk_usage(root).free < max(512*1024**2,10*pbf.stat().st_size):raise ValueError('Insufficient temporary disk budget for regional geometry extraction')
 staging = tempfile.TemporaryDirectory(dir=root)
 gpkg=Path(staging.name)/'source.gpkg'
-subprocess.run(['ogr2ogr','-f','GPKG',str(gpkg),str(src/'monaco.osm.pbf'),'multipolygons','lines','points','-gt','1000'],check=True)
+subprocess.run(['ogr2ogr','-f','GPKG',str(gpkg),str(pbf),'multipolygons','lines','points','-gt','1000'],check=True,timeout=600)
 s=ogr.Open(str(gpkg)); out=collections.defaultdict(list); coast=[]
+# GDAL feature extents are a transparent fallback if OSMHeader omits bounds.
+if selected is None:
+    extents=[l.GetExtent() for l in s if l.GetFeatureCount()]
+    if not extents:raise ValueError('PBF contains no usable geometry')
+    extent=checked_bbox([min(e[0] for e in extents),min(e[2] for e in extents),max(e[1] for e in extents),max(e[3] for e in extents)])
+    selected=checked_bbox(args.bbox or previous_bbox or extent)
+    if previous_bbox and previous_bbox!=selected:raise ValueError('Selected bbox differs from prepared fixture; choose a fresh --work')
+    if bbox_intersection(extent,selected)!=selected:raise ValueError('--bbox must be inside extracted feature extent')
+    basis='explicit PBF subset (header absent)' if args.bbox else 'GDAL extracted feature extent (header absent)'
+    tile_plan=dem_tiles(selected)
+# Clip renderable geometry to selected area and cap output. Complete OSM ways
+# may otherwise include members beyond the extract header.
+def rectangle(b):
+    w,s,e,n=b; return ogr.CreateGeometryFromWkt(f'POLYGON (({w} {s},{e} {s},{e} {n},{w} {n},{w} {s}))')
+box=rectangle(selected);feature_count=0
+for layer in s:layer.SetSpatialFilterRect(*selected)
+
 def tags(f):
  d={k:v for k,v in f.items().items() if v is not None and k!='other_tags'}
  for k,v in re.findall(r'"((?:\\.|[^"\\])*)"\s*=>\s*"((?:\\.|[^"\\])*)"',f['other_tags'] or ''):
   # preserve literal OSM values, decode the two escaped hstore characters
   d[k.replace(r'\"','"').replace(r'\\','\\')]=v.replace(r'\"','"').replace(r'\\','\\')
- return {k:v for k,v in d.items() if k in {'osm_id','osm_way_id','building','building:levels','height','natural','landuse','leisure','amenity','highway','waterway','tunnel','bridge','surface','roof:shape','roof:colour','building:colour'}}
-def add(k,g,props):
+ return {k:v for k,v in d.items() if k in {'osm_id','osm_way_id','building','building:levels','height','natural','landuse','leisure','amenity','highway','waterway','tunnel','bridge','surface','roof:shape','roof:material','roof:colour','roof:color','building:material','building:colour','building:color'}}
+def add(k,g,props,clip=True):
+ global feature_count
  if g is not None and not g.IsEmpty():
+  if clip:
+   if not g.Intersects(box): return
+   if not g.Within(box):
+    try:g=g.Intersection(box)
+    except RuntimeError:return
+    if g is None or g.IsEmpty():return
+  feature_count+=1
+  if feature_count>250000:raise ValueError('Selected region exceeds 250,000 renderable features. Choose a smaller --bbox.')
   out[k].append({'type':'Feature','geometry':json.loads(g.ExportToJson()),'properties':props})
 for f in s.GetLayerByName('multipolygons'):
  d=tags(f); g=f.GetGeometryRef(); natural=d.get('natural'); landuse=d.get('landuse'); leisure=d.get('leisure'); building=d.get('building')
@@ -99,42 +137,108 @@ for f in s.GetLayerByName('points'):
  d=tags(f);g=f.GetGeometryRef()
  if d.get('natural')=='tree':add('trees',g,d)
  elif d.get('highway')=='street_lamp':add('lamps',g,d)
-# A bounded real ocean polygon; both ends of actual OSM coastline lie outside this smaller rectangle.
-# GEOS nodes coastline and AOI boundary, polygonizes, then selects the open Mediterranean polygon.
-# Never extend missing coastline. No imagery-derived invented shore.
-box=ogr.CreateGeometryFromWkt('POLYGON ((7.417 43.725,7.443 43.725,7.443 43.749,7.417 43.749,7.417 43.725))')
-co=ogr.Geometry(ogr.wkbMultiLineString)
-for g in coast: co.AddGeometry(g)
-noded=co.Intersection(box).Union(box.Boundary()); polys=noded.Polygonize(); seed=ogr.CreateGeometryFromWkt('POINT (7.442 43.726)')
-sea=[]
-for i in range(polys.GetGeometryCount()):
- g=polys.GetGeometryRef(i)
- if g.Contains(seed):sea.append(g.Clone())
-if len(sea)!=1: raise RuntimeError(f'coastline polygonization failed; found {len(sea)} sea polygons')
-add('land',box.Difference(sea[0]),{'derived_from':'Complement of real OSM coastline sea polygon within bounded AOI; background only, no assumption of landuse'})
-add('sea',sea[0],{'natural':'water','name':'Mediterranean Sea','derived_from':'OSM coastline clipped at declared AOI; no extrapolation'})
+# Base ground is a neutral terrain background, not inferred land use. Only
+# derive sea where an explicitly known sea seed and actual coastline partition
+# a bounded rectangle. Never extend missing coastline or guess water elsewhere.
+mask_bounds=None; sea=[]; is_monaco=pbf_record['sha256']==PBF_SHA
+seed=args.sea_seed
+if is_monaco and seed is None:
+    try:mask_bounds=bbox_intersection(selected,[7.417,43.725,7.443,43.749])
+    except ValueError:mask_bounds=None
+    seed=next(([x,y] for x,y in [(7.442,43.726),(7.436,43.731),(7.433,43.732)] if mask_bounds and mask_bounds[0]<x<mask_bounds[2] and mask_bounds[1]<y<mask_bounds[3]),None)
+elif seed:mask_bounds=selected
+if mask_bounds and seed and coast:
+    mask=rectangle(mask_bounds); point=ogr.CreateGeometryFromWkt(f'POINT ({seed[0]} {seed[1]})')
+    if mask.Contains(point):
+        co=ogr.Geometry(ogr.wkbMultiLineString)
+        for g in coast:co.AddGeometry(g)
+        clipped=co.Intersection(mask)
+        if clipped is not None and not clipped.IsEmpty():
+            polys=clipped.Union(mask.Boundary()).Polygonize()
+            for i in range(polys.GetGeometryCount()):
+                g=polys.GetGeometryRef(i)
+                if g.Contains(point) and g.GetArea()<mask.GetArea()*0.999999:sea.append(g.Clone())
+if len(sea)==1:
+    add('land',box.Difference(sea[0]),{'derived_from':'Neutral terrain background; coastline-derived sea removed'},False)
+    add('sea',sea[0],{'natural':'water','derived_from':'Actual OSM coastline polygonized with approved sea seed; no extrapolation'},False)
+else:
+    if args.sea_seed:raise ValueError('Selected coastline does not fully partition the requested bounds at --sea-seed; no sea guessed')
+    mask_bounds=None;add('land',box,{'derived_from':'Neutral terrain background; no assumptions about land use'},False)
+# Generate a default camera from selected region, using curated Monaco center only
+# when present. For unknown regions, choose an occupied cell of a bounded grid.
+style=json.loads((SCRIPT/'style.json').read_text(encoding='utf-8'))
+out.update(illustrative_vehicles(out['major-roads']+out['minor-roads'],args.vehicles_per_km,args.vehicle_seed))
+style['layers'].extend(vehicle_layers())
+style['layers']=[layer for layer in style['layers'] if out[layer['id']]]
+w,south,e,n=selected
+if is_monaco and w<7.4293<e and south<43.738<n:lon,lat=7.4293,43.738; zoom=17
+else:
+    bins=collections.Counter();positions={}
+    for key in ('buildings','major-roads','minor-roads','parks','forest'):
+        for feature in out[key]:
+            g=ogr.CreateGeometryFromJson(json.dumps(feature['geometry']));en=g.GetEnvelope();lon=(en[0]+en[1])/2;lat=(en[2]+en[3])/2
+            x=min(15,max(0,int((lon-w)/(e-w)*16)));y=min(15,max(0,int((lat-south)/(n-south)*16)))
+            bins[x,y]+=1;positions[x,y]=(lon,lat)
+    lon,lat=positions[bins.most_common(1)[0][0]] if bins else ((w+e)/2,(south+n)/2)
+    zoom=max(10,min(18,int(math.log2(360/max(e-w,n-south)))+1))
+style['view']={'lon':lon,'lat':lat,'zoom':zoom}
+image_record=None
+image_path=data/'real-imagery.tif'
+if args.imagery or image_path.exists():
+    if args.imagery:
+        with args.imagery.open('rb') as f:
+            if f.read(4) not in (b'II*\0',b'MM\0*',b'II+\0',b'MM\0+'):raise ValueError('Imagery must be a physical GeoTIFF/COG')
+    image_record=acquire(image_path,url=None,expected=None,cap=128*1024**2,local=args.imagery,ledger=ledger,key='imagery')
+    old_credit=previous.get('source',{}).get('imagery',{}).get('attribution')
+    credit=args.imagery_attribution or old_credit
+    if not credit:raise ValueError('Imagery has no recorded attribution; specify --imagery-attribution')
+    if old_credit and credit!=old_credit:raise ValueError('Imagery attribution changed; choose fresh --work')
+    image=gdal.Open(str(image_path),gdal.GA_ReadOnly)
+    if not image or image.GetDriver().ShortName!='GTiff' or not image.GetProjectionRef() or image.RasterCount not in (1,3,4) or image.RasterXSize*image.RasterYSize>64_000_000:raise ValueError('Unsupported imagery raster: need physical georeferenced TIFF, ≤64M pixels, 1/3/4 bands')
+    transform=image.GetGeoTransform(can_return_null=True)
+    if transform is None:raise ValueError('Imagery lacks a geographic transform')
+    image_record=dict(image_record,attribution=credit,layer_id='real-imagery',not_synthetic=True,dimensions=[image.RasterXSize,image.RasterYSize])
+    image=None;atomic_json(ledger_path,ledger)
+    style['layers'].append({'id':'real-imagery','title':'Real georeferenced imagery (optional)','kind':'raster','path':'data/real-imagery.tif','visible':False,'opacity':1.0})
+    style['attribution']+=' | '+credit
+
+# Match selected PBF extent exactly. Offline tile overrides must match
+# geographic cell and numeric DEM metadata. No replacement imagery or fake elevations.
+dem_cache=src/'dem';dem_cache.mkdir(exist_ok=True)
+if dem_cache.is_symlink() or any(x.is_symlink() for x in dem_cache.iterdir()):raise ValueError('Refusing symlinked DEM cache')
+if args.dem and len(tile_plan)!=1:raise ValueError('--dem is only for a single matching 1° tile; use --dem-dir for multiple')
+records=[];paths=[];budget=DEM_TOTAL_CAP
+for la,lo,key in tile_plan:
+    path=dem_cache/(key+'.tif');source_url=f'{DEM_ROOT}{key}/{key}.tif'
+    local=args.dem or (args.dem_dir/(key+'.tif') if args.dem_dir else None)
+    historical=src/'copdem-glo30-n43e007.tif'
+    if not local and key=='Copernicus_DSM_COG_10_N43_00_E007_00_DEM' and historical.exists():local=historical
+    expected=MONACO_DEM_SHA if key=='Copernicus_DSM_COG_10_N43_00_E007_00_DEM' else None
+    record=acquire(path,url=source_url,expected=expected,cap=min(DEM_TILE_CAP,budget),local=local,ledger=ledger,key=key)
+    validate_dem_tile(gdal,path,la,lo);atomic_json(ledger_path,ledger)
+    records.append(record);paths.append(str(path));budget-=record['bytes']
+# Explicit output resolution: never upsample native ~30m data; large extents
+# get coarser resolution under a bounded 900k-cell budget. Record actual resolution.
+resolution=max(1/3600,math.sqrt((e-w)*(n-south)/850000))
+vrt=gdal.BuildVRT(str(Path(staging.name)/'mosaic.vrt'),paths)
+if vrt is None:raise ValueError('Could not construct real DEM mosaic')
+ras=gdal.Warp(str(data/'dem-native.tif'),vrt,format='GTiff',outputBounds=selected,xRes=resolution,yRes=resolution,dstSRS='EPSG:4326',resampleAlg='bilinear',dstNodata=-9999,creationOptions=['COMPRESS=DEFLATE','TILED=YES'])
+if ras is None or ras.RasterXSize*ras.RasterYSize>1_000_000:raise ValueError('DEM mosaic exceeds bounded output cells')
+import numpy as np
+heights_array=ras.GetRasterBand(1).ReadAsArray();valid=np.isfinite(heights_array)&(heights_array!=-9999)
+if not np.any(valid):raise ValueError('Actual DEM has no valid heights inside selected PBF extent')
+dem_info={'bbox':selected,'nodata':-9999,'grid_size':[ras.RasterXSize,ras.RasterYSize],'resolution_degrees':[ras.GetGeoTransform()[1],-ras.GetGeoTransform()[5]],'valid_cells':int(valid.sum()),'coverage_fraction':float(valid.mean()),'min_m':float(heights_array[valid].min()),'max_m':float(heights_array[valid].max())}
+ras=None;vrt=None
+zone=min(60,max(1,int(((w+e)/2+180)//6)+1));epsg=(32600 if (south+n)/2>=0 else 32700)+zone
+registry=[{'id':'region-copdem','title':'Copernicus GLO-30 DSM (EGM2008 metres)','path':'data/dem-native.tif','target_epsg':epsg,'units':'metres'}]
 for k,v in out.items():
  (data/(k+'.geojson')).write_text(json.dumps({'type':'FeatureCollection','features':v},ensure_ascii=False,separators=(',',':')),encoding='utf-8')
-# One universal style includes normal 2D paint and optional 3D assets/materials.
-style=json.loads((SCRIPT/'style.json').read_text(encoding='utf-8'))
-style['layers']=[layer for layer in style['layers'] if out[layer['id']]]
-(root/'config.json').write_text(json.dumps(style,indent=2,ensure_ascii=False),encoding='utf-8')
-# Explicit no-data remains metadata; source crop has no void pixels.
-gdal.Translate(str(data/'dem-native.tif'),str(src/'copdem-glo30-n43e007.tif'),projWin=[7.403,43.761,7.455,43.720],noData=-9999,creationOptions=['COMPRESS=DEFLATE','TILED=YES'])
-(root/'dem-registry.json').write_text(json.dumps([{'id':'monaco-copdem','title':'Copernicus GLO-30 DSM (EGM2008 metres)','path':'data/dem-native.tif','target_epsg':32632,'units':'metres'}],indent=2))
+atomic_json(root/'dem-registry.json',registry);atomic_json(root/'config.json',style)
 counts={k:len(v) for k,v in sorted(out.items())}
-heights=collections.Counter('supplied height' if f['properties'].get('height') else 'building:levels only' if f['properties'].get('building:levels') else 'no source height or levels' for f in out['buildings'])
-print('counts',counts,'building source height provenance',dict(heights),'sea polygon area deg²',sea[0].GetArea())
-
-manifest = {
-    'synthetic_not_satellite_imagery': True,
-    'source': {'osm': {'url': PBF[0], 'sha256': PBF[1], 'publisher_md5': '6de4ee2f1049aef660f4361beac2f0a4', 'license': 'ODbL 1.0', 'attribution_url': 'https://www.openstreetmap.org/copyright'},
-    'dem': {'url': DEM[0], 'sha256': DEM[1], 'license': LICENSE, 'source_type': 'DSM, nominal 30m, WGS84/EGM2008 numeric metres', 'attribution': style['attribution']}},
-    'dem_crop': {'bbox': [7.403,43.720,7.455,43.761], 'nodata': -9999, 'resolution_degrees': 1/3600},
-    'sea_mask_bbox':[7.417,43.725,7.443,43.749], 'feature_counts': counts, 'building_heights': dict(heights),
-    'files': {str(p.relative_to(root)):{'bytes':p.stat().st_size,'sha256':sha(p)} for p in list(data.glob('*.geojson'))+list(data.glob('*.tif'))+[root/'config.json',root/'dem-registry.json']},
-    'gdal': gdal.VersionInfo(),
-}
-(root/'manifest.json').write_text(json.dumps(manifest,indent=2,ensure_ascii=False), encoding='utf-8')
-g=None; f=None; s=None; staging.cleanup()
-print(f'Prepared {root}; no database used. Render only synthetic imagery, preserve source attribution.')
+height_counts=collections.Counter('supplied height' if f['properties'].get('height') else 'building:levels only' if f['properties'].get('building:levels') else 'no source height or levels' for f in out['buildings'])
+manifest={'synthetic_not_satellite_imagery':True,'source':{'osm':dict(pbf_record,license='ODbL 1.0',attribution_url='https://www.openstreetmap.org/copyright',header_bbox=header_bbox),'dem':{'tiles':records,'license':LICENSE,'source_type':'DSM, nominal 30m, WGS84/EGM2008 numeric metres','attribution':style['attribution']}},'bbox':selected,'bbox_basis':basis,'dem_crop':dem_info,'sea_mask_bbox':mask_bounds,'feature_counts':counts,'building_heights':dict(height_counts),'illustrative_vehicles':{'not_observed_traffic':True,'density_per_km':args.vehicles_per_km,'seed':args.vehicle_seed},'camera':style['view'],'files':{str(p.relative_to(root)):{'bytes':p.stat().st_size,'sha256':sha(p)} for p in list(data.glob('*.geojson'))+list(data.glob('*.tif'))+[root/'config.json',root/'dem-registry.json']},'gdal':gdal.VersionInfo()}
+if image_record:manifest['source']['imagery']=image_record
+atomic_json(root/'manifest.json',manifest)
+(root/'gallery').mkdir(exist_ok=True)
+g=None;f=None;s=None;staging.cleanup()
+print(f'Prepared {root}: extent={selected}, DEM tiles={len(records)}, grid={dem_info["grid_size"]}, features={counts}. No DB used; synthetic output only.')

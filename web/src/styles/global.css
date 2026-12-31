@@ -529,7 +529,7 @@
 /* Experimental 3D PNG view. No native browser pitch: PNG already contains baked mesh perspective cues. */
 .oblique-controls summary{cursor:pointer;white-space:nowrap;list-style:none;padding:8px 11px;font-size:12px;font-weight:650;color:var(--text)}
 .oblique-controls summary::-webkit-details-marker{display:none}
-.oblique-control-menu{max-height:calc(100dvh - 120px);overflow-y:auto;position:absolute;top:calc(100% + 6px);right:0;width:210px;max-width:calc(100vw - 24px);z-index:5;display:grid;gap:8px;padding:12px;background:var(--panel);color:var(--text);border:1px solid var(--line);border-radius:12px;box-shadow:0 12px 32px rgba(0,0,0,.2)}
+.oblique-control-menu{max-height:calc(100dvh - 120px);overflow-y:auto;position:absolute;top:calc(100% + 6px);right:0;width:320px;max-width:calc(100vw - 24px);z-index:5;display:grid;gap:10px;padding:12px;background:var(--panel);color:var(--text);border:1px solid var(--line);border-radius:12px;box-shadow:0 12px 32px rgba(0,0,0,.2)}
 .oblique-control-menu small{font-size:10px;color:var(--muted)}
 @media(max-width:850px){.workspace-nav:has(.oblique-tab){grid-template-columns:repeat(5,minmax(0,1fr))}.workspace-nav .oblique-tab{white-space:normal;overflow-wrap:anywhere}}
 
@@ -537,3 +537,19 @@
 .search-settings-row{display:flex;align-items:flex-end;gap:8px}.search-settings-row>.field,.search-settings-row>.studio-liquid-field{flex:1;min-width:0}
 .search-provider-info{position:relative;flex:none}.search-provider-info>summary{list-style:none;display:flex;align-items:center;justify-content:center;cursor:pointer;width:30px;height:30px;border:1px solid var(--line);border-radius:8px;color:var(--muted)}
 .search-provider-info>summary::-webkit-details-marker{display:none}.search-provider-info-body{font-size:11px;line-height:1.45;overflow-wrap:anywhere;position:absolute;right:0;top:calc(100% + 5px);width:min(270px,70vw);background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:10px;box-shadow:var(--shadow);z-index:10}.search-provider-info-body p{margin:5px 0;padding:0}.search-provider-info-body a{color:var(--accent);text-decoration:underline}
+
+/* The rendering controls and per-layer scene controls are independent editors. */
+.scene-editor-heading{display:flex;align-items:center;justify-content:space-between;gap:8px}
+.scene-editor-heading strong{font-size:13px}
+.scene-editor-tabs{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:5px}
+.scene-editor-tabs button{min-width:0;white-space:normal!important;overflow-wrap:anywhere;min-height:32px}
+.scene-editor-tabs button[aria-pressed=true]{background:var(--accent-soft);color:var(--accent)}
+.scene-editor-content{display:grid;gap:10px}
+@media(max-width:600px){.oblique-controls summary{max-width:110px;overflow:hidden;text-overflow:ellipsis;padding-inline:5px}.oblique-control-menu{position:fixed;top:64px;left:8px;right:auto;width:min(320px,calc(100vw - 16px));max-height:calc(100dvh - 120px)}}
+
+.scene-gallery{border-top:1px solid var(--line);padding-top:8px}.scene-gallery-body{display:grid;gap:8px;margin-top:8px}.scene-gallery-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:6px}.scene-gallery-grid button{display:grid;gap:4px;white-space:normal!important;text-align:start;padding:4px;min-width:0}.scene-gallery-grid img,.scene-gallery-body figure img{display:block;width:100%;height:auto;border-radius:6px;object-fit:contain}.scene-gallery-body figure{margin:0;display:grid;gap:4px}.scene-gallery-body figcaption{font-size:11px;overflow-wrap:anywhere}
+.oblique-controls summary{display:flex;align-items:center;justify-content:center;min-height:34px}
+
+.scene-weather-source{display:grid;gap:8px;padding:8px;border:1px solid var(--line);border-radius:8px}.scene-weather-source a{color:var(--accent)}
+.oblique-control-menu{left:50%;right:auto;transform:translateX(-50%)}
+@media(max-width:600px){.oblique-control-menu{position:absolute;top:calc(100% + 6px);left:50%;right:auto;transform:translateX(-50%);width:min(320px,calc(100vw - 24px))}}

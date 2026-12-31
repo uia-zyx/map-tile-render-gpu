@@ -1,4 +1,4 @@
-name: rustmap-monaco-scene3d
+name: rustmap-regional-scene3d
 x-base: &base
   image: rustmap-scene3d:local
   build:
@@ -27,7 +27,8 @@ services:
       MAP_OBLIQUE_BACKEND: "${MAP_OBLIQUE_BACKEND:-auto}"
       MAP_BIND: 0.0.0.0:8080
       MAP_DISK_TILE_CACHE_MODE: "${MAP_DISK_TILE_CACHE_MODE:-read-write}"
-      MAP_DISK_TILE_CACHE_EPOCH: monaco-scene3d-v1
+      MAP_DISK_TILE_CACHE_EPOCH: regional-scene3d-v2
+      MAP_SCENE_GALLERY_DIR: /app/projects/gallery
       MAP_DISK_TILE_CACHE_DIR: /app/store/cache/scene-png
       MAP_DISK_TILE_CACHE_MAX_MIB: "1024"
       MAP_DISK_TILE_CACHE_TTL_SECS: "86400"
@@ -35,7 +36,7 @@ services:
   gallery:
     <<: *base
     profiles: [gallery]
-    entrypoint: ["/usr/bin/python3", "/example/gallery.py", "http://renderer:8080", "/app/projects/gallery"]
+    entrypoint: ["/usr/bin/python3", "/example/gallery.py", "http://renderer:8080", "/app/projects/gallery", "--manifest", "/app/projects/manifest.json"]
     depends_on:
       renderer:
         condition: service_healthy

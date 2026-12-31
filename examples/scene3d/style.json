@@ -525,7 +525,15 @@
             "roughness": 0.78,
             "normal_strength": 0.32
           },
-          "fallback_height_m": 10
+          "fallback_height_m": 10,
+          "building_appearance": {
+            "seed": 1,
+            "variation": 0.8,
+            "roof_shape": "auto",
+            "roof_texture": true,
+            "facade_windows": true,
+            "detail_zoom": 18
+          }
         }
       }
     },

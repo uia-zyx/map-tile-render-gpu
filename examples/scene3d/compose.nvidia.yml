@@ -1,0 +1,26 @@
+# Strict NVIDIA Vulkan/PBR. WSL2 GPU-PV compute alone does not guarantee Vulkan.
+# If the graphics adapter is not actually exposed, startup/readiness fails.
+services:
+  renderer:
+    environment:
+      MAP_RENDERER: gpu
+      MAP_OBLIQUE_BACKEND: wgpu
+      MAP_GPU_BACKEND: vulkan
+      MAP_GPU_VENDOR: nvidia
+      MAP_REQUIRE_HARDWARE_GPU: "1"
+      NVIDIA_DRIVER_CAPABILITIES: compute,utility,graphics
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+    volumes:
+      - ./check_hardware.py:/opt/scene-check-hardware.py:ro
+    healthcheck:
+      test: ["CMD", "/usr/bin/python3", "/opt/scene-check-hardware.py", "--vendor", "nvidia"]
+      interval: 30s
+      timeout: 20s
+      retries: 4
+      start_period: 30s

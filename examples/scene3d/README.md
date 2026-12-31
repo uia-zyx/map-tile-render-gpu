@@ -1,10 +1,38 @@
-# Monaco · 3D tiles and synthetic satellite gallery
+# Regional 3D tiles · real OSM + DEM · synthetic satellite gallery
 
-A fully separate demo from the regional PostGIS/Tegola example. **Real** public OSM footprints, roads, vegetation and coastline, plus Copernicus GLO-30 surface elevations. The same saved style works in 2D and the 3D experimental renderer; 3D-specific materials and mesh assets are optional extensions. No PostgreSQL, existing project, existing cache or remote renderer is used. **Output images are simulated renders, not satellite observations.**
+Готовый независимый пример RustMap: любой компактный региональный OSM PBF, реальный Copernicus GLO-30 DSM для той же области, единый 2D/3D стиль, 3D-ассеты, галерея оптических эффектов. **Это синтетический рендер, а не наблюдение со спутника.** Existing project, cache and PostgreSQL are not touched.
+
+## Start with your own PBF
+
+Read the [Copernicus WorldDEM-30 licence](https://documentation.dataspace.copernicus.eu/APIs/SentinelHub/Data/DEM/resources/license/License-COPDEM-30.pdf), then run from this directory (Python with `osgeo`, GDAL command-line `ogr2ogr`, Pillow; RustMap executable from current integrated build):
+
+```sh
+python run.py --binary /path/to/map-tile-render-gpu --pbf /path/to/your-region.osm.pbf --accept-dem-license
+```
+
+Open <http://127.0.0.1:8087>. This one command validates the PBF, derives the default extent from its OSMHeader (GDAL feature extent only when header absent), computes the intersecting Copernicus degree tiles, downloads and verifies the bounded DEM inputs, builds the physical GeoTIFF mosaic, and loads the generated style and terrain registry. The terrain is automatically matched to **the selected PBF bounds**, not a separately hard-coded region. On Windows choose the GDAL-capable Python environment and full `.exe` path. `--port` chooses a different loopback port. `--backend cpu` selects CPU; `auto` selects a real supported WGPU backend or CPU fallback. `--cache off|write|read-write` controls only the generated PNG cache.
+
+For an explicit public online OSM source, pass e.g.:
+
+```sh
+python run.py --binary /path/to/map-tile-render-gpu --pbf-url https://download.geofabrik.de/europe/monaco-latest.osm.pbf --accept-dem-license --work work-monaco
+```
+
+Only explicit HTTPS Geofabrik `.osm.pbf` URLs and redirects within that host are allowed. Other source providers can be downloaded by the operator and passed as local files. Optionally add `--pbf-sha256` for a known independent checksum. Without it the downloaded bytes are hashed and recorded, but not represented as a publisher-signed check.
+
+Without `--pbf` or `--pbf-url`, the reproducible default uses the pinned [Geofabrik Monaco](https://download.geofabrik.de/europe/monaco/) archive `monaco-261230.osm.pbf`. Monaco's full declared extent includes part of the sea; the gallery has a curated city/harbor camera. If the dated file expires, retain the original local PBF or explicitly choose a current public URL with a new work directory. Do not silently substitute bytes while reproducing a pinned sample.
+
+### Large regions and offline use
+
+The PBF demo is deliberately bounded (128 MiB source, 250,000 renderable features, 16 intersecting 1° DEM tiles, 64 MiB per tile, 512 MiB total, and ≤1 million output DEM cells). For huge regions use the separate `examples/import` PostGIS workflow, or select a smaller extent inside the PBF header:
+
+```sh
+python run.py --binary /path/to/map-tile-render-gpu --pbf /path/to/region.osm.pbf --bbox 7.419 43.730 7.437 43.746 --work work-subset --accept-dem-license
+```
+
+The bbox syntax is **west south east north**, WGS84. The bounds above are an example in Monaco; choose your own region. A fresh `--work` must be empty; already prepared sources are immutable and verified on every rerun. Changing region or bbox requires a fresh work directory; no existing data is deleted. Antimeridian regions must be split explicitly. The automatic DEM mosaic uses native nominal 30m sample spacing for small regions and coarsens only when required by the bounded grid budget; actual grid spacing, valid-cell fraction, bounds, source hashes and elevation range are recorded in `manifest.json`. Geographic gaps or unavailable tiles are not invented. `--dem-dir` reuses matching Copernicus filenames from a local directory with no DEM network access; `--dem` is a convenience option for exactly one matching tile. Offline reruns reuse checksummed cached source files automatically. Optional `--sea-seed lon lat` identifies a known sea polygon only when the actual OSM coastline partitions the chosen bbox; incomplete coastline is never extrapolated and generic terrain background is not inferred land use.
 
 ## Docker (Windows / Linux)
-
-Read the [Copernicus WorldDEM-30 licence](https://documentation.dataspace.copernicus.eu/APIs/SentinelHub/Data/DEM/resources/license/License-COPDEM-30.pdf), then from this directory run:
 
 ```sh
 docker compose build
@@ -12,41 +40,42 @@ docker compose run --rm prepare --accept-dem-license
 docker compose up -d renderer
 ```
 
-Open <http://127.0.0.1:8087>. This uses a dedicated named volume and the current repository build, not a pulled production release. The prepare step is explicit and verifies SHA256. Re-running it reuses verified source bytes and regenerates only this example's generated files; it rejects mismatched input rather than overwriting it. Nothing is imported into your regional data store. No credentials are needed. To stop: `docker compose down` (retains data and the dedicated derived PNG cache; no user cache is accessed). The example cache is limited to 1024 MiB; set `MAP_DISK_TILE_CACHE_MODE=off` to disable it.
-
-Create the 12-image gallery from the actual running server; it uses only native PNG tile responses, assembling them into mosaics with no external image manipulation except captions:
+For a custom PBF put it in `inputs/your-region.osm.pbf` (ignored by Git), then prepare with:
 
 ```sh
-docker compose run --rm gallery
+docker compose run --rm prepare --pbf /example/inputs/your-region.osm.pbf --accept-dem-license
+```
+
+This volume is dedicated to the regional scene example. To choose another region without modifying the initialized named volume, use a different Compose project name (`docker compose -p rustmap-scene-other ...` consistently), or separate local `--work`. `docker compose down` stops services without deleting data. The example uses an actual current source build, not a pulled production release. The portable Compose does **not** require a physical graphics device; the strict optional NVIDIA override is documented below.
+
+## Gallery: actual PNG output, all images in one place
+
+With the local renderer running:
+
+```sh
+python gallery.py http://127.0.0.1:8087 work/gallery --manifest work/manifest.json --zoom 18
+python gallery.py http://127.0.0.1:8087 work/gallery --manifest work/manifest.json --zoom 19 --variants 13-mono,14-pan-070,15-pan-143,16-pan-blur,17-pan-motion,18-pan-vibration,19-pan-noise,20-pan-combined
+```
+
+Or with Compose:
+
+```sh
+docker compose run --rm gallery --zoom 18
+docker compose run --rm gallery --zoom 19 --variants 13-mono,14-pan-070,15-pan-143,16-pan-blur,17-pan-motion,18-pan-vibration,19-pan-noise,20-pan-combined
 docker compose cp renderer:/app/projects/gallery ./gallery
 ```
 
-The gallery contains individual PNGs, two comparison sheets, `gallery-metrics.json` (per-tile render time, backend, cache, terrain, checksums), and the complete source attribution in `ATTRIBUTION.txt`. It exits nonzero when a requested scene fails rather than silently presenting a partial set as successful. The default 2×2 tiles make a 512×512 scene; `docker compose run --rm gallery --span 4` makes 1024×1024 and takes longer. Use `--variants 01-3d-day,07-pan` to limit work. The server must report real DEM and the selected synthetic sensor mode; flat or unverified tiles are rejected.
+The native tile requests produce individual 512×512 images (2×2 tiles), comparison sheets, `gallery-metrics.json`, `ATTRIBUTION.txt`, and the local `catalog.json`. Add `--span 4` for 1024×1024, or `--lon`/`--lat` for a different camera within the prepared bounds. Each comparison uses the same camera and XYZ tile coordinates, and the same zoom. The default regional camera is chosen from usable PBF geometry, with a known Monaco city/harbor view when applicable. Optional z18/z19 sets get unique filenames and both remain available. On large regions choose a meaningful detailed view; near geographic dataset edges some tile pixels may be outside the coverage, so inspect the declared bounds.
 
-Set `MAP_OBLIQUE_BACKEND=cpu` to force the CPU reference backend, or use `auto` (default). `wgpu` is available only if the container actually has a compatible device; this portable Compose file does **not** configure physical NVIDIA/AMD/Intel passthrough. For hardware rendering, use the appropriate host runtime and explicit device configuration documented by RustMap. `MAP_SCENE_PORT` changes only the host port. No claim is made that this demo exercises physical GPU hardware by default.
+The 30 base variants include day/night, relief, optical color, pixel art, pure unfiltered grayscale (`mono`), panchromatic (`pan`) without effects at 0.7 m/pixel (70 cm/px), 0.7 pixels/metre (rounded 143 cm/px) and 1 m/pixel, plus isolated blur, directional motion, vibration-style motion + defocus, photon noise and combined effects. Source resolution is not improved by fine simulated GSD; neither noise nor blur claims to reproduce a particular real spacecraft. The gallery requires current native sensor capability and real DEM headers, validates every PNG, records SHA256/backend/cache/terrain/timing, and exits nonzero if any requested native render fails. Contact sheets caption and assemble actual native PNGs only; no image synthesis outside the renderer.
 
-## Local (one command with existing build)
-
-Requires Python with GDAL bindings and GDAL CLI (`ogr2ogr`), plus Pillow for the gallery. The Rust executable must include the experimental 3D API. From this directory:
-
-```sh
-python run.py --binary /path/to/map-tile-render-gpu --accept-dem-license
-```
-
-On Windows pass the full `.exe` path and use a Python environment that imports `osgeo`. On Debian/Ubuntu, `/usr/bin/python3` with `python3-gdal gdal-bin python3-pil` works. In a separate shell:
-
-```sh
-python gallery.py http://127.0.0.1:8087 gallery
-```
-
-The launcher uses `work/` by default, strips inherited `MAP_*` overrides so it cannot attach to your existing application store, and binds only loopback. `--port` sets a different port; `--work` must be a dedicated empty/new directory or a previously initialized demo directory. `--backend cpu` explicitly selects the reference renderer. `--cache off` disables the isolated derived PNG disk cache. `--pbf` and `--dem` accept exact pinned local inputs for offline preparation. The pinned Geofabrik download may cease to be published in future: keep the original file locally; silently substituting latest would not reproduce this fixture.
+**Editor integration contract:** The launcher and Compose set `MAP_SCENE_GALLERY_DIR` to the prepared gallery folder. The generated `catalog.json` version 1 includes `synthetic:true`, source SHA256, bbox, attribution, and items with ID, title, relative PNG basename, dimensions, SHA256, renderer backend, terrain, render parameters, and availability. The editor's gallery handler may expose only the validated manifest and matching basename PNGs from this configured local directory, not arbitrary filesystem paths. Generated images and input data are excluded from Git; the reproducible example directory itself is tracked. Re-running at another zoom adds those outputs; a catalog belonging to another region is refused rather than mixed.
 
 ## Provenance and visual limitations
 
-- Geofabrik [Monaco data](https://download.geofabrik.de/europe/monaco/), pinned 2026-12-30 PBF; publisher MD5 independently verified during fixture preparation. SHA256 is checked by the script. 1,621 building footprints, 667 OSM-mapped trees, 449 major roads, 732 minor roads, 2,231 paths, 15 forest and 179 park polygons. 52 buildings supply an explicit height, 461 supply number of floors, and 1,108 have no height/floor information and use the explicit estimated fallback. These are counts of source features, not independently surveyed object inventories. Trees/grass and lamp mesh appearances are illustrated by built-in CC0 library assets; scatter locations are simulated and not observed vegetation positions. Source tags are retained only as needed for style/geometry.
-- Copernicus public [GLO-30](https://copernicus-dem-30m.s3.amazonaws.com/readme.html), the N43 E007 tile. Native WGS84 grid cropped without resampling to approximately 7.403–7.455°E, 43.720–43.761°N. The numeric elevations use EGM2008 metres. This is a DSM, including buildings/vegetation, **not** a centimetre-scale bare-earth DEM; fine surface texture does not add actual geographic information.
-- The ocean and land background are derived by polygonizing the actual OSM coastline within a declared small bounding rectangle; no coastline was extrapolated. Render inside the covered region; neighboring France is not completely represented by this tiny extract.
-- Geometry is parsed with GDAL OSM/GEOS; generated GeoJSONs, config, DEM registry and SHA256 manifest are under `work/` or the Compose volume and are not committed. Styled controls include PBR water/vegetation/ground/masonry/asphalt, terrain, an illustrative night/day scene, monochrome and color optics, pixel art, haze, blur and noise. The synthetic GSD values control the visual filter, not actual spatial resolution of source observations. No actual traffic position or satellite sensor data is represented.
+- OSM Geofabrik extract or operator-selected **current** regional OSM PBF. The default Monaco PBF SHA256 is checked; its publisher MD5 was independently verified when creating this example. Default actual source counts: 1,621 building footprints (52 explicit height, 461 levels only, 1,108 estimated fallback), 667 mapped trees, 449 major roads, 732 minor roads, 2,231 paths, 15 forest + 179 park polygons. Other regions obtain their own measured counts in the manifest. Trees/grass and lamp mesh appearances are illustrated by built-in CC0 library assets; scatter locations are simulated, not observed tree positions.
+- Copernicus public [GLO-30](https://copernicus-dem-30m.s3.amazonaws.com/readme.html), WGS84/EGM2008 numeric metres. This is a DSM, including buildings/vegetation, **not** a centimetre-scale bare-earth DEM; fine surface texture does not add actual geographic information. Default DEM path is selected by PBF bounds; public availability and licence still apply. The actual source SHA256 is recorded for every tile and checked on cache reuse. Exact Monaco DEM SHA256 is pinned. No invented heights.
+- Generated OSM features and published source attributes are limited to geometry/style keys. Optional coastline-derived sea uses actual OSM coastline and a declared known sea point; it is not guessed for other regions. PBR materials/meshes and synthetic sensor effects are artistic render capabilities; a CPU fallback does not claim physical GPU PBR.
 
 ## Required attribution
 
@@ -57,3 +86,45 @@ Produced using Copernicus WorldDEM-30 © DLR e.V. 2010-2014 and © Airbus Defenc
 The organisations in charge of the Copernicus programme by law or by delegation do not incur any liability for any use of the Copernicus WorldDEM-30.
 
 No affiliation or endorsement implied. Keep this notice with distributed output. Built-in mesh/texture asset licences are retained by their respective engine asset catalogues.
+
+## GPU / NVIDIA on Docker Desktop WSL2
+
+Default `compose.yml` leaves 3D on automatic selection. To force the independent CPU fallback:
+
+```sh
+docker compose -f compose.yml -f compose.cpu.yml up -d renderer
+```
+
+For **strict physical NVIDIA Vulkan/PBR** (not CUDA raster and never software GPU), on a host with actual graphics passthrough enabled:
+
+```sh
+docker compose -f compose.yml -f compose.nvidia.yml config
+docker compose -f compose.yml -f compose.nvidia.yml up -d renderer
+docker compose -f compose.yml -f compose.nvidia.yml exec renderer /usr/bin/python3 /opt/scene-check-hardware.py --vendor nvidia
+```
+
+The override requests NVIDIA devices, `compute,utility,graphics` capabilities and Vulkan, selects the existing 2D WGPU backend and native 3D WGPU backend, and requires physical hardware. Its healthcheck queries **the actual native 3D capability endpoint** and rejects CPU, software Vulkan, OpenGL or any mismatching adapter. If WSL2 exposes only CUDA compute, the strict mode must fail instead of falsely advertising Vulkan. In that case use explicit CPU/auto locally, or a functioning Linux graphics-enabled host. This example does not implement a separate CUDA 3D raster engine.
+
+Official deployment references: [Docker Desktop WSL2 GPU-PV](https://docs.docker.com/desktop/features/gpu/), [Compose GPU device reservations](https://docs.docker.com/compose/how-tos/gpu-support/), [NVIDIA driver capability configuration](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/docker-specialized.html). WSL2 GPU-PV `nvidia-smi` success is insufficient proof of Vulkan graphics. For local native execution outside Docker choose `run.py --backend gpu --gpu-vendor nvidia`; it verifies native Vulkan/PBR before continuing and terminates only its own server on failure. `--backend wgpu` permits an explicit non-strict WGPU adapter when supported and does not guarantee physical hardware.
+
+### Illustrative vehicles (not observed traffic)
+
+The preparation optionally places sparse **synthetic** sedan/van point models
+on actual non-bridge/non-tunnel motor road lines. They do not represent real
+vehicles, traffic conditions or routing. The original PBF and road attributes
+remain unchanged. Separate generated layers are hidden in 2D and use tangent
+heading in the 3D renderer. Defaults: 5 models per km, deterministic seed 1.
+Set `--vehicles-per-km 0` to disable or choose up to 30; `--vehicle-seed` changes
+the placement. At overview zoom models are simplified; detailed vehicle meshes
+appear at z21. Both `prepare.py` and `run.py` accept these options.
+
+### Optional real imagery comparison
+
+Supply a locally downloaded, licensed, geographic GeoTIFF/COG with source credit (up to 128 MiB). The file is checksum-bound and remains outside Git. Only authorized real inputs are copied; no free basemap tile scraping.
+
+    python run.py --binary /path/to/map-tile-render-gpu --pbf /path/to/region.osm.pbf --imagery /path/to/ortho.tif --imagery-attribution 'Provider, dataset, licence' --accept-dem-license --work work-ortho
+    python gallery.py http://127.0.0.1:8087 work-ortho/gallery --manifest work-ortho/manifest.json --zoom 18 --imagery-layer real-imagery
+
+The source is hidden for standard 2D and synthetic PNG by default; enable it in the 3D editor's imagery panel. The hybrid PNG is a **render**, not an original satellite observation: underlying source imagery is real, while roofs, extrusions, clouds, seasons and sensor effects are estimated or simulated. Live 3D uses embedded glTF imagery and supports only the implemented interactive effects. The clean synthetic PNG variants never select this imagery.
+
+Weather: manual weather/season always works offline. The optional fixed public [Open-Meteo forecast API](https://open-meteo.com/en/docs) is non-commercial-only and requests a map centroid with operator consent; live model weather code is interpreted into synthetic atmosphere, not measured satellite cloud pixels. Attribution remains beside the returned weather information.

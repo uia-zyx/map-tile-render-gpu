@@ -24,5 +24,6 @@ export default {
  'Зерно':'Grain',
  'Фотонный (имитация)':'Shot noise (simulated)',
  'Полосы матрицы':'Sensor striping',
- 'Синтетическое изображение, не спутниковый снимок. GSD приблизительный, в проекции EPSG:3857; новых деталей не создаёт.':'Synthetic image, not satellite imagery. GSD is approximate in EPSG:3857; it does not add new source detail.'
+ 'Синтетическое изображение, не спутниковый снимок. GSD приблизительный, в проекции EPSG:3857; новых деталей не создаёт.':'Synthetic image, not satellite imagery. GSD is approximate in EPSG:3857; it does not add new source detail.',
+ 'Разнообразить здания':'Vary building appearance','Форма крыши':'Roof shape','По тегам и форме':'From tags and footprint','Плоская':'Flat','Двускатная':'Gabled','Вальмовая':'Hipped','Односкатная':'Shed','Разнообразие материалов':'Material variation','Рисунок кровли':'Roof pattern','Условные окна на фасадах':'Illustrative facade windows','Детали зданий с уровня z':'Building details from zoom z','Вариант материалов зданий':'Building material seed','Форма и материалы крыш при отсутствии тегов условные. Контур и заданная максимальная высота сохраняются.':'Untagged roof shapes and materials are illustrative. Original footprints and supplied maximum heights are preserved.'
 };

@@ -55,9 +55,12 @@ impl TerrainGrid {
             if let Some(v)=self.faces(xx,yy).into_iter().flatten().find_map(|f|height_on_face(f,p)){return Some(v)}
         }}None
     }
-    pub fn append(&self,mesh:&mut Mesh,color:[u8;3])->Result<usize,Error>{
+    pub fn append(&self,mesh:&mut Mesh,color:[u8;3])->Result<usize,Error>{self.append_with_occluders(mesh,color,false)}
+    /// Retain off-screen DEM source faces for directional visibility, while
+    /// draped style overlays retain the existing strictly camera-visible crop.
+    pub fn append_with_occluders(&self,mesh:&mut Mesh,color:[u8;3],include_offscreen:bool)->Result<usize,Error>{
         let mut count=0;mesh.set_dem_surface(true);
-        for y in 0..self.height-1{for x in 0..self.width-1{for f in self.faces(x,y).into_iter().flatten(){if self.visible(f){mesh.triangle(f,color,0,true)?;count+=1}}}}Ok(count)
+        for y in 0..self.height-1{for x in 0..self.width-1{for f in self.faces(x,y).into_iter().flatten(){if include_offscreen||self.visible(f){mesh.triangle(f,color,0,true)?;count+=1}}}}Ok(count)
     }
     /// Rigid placement per source feature. Omit a feature if its footprint
     /// anchor has no measured DEM coverage; suppress flat-plane shadow proxies.

@@ -1,0 +1,64 @@
+//! Operator-configured, read-only demonstration gallery. Never a general local file server.
+use super::*;
+use std::path::{Path,PathBuf};
+use sha2::{Digest,Sha256};
+const MAX_CATALOG:u64=512*1024;
+const MAX_PNG:u64=24*1024*1024;
+fn missing()->ApiError{ApiError(StatusCode::NOT_FOUND,"3D example gallery unavailable".into())}
+fn file_name(name:&str)->bool{
+ !name.starts_with('.')&&!name.contains("..")&&name.len()<=128&&name.ends_with(".png")&&name.bytes().all(|c|c.is_ascii_alphanumeric()||matches!(c,b'.'|b'-'|b'_'))
+}
+async fn bounded(root:&Path,name:&str,limit:u64)->ApiResult<Vec<u8>>{
+ use tokio::io::AsyncReadExt;
+ let p=tokio::fs::canonicalize(root.join(name)).await.map_err(|_|missing())?;
+ if p.parent()!=Some(root){return Err(missing())}
+ let meta=tokio::fs::metadata(&p).await.map_err(|_|missing())?;
+ if !meta.is_file()||meta.len()>limit{return Err(missing())}
+ let mut file=tokio::fs::File::open(p).await.map_err(|_|missing())?.take(limit+1);let mut bytes=Vec::new();
+ file.read_to_end(&mut bytes).await.map_err(|_|missing())?;
+ if bytes.len() as u64>limit{return Err(missing())}Ok(bytes)
+}
+fn catalog_valid(data:&serde_json::Value)->bool{
+ if data["version"].as_u64()!=Some(1)||data["synthetic"].as_bool()!=Some(true){return false}
+ let Some(items)=data["items"].as_array() else{return false};
+ if items.len()>256{return false}
+ let mut names=std::collections::HashSet::new();
+ items.iter().all(|v|{
+  let Some(name)=v["file"].as_str() else{return false};
+  let Some(sha)=v["sha256"].as_str() else{return false};
+  file_name(name)&&names.insert(name)&&sha.len()==64&&sha.bytes().all(|c|c.is_ascii_hexdigit())&&
+   v["title"].as_str().is_some_and(|s|!s.is_empty()&&s.len()<512)&&
+   [ "width", "height" ].iter().all(|k|v[*k].as_u64().is_some_and(|n|(1..=4096).contains(&n)))
+ })
+}
+async fn root_and_catalog()->ApiResult<(PathBuf,serde_json::Value)>{
+ if request_guard::public_viewer_enabled(){return Err(missing())}
+ let root=std::env::var_os("MAP_SCENE_GALLERY_DIR").ok_or_else(missing)?;
+ let root=tokio::fs::canonicalize(root).await.map_err(|_|missing())?;
+ let bytes=bounded(&root,"catalog.json",MAX_CATALOG).await?;
+ let data:serde_json::Value=serde_json::from_slice(&bytes).map_err(|_|missing())?;
+ if !catalog_valid(&data){return Err(missing())}Ok((root,data))
+}
+pub(super) async fn serve(AxPath(name):AxPath<String>)->ApiResult<Response>{
+ let (root,data)=root_and_catalog().await?;
+ if name=="catalog.json"{return Ok(([(header::CACHE_CONTROL,"no-store")],Json(data)).into_response())}
+ if !file_name(&name){return Err(missing())}
+ let item=data["items"].as_array().and_then(|v|v.iter().find(|i|i["file"].as_str()==Some(name.as_str()))).ok_or_else(missing)?;
+ if item["available"].as_bool()==Some(false){return Err(missing())}
+ let bytes=bounded(&root,&name,MAX_PNG).await?;
+ if !bytes.starts_with(b"\x89PNG\r\n\x1a\n")||Sha256::digest(&bytes).iter().map(|b|format!("{b:02x}")).collect::<String>()!=item["sha256"].as_str().unwrap_or("").to_ascii_lowercase(){return Err(missing())}
+ Ok(([(header::CONTENT_TYPE,"image/png"),(header::CACHE_CONTROL,"no-store")],bytes).into_response())
+}
+#[cfg(test)]mod tests{
+ use super::*;
+ #[test]fn only_manifest_pngs(){
+  assert!(file_name("01-clean.png"));for s in ["../secret.png","a/b.png",".hidden.png","x..png","x.svg","secret.txt"]{assert!(!file_name(s))}
+  let mut v=serde_json::json!({"version":1,"synthetic":true,"items":[{"id":"one","file":"one.png","sha256":"a".repeat(64),"width":512,"height":512,"title":"Render"}]});
+  assert!(catalog_valid(&v));v["items"][0]["file"]="../secret.png".into();assert!(!catalog_valid(&v));
+ }
+ #[tokio::test]async fn bounded_refuses_symlink_escape(){
+  let dir=tempfile::tempdir().unwrap();let outside=tempfile::NamedTempFile::new().unwrap();
+  #[cfg(unix)]{std::os::unix::fs::symlink(outside.path(),dir.path().join("escape.png")).unwrap();assert!(bounded(dir.path(),"escape.png",64).await.is_err());}
+  tokio::fs::write(dir.path().join("large.png"),[0;65]).await.unwrap();assert!(bounded(dir.path(),"large.png",64).await.is_err());
+ }
+}
