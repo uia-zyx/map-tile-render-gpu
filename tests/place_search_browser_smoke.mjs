@@ -86,7 +86,7 @@ try{
  assert.ok(!await evaluate("document.querySelector('.place-search')"));
  if(process.argv[4]==='disabled'){
   await click('button[aria-label="Поиск места"]');
-  await until("document.querySelector('.place-search')?.textContent.includes('MAP_NOMINATIM_ENDPOINT')&&document.querySelector('.place-search')?.textContent.includes('MAP_NOMINATIM_PUBLIC=1')&&!!document.querySelector('.place-search a[href*=nominatim]')&&document.querySelector('.place-search-submit').disabled",'disabled search remains visible with setup hint');
+  await until("document.querySelector('.place-search')?.textContent.includes('MAP_NOMINATIM_ENDPOINT')&&document.querySelector('.place-search')?.textContent.includes('MAP_NOMINATIM_PUBLIC=1')&&!!document.querySelector('.place-search a[href*=nominatim]')&&document.querySelector('.place-search-submit').disabled&&!document.querySelector('.search-provider-info').open",'disabled search remains visible with setup hint');
   await enter('.place-search input','Тула');
   await send('Input.dispatchKeyEvent',{type:'keyDown',key:'Enter',code:'Enter',windowsVirtualKeyCode:13});
   await send('Input.dispatchKeyEvent',{type:'keyUp',key:'Enter',code:'Enter',windowsVirtualKeyCode:13});
@@ -98,7 +98,7 @@ try{
  await click('button[aria-label="Поиск места"]');
  await until("document.activeElement===document.querySelector('.place-search input')",'search opens and focuses the input');
  if(publicUi){
-  await until("document.querySelector('.place-search-notice')?.textContent.includes('OSMF Nominatim')&&document.querySelector('.place-search-notice')?.textContent.includes('личные данные')&&!!document.querySelector('.place-search-notice a[href*=\"nominatim\"]')&&!!document.querySelector('.place-search-notice a[href*=\"copyright\"]')",'public policy, privacy and attribution appear before submission');
+  await until("document.querySelector('.search-provider-info-body')?.textContent.includes('Nominatim')&&document.querySelector('.search-provider-info-body')?.textContent.includes('личные данные')&&!!document.querySelector('.search-provider-info-body a[href*=\"nominatim\"]')&&!!document.querySelector('.search-provider-info-body a[href*=\"copyright\"]')&&!document.querySelector('.search-provider-info').open",'public policy, privacy and attribution appear before submission');
   assert.equal(await evaluate('window.__searchPosts'),0);
  }
  await enter('.place-search input','Тул');
@@ -123,7 +123,7 @@ try{
  await until("!!document.querySelector('button[aria-label=\"Find a place\"]')",'English search');
  await click('button[aria-label="Find a place"]');
  await until("document.activeElement===document.querySelector('.place-search input')",'mobile input focus');
- if(publicUi)await until("document.querySelector('.place-search-notice')?.textContent.includes('Do not enter personal data')&&document.querySelector('.place-search-notice')?.textContent.includes('1 request/s')",'public English privacy and policy');
+ if(publicUi)await until("document.querySelector('.search-provider-info-body')?.textContent.includes('Do not enter personal data')&&document.querySelector('.search-provider-info-body')?.textContent.includes('1 request/s')&&!document.querySelector('.search-provider-info').open",'public English privacy and policy');
  await enter('.place-search input','Tula');
  await until("!document.querySelector('.place-search-submit').disabled",'mobile configured');
  await delay(1100);

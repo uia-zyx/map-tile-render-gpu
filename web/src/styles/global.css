@@ -526,3 +526,8 @@
 .map-attribution a{color:inherit;text-decoration:underline;text-underline-offset:2px}
 
 .map-credit-detail{display:inline-block;margin-left:6px;vertical-align:middle}.map-credit-detail[open]{display:block;margin-left:0}
+
+/* Provider details remain opt-in, not permanent explanatory banners. */
+.search-settings-row{display:flex;align-items:flex-end;gap:8px}.search-settings-row>.field,.search-settings-row>.studio-liquid-field{flex:1;min-width:0}
+.search-provider-info{position:relative;flex:none}.search-provider-info>summary{list-style:none;display:flex;align-items:center;justify-content:center;cursor:pointer;width:30px;height:30px;border:1px solid var(--line);border-radius:8px;color:var(--muted)}
+.search-provider-info>summary::-webkit-details-marker{display:none}.search-provider-info-body{font-size:11px;line-height:1.45;overflow-wrap:anywhere;position:absolute;right:0;top:calc(100% + 5px);width:min(270px,70vw);background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:10px;box-shadow:var(--shadow);z-index:10}.search-provider-info-body p{margin:5px 0;padding:0}.search-provider-info-body a{color:var(--accent);text-decoration:underline}
