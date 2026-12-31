@@ -14,3 +14,5 @@ pub mod cuda;
 
 pub mod oblique_raster;
 pub mod oblique_scene;
+
+pub mod oblique_pbr;

@@ -16,14 +16,18 @@ pub struct SceneStyle {
     /// Estimated, never reported as a measured/natively supplied height.
     pub fallback_height_m: f64,
     pub color: Option<[u8;3]>,
+    /// Saved procedural GPU PBR surface; CPU reference ignores it.
+    #[serde(skip_serializing_if="Option::is_none")]
+    pub material: Option<super::oblique_pbr::PbrMaterial>,
 }
-impl Default for SceneStyle { fn default()->Self { Self{role:Role::Auto,height_field:"height".into(),levels_field:"building:levels".into(),level_height_m:3.2,fixed_height_m:None,fallback_height_m:10.,color:None} } }
+impl Default for SceneStyle { fn default()->Self { Self{role:Role::Auto,height_field:"height".into(),levels_field:"building:levels".into(),level_height_m:3.2,fixed_height_m:None,fallback_height_m:10.,color:None,material:None} } }
 impl SceneStyle {
  pub fn validate(&self)->anyhow::Result<()> {
   let field=|s:&str|!s.is_empty()&&s.len()<=128&&s.chars().all(|c|c.is_alphanumeric()||matches!(c,'_'|':'|'.'|'-'));
   anyhow::ensure!(field(&self.height_field)&&field(&self.levels_field),"invalid 3D height field");
   let height=|n:f64|n.is_finite()&&(0.5..=super::oblique_raster::MAX_HEIGHT_M).contains(&n);
   anyhow::ensure!(height(self.fallback_height_m)&&self.fixed_height_m.is_none_or(height)&&self.level_height_m.is_finite()&&(1.0..=8.0).contains(&self.level_height_m),"invalid bounded 3D height");
+  if let Some(material)=self.material {material.validate()?;anyhow::ensure!(material.displacement_m==0.,"saved 3D tile sources are not yet tessellated DEM surfaces; vertex displacement is available through the native mesh API only");}
   Ok(())
  }
 }

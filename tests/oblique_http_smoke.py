@@ -13,7 +13,7 @@ def get(base,path):
  return body,{k.lower():v for k,v in headers.items()},(time.perf_counter()-t)*1000
 with socket.socket() as sock:sock.bind(('127.0.0.1',0));port=sock.getsockname()[1]
 base=f'http://127.0.0.1:{port}';temp=tempfile.TemporaryDirectory(prefix='rustmap-oblique-smoke-');tmp=Path(temp.name);env={k:v for k,v in os.environ.items() if not k.startswith('MAP_')}
-env.update(MAP_CONFIG=str(ROOT/'config.json'),MAP_RENDERER='cpu',MAP_BIND=f'127.0.0.1:{port}',MAP_WEB_DIST=str(ROOT/'web/dist'),MAP_AI_ENABLE='0',MAP_LOG_LEVEL='debug',MAP_LOG_FORMAT='json',MAP_PROJECTS_DIR=str(tmp/'projects'),MAP_DISK_TILE_CACHE_MODE='read-write',MAP_DISK_TILE_CACHE_DIR=str(tmp/'cache'),MAP_DISK_TILE_CACHE_EPOCH='oblique-http-smoke',MAP_DISK_TILE_CACHE_MAX_MIB='32',MAP_DISK_TILE_CACHE_TTL_SECS='300')
+env.update(MAP_CONFIG=str(ROOT/'config.json'),MAP_RENDERER='cpu',MAP_OBLIQUE_BACKEND='cpu',MAP_BIND=f'127.0.0.1:{port}',MAP_WEB_DIST=str(ROOT/'web/dist'),MAP_AI_ENABLE='0',MAP_LOG_LEVEL='debug',MAP_LOG_FORMAT='json',MAP_PROJECTS_DIR=str(tmp/'projects'),MAP_DISK_TILE_CACHE_MODE='read-write',MAP_DISK_TILE_CACHE_DIR=str(tmp/'cache'),MAP_DISK_TILE_CACHE_EPOCH='oblique-http-smoke',MAP_DISK_TILE_CACHE_MAX_MIB='32',MAP_DISK_TILE_CACHE_TTL_SECS='300')
 with (OUT/'native-server.log').open('wb') as log:
  p=subprocess.Popen([str(BIN)],cwd=ROOT,env=env,stdout=log,stderr=subprocess.STDOUT)
  try:

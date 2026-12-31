@@ -266,6 +266,8 @@ with sync_playwright() as pw:
   c=browser.new_context(viewport={'width':1440,'height':900});c.route('**/*',route);p=c.new_page();p.goto(f'{base}/studio?project=audit&lang=en&workspace=settings&glass=off');p.locator('#health[data-status=ok]').wait_for(state='attached',timeout=90000)
   p.locator('summary').filter(has_text='Address and place search').first.click()
   p.get_by_label('Search provider',exact=True).select_option('nominatim')
+  assert not p.locator('.search-provider-info-body').is_visible()
+  p.locator('.search-provider-info>summary').click();assert p.locator('.search-provider-info-body').is_visible();p.locator('.search-provider-info>summary').click()
   assert not any(k=='SEARCH' for k,v in calls)
   p.get_by_label('Search provider',exact=True).scroll_into_view_if_needed();p.screenshot(path=str(out/'1440-search-settings.png'))
   p.locator('.workspace-nav>button').nth(2).click()
@@ -276,6 +278,7 @@ with sync_playwright() as pw:
   p.locator('.place-search input').fill('Tula')
   assert not any(k=='SEARCH' for k,v in calls)
   p.get_by_label('Search provider',exact=True).select_option('photon')
+  assert not p.locator('.search-provider-info-body').is_visible()
   assert not any(k=='SEARCH' for k,v in calls)
   p.locator('.place-search-submit').click();p.get_by_text('Tula fixture',exact=True).wait_for()
   assert [v for k,v in calls if k=='SEARCH']==[{'query':'Tula','language':'en','provider':'photon'}]

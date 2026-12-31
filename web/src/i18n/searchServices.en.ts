@@ -1,4 +1,5 @@
 export default {
+ "Информация о провайдере":"Provider information",
  "Сервис поиска":"Search provider",
  "Не подключён":"Not connected",
  "Доступен":"Available",
