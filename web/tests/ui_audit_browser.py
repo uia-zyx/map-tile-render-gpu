@@ -101,6 +101,10 @@ with sync_playwright() as pw:
     p.mouse.move(900,600);p.keyboard.press('Tab');zoom_in.focus();tooltip.wait_for();p.keyboard.press('Escape');tooltip.wait_for(state='detached')
    if width<851:
     assert p.evaluate("()=>{const toolbar=document.querySelector('.map-mobile-bottom').getBoundingClientRect();return ['.map-attribution','.ol-scale-line','.map-coords'].every(sel=>{const el=document.querySelector(sel);if(!el)return true;const r=el.getBoundingClientRect();return r.bottom<=toolbar.top+1||r.top>=toolbar.bottom-1})}"),'mobile toolbar obscures map attribution/scale'
+  if width<851 and not baseline:
+   p.get_by_role('button',name='Поиск места' if lang=='ru' else 'Find a place').click();p.locator('.place-search').wait_for()
+   assert p.evaluate("(()=>{const p=document.querySelector('.place-search').getBoundingClientRect();const others=[document.querySelector('.drawing-tools'),document.querySelector('.map-top'),...document.querySelectorAll('.map-controls > .tool-stack')].filter(Boolean).map(e=>e.getBoundingClientRect());return others.every(b=>p.right<=b.left||b.right<=p.left||p.bottom<=b.top||b.bottom<=p.top)})()"), 'search panel overlaps map/drawing tools'
+   p.get_by_role('button',name='Закрыть поиск' if lang=='ru' else 'Close search').click()
   if width<851:p.locator('#mobileToggle').click()
   p.locator('[data-node-id="places"] .layer-name').click()
   p.locator('.style-editor').wait_for();p.screenshot(path=str(out/f'{width}-point-editor.png'))
