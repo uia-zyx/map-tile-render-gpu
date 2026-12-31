@@ -1,0 +1,32 @@
+name: One-time authorized RustMap 0.2.1 release
+on:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/release-v0.2.1.yml
+permissions:
+  contents: read
+concurrency:
+  group: rustmap-bootstrap-v0.2.1
+  cancel-in-progress: false
+
+jobs:
+  publish-once:
+    if: github.repository == 'uia-zyx/rust-map-studio' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    permissions:
+      contents: write
+      actions: write
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Validate release invariants without mutation
+        run: python3 -m unittest discover -s tests -p test_release_docker.py -q
+      - name: Create only v0.2.1 and dispatch existing exact-tag release gates
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 tools/release_docker.py bootstrap-v0.2.1

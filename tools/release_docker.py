@@ -197,11 +197,19 @@ def validate_ref() -> tuple[str, str]:
     return version, revision
 
 
-BOOTSTRAP_VERSION = "v0.2.0"
+BOOTSTRAP_VERSIONS = ("v0.2.0", "v0.2.1")
 RELEASE_WORKFLOWS = ("release-images.yml", "release-sdk.yml")
 
 
 def bootstrap_v020():
+    return _bootstrap_version("v0.2.0")
+
+
+def bootstrap_v021():
+    return _bootstrap_version("v0.2.1")
+
+
+def _bootstrap_version(version: str):
     """One-time, narrowly scoped user-authorized release from latest main.
 
     GITHUB_TOKEN-created release events intentionally do not trigger other
@@ -209,11 +217,13 @@ def bootstrap_v020():
     Never update/delete a tag or existing release, including a draft.
     """
     import tomllib
+    if version not in BOOTSTRAP_VERSIONS:
+        raise ReleaseError("Version not explicitly authorized for one-time release.")
     if (os.environ.get("GITHUB_ACTIONS") != "true" or
             os.environ.get("GITHUB_EVENT_NAME") != "push" or
             os.environ.get("GITHUB_REPOSITORY") != REPOSITORY or
             os.environ.get("GITHUB_REF") != "refs/heads/main"):
-        raise ReleaseError("One-time 0.2.0 publication requires canonical main push.")
+        raise ReleaseError(f"One-time {version} publication requires canonical main push.")
     revision = os.environ.get("GITHUB_SHA", "")
     event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
     if (not SHA.fullmatch(revision) or event.get("after") != revision
@@ -222,20 +232,29 @@ def bootstrap_v020():
         raise ReleaseError("Unexpected main push or checkout commit for one-time release.")
     package = tomllib.loads(Path("Cargo.toml").read_text())["package"]["version"]
     python = tomllib.loads(Path("sdk/python/pyproject.toml").read_text())["project"]["version"]
-    if "v" + package != BOOTSTRAP_VERSION or python != package:
-        raise ReleaseError("One-time release requires exactly synchronized 0.2.0 manifests.")
+    cargo_lock = tomllib.loads(Path("Cargo.lock").read_text())
+    own_versions = [p.get("version") for p in cargo_lock["package"] if p.get("name") == "rustmap-studio"]
+    py_init = Path("sdk/python/src/rustmap_studio/__init__.py").read_text()
+    py_runtime = re.search(r'^__version__ = "([^"]+)"$', py_init, re.MULTILINE)
+    web = json.loads(Path("web/package.json").read_text())
+    web_lock = json.loads(Path("web/package-lock.json").read_text())
+    if ("v" + package != version or python != package or own_versions != [package]
+            or not py_runtime or py_runtime.group(1) != package
+            or web.get("version") != package or web_lock.get("version") != package
+            or web_lock.get("packages", {}).get("", {}).get("version") != package):
+        raise ReleaseError(f"One-time release requires exactly synchronized {version} manifests.")
 
     # Confirm the existing published/draft release list and tag are empty for
     # this version. API errors (other than explicit GET 404) fail closed.
-    if github_api("GET", "/git/ref/tags/" + BOOTSTRAP_VERSION, missing_ok=True) is not None:
+    if github_api("GET", "/git/ref/tags/" + version, missing_ok=True) is not None:
         raise ReleaseError("Version tag already exists; refusing to re-tag or redispatch.")
-    if github_api("GET", "/releases/tags/" + BOOTSTRAP_VERSION, missing_ok=True) is not None:
+    if github_api("GET", "/releases/tags/" + version, missing_ok=True) is not None:
         raise ReleaseError("Version release already exists; refusing to overwrite or redispatch.")
     for page in range(1, 21):
         releases = github_api("GET", f"/releases?per_page=100&page={page}")
         if not isinstance(releases, list):
             raise ReleaseError("Cannot verify existing release list.")
-        if any(isinstance(v, dict) and v.get("tag_name") == BOOTSTRAP_VERSION for v in releases):
+        if any(isinstance(v, dict) and v.get("tag_name") == version for v in releases):
             raise ReleaseError("Version release/draft already exists; refusing to overwrite.")
         if len(releases) < 100:
             break
@@ -260,28 +279,28 @@ def bootstrap_v020():
             or main.get("object", {}).get("type") != "commit"
             or main["object"].get("sha") != revision):
         raise ReleaseError("Main advanced; no release was created from a stale push.")
-    note = Path("docs/release-v0.2.0.md").read_text(encoding="utf-8")
+    note = Path(f"docs/release-{version}.md").read_text(encoding="utf-8")
     note += ("\n\n**SDK/Docker assets are built by the exact-tag validation workflows. "
              "Assets and GHCR digests are published only after those checks succeed.**\n"
              f"Source commit: `{revision}`.\n")
     # Atomic create-only ref: GitHub rejects an existing name (never PATCH).
     # If publishing later fails, retain the tag and surface the exact failure.
-    github_api("POST", "/git/refs", {"ref": "refs/tags/" + BOOTSTRAP_VERSION, "sha": revision})
-    if remote_tag_commit(BOOTSTRAP_VERSION) != revision:
+    github_api("POST", "/git/refs", {"ref": "refs/tags/" + version, "sha": revision})
+    if remote_tag_commit(version) != revision:
         raise ReleaseError("Created tag does not resolve to the authorized main commit.")
-    github_api("POST", "/releases", {"tag_name": BOOTSTRAP_VERSION,
-        "target_commitish": revision, "name": "RustMap Studio 0.2.0",
+    github_api("POST", "/releases", {"tag_name": version,
+        "target_commitish": revision, "name": f"RustMap Studio {version[1:]}",
         "body": note, "draft": False, "prerelease": False,
         "generate_release_notes": False})
-    published_release(BOOTSTRAP_VERSION)
-    if remote_tag_commit(BOOTSTRAP_VERSION) != revision:
+    published_release(version)
+    if remote_tag_commit(version) != revision:
         raise ReleaseError("Published tag changed; no asset workflows dispatched.")
-    print("Published", BOOTSTRAP_VERSION, "at", revision, flush=True)
+    print("Published", version, "at", revision, flush=True)
     # Explicit dispatch is supported for a tag ref even when creation used
     # the repository's normal GITHUB_TOKEN rather than a personal token.
     for workflow in RELEASE_WORKFLOWS:
         github_api("POST", "/actions/workflows/" + workflow + "/dispatches",
-                   {"ref": BOOTSTRAP_VERSION})
+                   {"ref": version})
         print("Dispatched exact tag workflow:", workflow, flush=True)
 
 
@@ -314,7 +333,7 @@ def query_validation(workflow: str, revision: str, token: str) -> str:
 def gate():
     version, revision = validate_ref()
     token = os.environ["GH_TOKEN"]
-    deadline = time.monotonic() + 20*60
+    deadline = time.monotonic() + 40*60
     while True:
         states = {key: query_validation(file, revision, token) for key, file in VALIDATIONS.items()}
         print("Exact release validation states:", json.dumps(states), flush=True)
@@ -466,8 +485,10 @@ def smoke_image(kind: str, digest: str, version: str, revision: str):
             labels.get("org.rustmap.family") != kind):
         raise ReleaseError("Built image platform/provenance mismatch: " + kind)
     if kind == "importer":
+        run(["docker", "run", "--rm", "--entrypoint", "/bin/sh", name, "-ec",
+             "osmium --version && ! command -v osm2pgsql"])
         run(["docker", "run", "--rm", "--entrypoint", "python3", name,
-             "-m", "unittest", "-q", "test_regional_data", "test_import_auto"])
+             "-m", "unittest", "-q", "test_regional_data", "test_import_auto", "test_osmium_thematic"])
         return
     if kind == "cuda":
         # Hosted runners do not have a physical NVIDIA GPU. Existing CUDA
@@ -569,11 +590,12 @@ def publish():
 
 def main(argv=None):
     parser=argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command",choices=("gate","publish","context-check","bootstrap-v0.2.0"))
+    parser.add_argument("command",choices=("gate","publish","context-check","bootstrap-v0.2.0","bootstrap-v0.2.1"))
     args=parser.parse_args(argv)
     try:
         if args.command=="gate":gate()
         elif args.command=="bootstrap-v0.2.0":bootstrap_v020()
+        elif args.command=="bootstrap-v0.2.1":bootstrap_v021()
         elif args.command=="publish":publish()
         else:
             revision=git("rev-parse","HEAD")

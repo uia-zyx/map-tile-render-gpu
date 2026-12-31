@@ -76,10 +76,13 @@ class ReleaseTests(unittest.TestCase):
             self.assertEqual(rel.remote_tag_commit("v0.2.0"),REV)
 
     def test_one_time_bootstrap_never_retags_or_overwrites(self):
+        with patch.object(rel,"github_api") as api:
+            with self.assertRaises(rel.ReleaseError):rel._bootstrap_version("v0.2.2")
+            api.assert_not_called()
         base={"deleted":False,"forced":False,"ref":"refs/heads/main","after":REV}
         main={"ref":"refs/heads/main","object":{"type":"commit","sha":REV}}
-        tag={"ref":"refs/tags/v0.2.0","object":{"type":"commit","sha":REV}}
-        release={"tag_name":"v0.2.0","draft":False,"published_at":"2026-12-31T00:00:00Z"}
+        tag={"ref":"refs/tags/v0.2.1","object":{"type":"commit","sha":REV}}
+        release={"tag_name":"v0.2.1","draft":False,"published_at":"2026-12-31T00:00:00Z"}
         with tempfile.TemporaryDirectory() as temp:
             path=Path(temp)/"event.json";path.write_text(json.dumps(base))
             env=self._env(path,event="push",ref="refs/heads/main")
@@ -92,8 +95,8 @@ class ReleaseTests(unittest.TestCase):
                         if suffix=="/git/refs":created=True
                         elif suffix=="/releases":published=True
                         return {}
-                    if suffix=="/git/ref/tags/v0.2.0":return tag if created else existing_tag
-                    if suffix=="/releases/tags/v0.2.0":return release if published else existing_release
+                    if suffix=="/git/ref/tags/v0.2.1":return tag if created else existing_tag
+                    if suffix=="/releases/tags/v0.2.1":return release if published else existing_release
                     if suffix.startswith("/releases?"):return listed or []
                     if suffix=="/git/ref/heads/main":return main_ref
                     if suffix.startswith("/actions/workflows/"):
@@ -106,20 +109,20 @@ class ReleaseTests(unittest.TestCase):
                 calls,api=body(**kwargs)
                 with (patch.dict(os.environ,env,clear=True),patch.object(rel,"git",return_value=REV),
                       patch.object(rel,"github_api",side_effect=api)):
-                    with self.assertRaises(rel.ReleaseError):rel.bootstrap_v020()
+                    with self.assertRaises(rel.ReleaseError):rel.bootstrap_v021()
                     self.assertFalse(any(c[0]=="POST" for c in calls))
             calls,api=body()
             with (patch.dict(os.environ,env,clear=True),patch.object(rel,"git",return_value=REV),
                   patch.object(rel,"github_api",side_effect=api)):
-                rel.bootstrap_v020()
+                rel.bootstrap_v021()
             writes=[c for c in calls if c[0]=="POST"]
             self.assertEqual([c[1] for c in writes],["/git/refs","/releases",
                 "/actions/workflows/release-images.yml/dispatches","/actions/workflows/release-sdk.yml/dispatches"])
-            self.assertEqual(writes[0][2],{"ref":"refs/tags/v0.2.0","sha":REV})
+            self.assertEqual(writes[0][2],{"ref":"refs/tags/v0.2.1","sha":REV})
             self.assertEqual(writes[1][2]["target_commitish"],REV)
             self.assertFalse(writes[1][2]["draft"])
-            self.assertEqual(writes[2][2],{"ref":"v0.2.0"})
-            self.assertEqual(writes[3][2],{"ref":"v0.2.0"})
+            self.assertEqual(writes[2][2],{"ref":"v0.2.1"})
+            self.assertEqual(writes[3][2],{"ref":"v0.2.1"})
 
     def test_only_versioned_family_tags(self):
         for v in ("v1.2.3","v0.0.0","v1.2.3-rc.1"):
