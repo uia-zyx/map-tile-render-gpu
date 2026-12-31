@@ -4,6 +4,8 @@ mod drawings;
 mod place_search;
 #[path = "api/oblique.rs"]
 mod oblique;
+#[path = "api/oblique_imagery.rs"]
+mod oblique_imagery;
 #[path = "render/admission.rs"]
 mod admission;
 #[path = "ai/ai.rs"]

@@ -22,3 +22,5 @@ pub mod oblique_pbr;
 pub mod oblique_sensor;
 mod material_assets;
 pub mod scene_assets;
+
+pub mod oblique_imagery;
