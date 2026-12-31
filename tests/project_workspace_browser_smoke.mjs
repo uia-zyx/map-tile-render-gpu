@@ -128,9 +128,15 @@ try{
  assert.ok(await evaluate(noOverflow+' && document.querySelector(".data-workspace").scrollWidth<=document.querySelector(".data-workspace").clientWidth+1'));
  await screenshot('workspace-data-desktop');
  await nav('Настройки');
- assert.deepEqual(await evaluate('Array.from(document.querySelectorAll(".workspace-nav > button")).map(b=>b.textContent.trim())'),['Настройки','Данные','Карта','Атлас']);
+ const sceneCapability=await evaluate('fetch('+JSON.stringify(projectPath+'/healthz')+').then(r=>r.json()).then(h=>h.oblique3d===true)');
+ assert.deepEqual(await evaluate('Array.from(document.querySelectorAll(".workspace-nav > button")).map(b=>b.textContent.trim())'),['Настройки','Данные','Карта','Атлас',...(sceneCapability?['3D-тайлы']:[])]);
+ if(sceneCapability){
+  await nav('3D-тайлы');
+  await until('!!document.querySelector(".oblique-controls summary") && Array.from(document.querySelectorAll(".map-output-switch > button")).map(b=>b.textContent.trim()).join("|")==="3D PNG|Live 3D"','two independent 3D display modes');
+  await nav('Настройки');
+ }
  await until('!!document.querySelector(".connections-panel") && !!document.querySelector(".settings-style")','actual Settings connections and styling');
- assert.ok(await evaluate('!!document.querySelector(".mobile-project-status button[aria-label]")'),'mobile save is explicitly named, not a fifth workspace tab');
+ assert.ok(await evaluate('!!document.querySelector(".mobile-project-status button[aria-label]")'),'mobile save is explicitly named, not an extra workspace tab');
  await screenshot('workspace-settings-desktop');
  await clickText('.data-advanced summary','Настройки проекта');
  assert.ok(await evaluate('document.querySelector(".renderer-active")?.textContent.includes("Активный: CPU") && document.querySelector(\'select[aria-label="Рендерер"] option[value="gpu"]\')?.disabled'),'actual CPU status, unavailable GPU not selectable');
