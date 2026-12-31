@@ -32,7 +32,7 @@ impl SceneStyle {
  }
 }
 #[derive(Default,Debug,Serialize)]
-pub struct SceneStats { pub supplied_height:usize, pub inferred_levels:usize,pub estimated_height:usize,pub height_capped:usize,pub buildings:usize,pub trees:usize,pub surfaces:usize,pub roads:usize }
+pub struct SceneStats { pub supplied_height:usize, pub inferred_levels:usize,pub estimated_height:usize,pub height_capped:usize,pub buildings:usize,pub trees:usize,pub surfaces:usize,pub roads:usize,pub terrain_skipped:usize }
 
 #[cfg(test)]
 mod tests {

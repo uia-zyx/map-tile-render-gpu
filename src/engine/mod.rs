@@ -13,6 +13,7 @@ pub mod render_failure;
 pub mod cuda;
 
 pub mod oblique_raster;
+pub mod oblique_terrain;
 pub mod oblique_scene;
 
 pub mod oblique_pbr;

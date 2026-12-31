@@ -1,0 +1,124 @@
+//! Globally aligned physical DEM facets. A missing sample is never assigned a
+//! fabricated elevation. Ground overlays are clipped to the same triangulated
+//! surface so roads and large polygons follow relief rather than floating.
+use super::oblique_raster::{Error,Mesh,Point3,Triangle,mercator_height};
+
+#[derive(Clone,Debug)]
+pub struct TerrainGrid {
+    origin:[f64;2], step:f64, width:usize, height:usize,
+    /// Relative elevation in projected metres; reference is source-wide and
+    /// constant across every tile, for stable shared boundaries.
+    elevations:Vec<Option<f64>>,
+}
+impl TerrainGrid {
+    pub fn from_meters(origin:[f64;2],step:f64,width:usize,height:usize,values:Vec<Option<f64>>,reference_m:f64)->Result<Self,Error>{
+        if width<2||height<2||width>160||height>160||width.checked_mul(height)!=Some(values.len())||!step.is_finite()||step<=0.||!reference_m.is_finite()||origin.iter().any(|v|!v.is_finite())||values.iter().flatten().any(|v|!(-12_000.0..=10_000.0).contains(v)){return Err(Error("invalid georeferenced DEM grid"))}
+        let elevations=values.into_iter().enumerate().map(|(i,v)|v.map(|z|mercator_height(z-reference_m,origin[1]+(i/width)as f64*step))).collect();
+        Ok(Self{origin,step,width,height,elevations})
+    }
+    fn node(&self,x:usize,y:usize)->Option<Point3>{Some([self.origin[0]+x as f64*self.step,self.origin[1]+y as f64*self.step,self.elevations[y*self.width+x]?])}
+    /// Split each cell along the same SW–NE diagonal, with CCW winding.
+    fn faces(&self,x:usize,y:usize)->[Option<[Point3;3]>;2]{
+        let a=self.node(x,y);let b=self.node(x+1,y);let c=self.node(x+1,y+1);let d=self.node(x,y+1);
+        [a.zip(b).zip(c).map(|((a,b),c)|[a,b,c]),a.zip(c).zip(d).map(|((a,c),d)|[a,c,d])]
+    }
+    pub fn has_faces(&self)->bool{(0..self.height-1).any(|y|(0..self.width-1).any(|x|self.faces(x,y).iter().any(Option::is_some)))}
+    pub fn face_count(&self)->usize{(0..self.height-1).map(|y|(0..self.width-1).map(|x|self.faces(x,y).iter().flatten().count()).sum::<usize>()).sum()}
+    /// Exact piecewise planar height, not bilinear terrain or nearest neighbour.
+    pub fn sample(&self,x:f64,y:f64)->Option<f64>{
+        let cx=(x-self.origin[0])/self.step;let cy=(y-self.origin[1])/self.step;
+        if !cx.is_finite()||!cy.is_finite()||cx< -1e-8||cy< -1e-8||cx>(self.width-1)as f64+1e-8||cy>(self.height-1)as f64+1e-8{return None}
+        let ix=(cx.floor()as usize).min(self.width-2);let iy=(cy.floor()as usize).min(self.height-2);let p=[x,y];
+        // At a valid facet's exact north/east boundary the adjoining cell
+        // may be nodata; sample the measured facet instead of discarding it.
+        for yy in iy.saturating_sub(1)..=(iy+1).min(self.height-2){for xx in ix.saturating_sub(1)..=(ix+1).min(self.width-2){
+            if let Some(v)=self.faces(xx,yy).into_iter().flatten().find_map(|f|height_on_face(f,p)){return Some(v)}
+        }}None
+    }
+    pub fn append(&self,mesh:&mut Mesh,color:[u8;3])->Result<usize,Error>{
+        let mut count=0;mesh.set_dem_surface(true);
+        for y in 0..self.height-1{for x in 0..self.width-1{for f in self.faces(x,y).into_iter().flatten(){mesh.triangle(f,color,0,true)?;count+=1}}}Ok(count)
+    }
+    /// Rigid placement per source feature. Omit a feature if its footprint
+    /// anchor has no measured DEM coverage; suppress flat-plane shadow proxies.
+    pub fn ground_rigid(&self,mesh:&mut Mesh,start:usize,anchor:[f64;2])->Result<bool,Error>{
+        let Some(z)=self.sample(anchor[0],anchor[1]) else{mesh.truncate(start);return Ok(false)};
+        // Terrain-derived cast-shadow geometry is not yet a shadow map. Do
+        // not draw the former horizontal ground proxies onto real relief.
+        mesh.translate_nonshadow_from(start,z)?;Ok(true)
+    }
+    /// Ground the full building foundation, using each base vertex's measured
+    /// height and a horizontal roof above the highest sampled foundation point.
+    pub fn ground_building(&self,mesh:&mut Mesh,start:usize,anchor:[f64;2])->Result<bool,Error>{
+        let Some(mut roof_base)=self.sample(anchor[0],anchor[1]) else{mesh.truncate(start);return Ok(false)};
+        let ground=mesh.triangles()[start..].iter().filter(|t|!t.shadow).flat_map(|t|t.vertices.iter()).try_fold(roof_base,|h,p|self.sample(p[0],p[1]).map(|z|h.max(z)));
+        let Some(h)=ground else{mesh.truncate(start);return Ok(false)};roof_base=h;
+        let tail=mesh.take_tail(start);
+        for mut t in tail.into_iter().filter(|t|!t.shadow){for p in &mut t.vertices{
+            if p[2].abs()<1e-8{p[2]=self.sample(p[0],p[1]).expect("verified foundation sample")}
+            else{p[2]+=roof_base}
+        }mesh.add(t)?}Ok(true)
+    }
+    /// Clip existing road or non-building polygon triangles to each valid
+    /// terrain facet. Scope is bounded by the triangle budget and clip work.
+    pub fn drape(&self,mesh:&mut Mesh,start:usize,work:&mut u64)->Result<(),Error>{
+        let original=mesh.take_tail(start);
+        for t in original{
+            if t.shadow{continue}
+            let xy=t.vertices.map(|p|[p[0],p[1]]);
+            let range=|axis:usize,n:usize|{
+                let lo=(xy.iter().map(|p|p[axis]).fold(f64::INFINITY,f64::min)-self.origin[axis])/self.step;
+                let hi=(xy.iter().map(|p|p[axis]).fold(f64::NEG_INFINITY,f64::max)-self.origin[axis])/self.step;
+                if hi<0.||lo>(n-1)as f64{return None}
+                Some((lo.floor().max(0.)as usize).min(n-2)..=(hi.floor().max(0.)as usize).min(n-2))
+            };
+            let (Some(xs),Some(ys))=(range(0,self.width),range(1,self.height))else{continue};
+            for y in ys{for x in xs.clone(){
+                *work=work.saturating_add(2);if *work>2_000_000{return Err(Error("DEM overlay clipping budget exceeded; zoom in"))}
+                for face in self.faces(x,y).into_iter().flatten(){
+                    let poly=clip_triangle(xy,face);
+                    if poly.len()<3{continue}
+                    let vertex=|p:[f64;2]| [p[0],p[1],plane_height(face,p)+0.01];
+                    for i in 1..poly.len()-1{
+                        let [a,b,c]=[poly[0],poly[i],poly[i+1]];
+                        if cross(a,b,c).abs()<1e-10{continue}
+                        mesh.add(Triangle{vertices:[vertex(a),vertex(b),vertex(c)],lit:true,..t})?;
+                    }
+                }
+            }}
+        }Ok(())
+    }
+}
+fn cross(a:[f64;2],b:[f64;2],c:[f64;2])->f64{(b[0]-a[0])*(c[1]-a[1])-(b[1]-a[1])*(c[0]-a[0])}
+fn xy(p:Point3)->[f64;2]{[p[0],p[1]]}
+fn plane_height(f:[Point3;3],p:[f64;2])->f64{
+    let [a,b,c]=f.map(xy);let area=cross(a,b,c);
+    (cross(b,c,p)*f[0][2]+cross(c,a,p)*f[1][2]+cross(a,b,p)*f[2][2])/area
+}
+fn height_on_face(f:[Point3;3],p:[f64;2])->Option<f64>{
+    let [a,b,c]=f.map(xy);let eps=cross(a,b,c).abs()*1e-9;[cross(a,b,p),cross(b,c,p),cross(c,a,p)].into_iter().all(|v|v>= -eps).then(||plane_height(f,p))
+}
+fn clip_triangle(subject:[[f64;2];3],face:[Point3;3])->Vec<[f64;2]>{
+    let mut poly=subject.to_vec();let f=face.map(xy);
+    for e in 0..3{
+        if poly.is_empty(){break}
+        let a=f[e];let b=f[(e+1)%3];let input=std::mem::take(&mut poly);
+        let mut prev=*input.last().unwrap();let mut pv=cross(a,b,prev);
+        for cur in input{let cv=cross(a,b,cur);
+            if (pv>=0.)!=(cv>=0.){let t=pv/(pv-cv);poly.push([prev[0]+(cur[0]-prev[0])*t,prev[1]+(cur[1]-prev[1])*t]);}
+            if cv>=0.{poly.push(cur)}prev=cur;pv=cv;
+        }
+    }poly
+}
+#[cfg(test)]
+mod tests{
+ use super::*;
+ #[test]fn no_data_and_exact_facets(){
+  let g=TerrainGrid::from_meters([0.,0.],10.,3,2,vec![Some(-5.),Some(0.),None,Some(0.),Some(10.),None],0.).unwrap();
+  assert_eq!(g.face_count(),2);assert!(g.sample(15.,5.).is_none());assert!((g.sample(5.,5.).unwrap()-2.5).abs()<1e-8);
+  let mut m=Mesh::default();assert_eq!(g.append(&mut m,[120,140,110]).unwrap(),2);let start=m.triangles().len();
+  m.road(&[[0.,2.],[20.,8.]],1.,[100;3],1).unwrap();g.drape(&mut m,start,&mut 0).unwrap();
+  assert!(m.triangles().len()>start);for t in &m.triangles()[start..]{for p in t.vertices{assert!((p[2]-g.sample(p[0],p[1]).unwrap()-0.01).abs()<1e-6)}}
+  let start=m.triangles().len();m.triangle([[1.,1.,3.],[2.,1.,3.],[1.,2.,3.]],[0;3],2,true).unwrap();assert!(g.ground_rigid(&mut m,start,[1.,1.]).unwrap());assert!((m.triangles()[start].vertices[0][2]-(3.+g.sample(1.,1.).unwrap())).abs()<1e-8);
+ }
+}

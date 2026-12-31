@@ -659,6 +659,12 @@ impl ProjectStore {
         }
         Ok(path)
     }
+    /// Enumerate existing project-owned DEM asset identifiers, never file paths.
+    pub fn dem_asset_ids(&self,key:&str)->Result<Vec<String>>{
+        let Some(p)=self.project(key,false)? else{return Ok(vec![])};
+        Ok(assets(self.root()?,&p)?.into_iter().filter(|a|a.path.starts_with("images/dem/")&&a.path.ends_with(".tif")).map(|a|a.path).collect())
+    }
+
     /// Raw elevation assets must retain their imported content-addressed
     /// identity; ordinary imagery cannot be relabeled as a DEM by a draft.
     pub fn resolve_dem_asset(&self, key: &str, path: &str) -> Result<PathBuf> {

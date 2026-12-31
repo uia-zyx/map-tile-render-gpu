@@ -64,9 +64,16 @@ pub struct Triangle {
     pub shadow:bool,
 }
 #[derive(Default)]
-pub struct Mesh { triangles:Vec<Triangle> }
+pub struct Mesh { triangles:Vec<Triangle>, dem_surface:bool }
 impl Mesh {
     pub fn triangles(&self)->&[Triangle]{&self.triangles}
+    pub fn dem_surface(&self)->bool{self.dem_surface}
+    pub fn set_dem_surface(&mut self,v:bool){self.dem_surface=v}
+    pub(super) fn truncate(&mut self,start:usize){self.triangles.truncate(start)}
+    pub(super) fn take_tail(&mut self,start:usize)->Vec<Triangle>{self.triangles.split_off(start)}
+    pub(super) fn translate_nonshadow_from(&mut self,start:usize,dz:f64)->Result<(),Error>{
+        let tail=self.take_tail(start);for mut t in tail.into_iter().filter(|t|!t.shadow){for p in &mut t.vertices{p[2]+=dz}self.add(t)?}Ok(())
+    }
     pub fn add(&mut self, t:Triangle)->Result<(),Error>{
         if self.triangles.len()>=MAX_TRIANGLES{return Err(Error("3D triangle budget exceeded; zoom in"));}
         if t.vertices.iter().flatten().any(|v|!v.is_finite()||v.abs()>WORLD*2.) {return Err(Error("invalid mesh coordinates"));}
@@ -173,10 +180,10 @@ pub fn render_with_light(mesh:&Mesh,rect:TileRect,camera:Camera,background:[u8;3
     let background=shade(&Triangle{vertices:[[0.;3];3],color:background,order:0,lit:false,shadow:false},lighting);
     let size=rect.size();let count=size*size;let mut rgba=vec![0;count*4];let mut depths=vec![f64::NEG_INFINITY;count];let mut orders=vec![0u32;count];let mut shadowed=vec![false;count];
     let ox=(rect.x as i64)*256;let oy=(rect.y as i64)*256;
-    for i in 0..count{rgba[4*i..4*i+3].copy_from_slice(&background);rgba[i*4+3]=255;}
+    if !mesh.dem_surface(){for i in 0..count{rgba[4*i..4*i+3].copy_from_slice(&background);rgba[i*4+3]=255;}}
     // Ground depth also covers empty background, allowing shadows onto it.
     let (u,_,sin,_)=camera.basis();let m=metres_per_pixel(rect.z);
-    for y in 0..size{for x in 0..size{let gx=(ox+x as i64) as f64+0.5;let gy=(oy+y as i64) as f64+0.5;depths[y*size+x]=(u[0]*(gx*m-WORLD)+u[1]*(WORLD-gy*m))*sin;}}
+    if !mesh.dem_surface(){for y in 0..size{for x in 0..size{let gx=(ox+x as i64) as f64+0.5;let gy=(oy+y as i64) as f64+0.5;depths[y*size+x]=(u[0]*(gx*m-WORLD)+u[1]*(WORLD-gy*m))*sin;}}}
     let mut work=0u64;
     for shadows in [false,true] {if shadows&&lighting==Lighting::Night{continue}for t in mesh.triangles.iter().filter(|t|t.shadow==shadows){
         let v=t.vertices.map(|p|project(p,rect.z,camera));let a=v[0].px;let b=v[1].px;let c=v[2].px;let area=edge(a,b,c);
@@ -192,7 +199,7 @@ pub fn render_with_light(mesh:&Mesh,rect:TileRect,camera:Camera,background:[u8;3
             let old=depths[i];let equal=(d-old).abs()<0.00001;
             if shadows {if equal&&!shadowed[i]{shadowed[i]=true;for j in 0..3{rgba[4*i+j]=(rgba[4*i+j] as u16*69/100) as u8;}}}
             else if (!equal&&d>old)||(equal&&(t.order>orders[i]||(t.order==orders[i]&&color>rgba[4*i..4*i+3].try_into().unwrap_or([0;3])))){
-                depths[i]=d;orders[i]=t.order;rgba[4*i..4*i+3].copy_from_slice(&color);
+                depths[i]=d;orders[i]=t.order;rgba[4*i..4*i+3].copy_from_slice(&color);rgba[4*i+3]=255;
             }
         }}
     }}

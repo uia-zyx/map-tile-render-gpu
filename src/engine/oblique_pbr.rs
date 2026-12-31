@@ -203,34 +203,34 @@ impl GpuPbrRenderer{
         let [x,y]=p.origin;let s=p.size*p.m;
         let a=[x,y,0.];let b=[x,y-s,0.];let c=[x+s,y-s,0.];let d=[x+s,y,0.];
         let mut ground=Vec::new();let mut solid=Vec::new();let mut shadows=Vec::new();
-        for tri in [[a,b,c],[a,c,d]]{if let Some(v)=prepare(&Triangle{vertices:tri,color:bg,order:0,lit:false,shadow:false},PbrMaterial::preset(MaterialKind::Unlit),p){ground.extend(v)}}
+        if !mesh.dem_surface(){for tri in [[a,b,c],[a,c,d]]{if let Some(v)=prepare(&Triangle{vertices:tri,color:bg,order:0,lit:false,shadow:false},PbrMaterial::preset(MaterialKind::Unlit),p){ground.extend(v)}}}
         let mut pixel_work=(size as u64).pow(2)*2;let work_limit=if is_hardware(&self.adapter){120_000_000}else{40_000_000};
         let mut triangles:Vec<_>=mesh.triangles().iter().collect();
         triangles.sort_by_key(|t|(t.order,t.color));
         for t in triangles{
             let mat=palette.get(&t.order).copied().unwrap_or_else(||PbrMaterial::preset(if t.lit{MaterialKind::Neutral}else{MaterialKind::Unlit}));
             if t.shadow&&matches!(light,Lighting::Night){continue}
-            if let Some(v)=prepare(t,mat,p){pixel_work=pixel_work.saturating_add(estimated_pixel_work(&v,size));ensure!(pixel_work<=work_limit,"3D GPU raster work budget exceeded; zoom in");if t.shadow{shadows.extend(v)}else if mat.displacement_m==0.&&t.vertices.iter().all(|v|v[2].abs()<1e-8){ground.extend(v)}else{solid.extend(v)}}
+            if let Some(v)=prepare(t,mat,p){pixel_work=pixel_work.saturating_add(estimated_pixel_work(&v,size));ensure!(pixel_work<=work_limit,"3D GPU raster work budget exceeded; zoom in");if t.shadow{shadows.extend(v)}else if !mesh.dem_surface()&&mat.displacement_m==0.&&t.vertices.iter().all(|v|v[2].abs()<1e-8){ground.extend(v)}else{solid.extend(v)}}
         }
         let g=ground.len() as u32;let s=g+solid.len() as u32;let end=s+shadows.len() as u32;
         let mut data=ground;data.extend(solid);data.extend(shadows);let bytes=bytemuck::cast_slice::<Vertex,u8>(&data);
         ensure!(bytes.len() as u64<=self.device.limits().max_buffer_size,"3D GPU vertex buffer limit");
         if bytes.len() as u64>self.capacity{self.capacity=(bytes.len() as u64).next_power_of_two().min(self.device.limits().max_buffer_size);self.vertex=vertex_buffer(&self.device,self.capacity);}
         if size!=self.targets.size {self.targets=Targets::new(&self.device,size);}
-        self.queue.write_buffer(&self.vertex,0,bytes);
+        if !bytes.is_empty(){self.queue.write_buffer(&self.vertex,0,bytes);}
         let night=matches!(light,Lighting::Night);
         let settings=Globals{light:[SUN[0],SUN[1],SUN[2],if night{0.20}else{2.25}],view_dir:[(p.u[0]*p.sin) as f32,(p.u[1]*p.sin) as f32,p.cos as f32,0.],ambient:if night{[0.045,0.075,0.16,0.]}else{[0.43,0.48,0.56,0.]},settings:[if night{1.}else{0.},p.m as f32,0.,0.]};
         self.queue.write_buffer(&self.uniform,0,bytemuck::bytes_of(&settings));
         let color=self.targets.color.create_view(&Default::default());let depth=self.targets.depth.create_view(&Default::default());
         let mut enc=self.device.create_command_encoder(&Default::default());
         {
-            let mut pass=enc.begin_render_pass(&wgpu::RenderPassDescriptor{label:Some("3D PBR render"),color_attachments:&[Some(wgpu::RenderPassColorAttachment{view:&color,resolve_target:None,ops:wgpu::Operations{load:wgpu::LoadOp::Clear(wgpu::Color::BLACK),store:wgpu::StoreOp::Store}})],depth_stencil_attachment:Some(wgpu::RenderPassDepthStencilAttachment{view:&depth,depth_ops:Some(wgpu::Operations{load:wgpu::LoadOp::Clear(0.),store:wgpu::StoreOp::Discard}),stencil_ops:Some(wgpu::Operations{load:wgpu::LoadOp::Clear(0),store:wgpu::StoreOp::Discard})}),occlusion_query_set:None,timestamp_writes:None});
-            pass.set_vertex_buffer(0,self.vertex.slice(..bytes.len() as u64));pass.set_bind_group(0,&self.bind,&[]);
+            let mut pass=enc.begin_render_pass(&wgpu::RenderPassDescriptor{label:Some("3D PBR render"),color_attachments:&[Some(wgpu::RenderPassColorAttachment{view:&color,resolve_target:None,ops:wgpu::Operations{load:wgpu::LoadOp::Clear(if mesh.dem_surface(){wgpu::Color::TRANSPARENT}else{wgpu::Color::BLACK}),store:wgpu::StoreOp::Store}})],depth_stencil_attachment:Some(wgpu::RenderPassDepthStencilAttachment{view:&depth,depth_ops:Some(wgpu::Operations{load:wgpu::LoadOp::Clear(0.),store:wgpu::StoreOp::Discard}),stencil_ops:Some(wgpu::Operations{load:wgpu::LoadOp::Clear(0),store:wgpu::StoreOp::Discard})}),occlusion_query_set:None,timestamp_writes:None});
+            if !bytes.is_empty(){pass.set_vertex_buffer(0,self.vertex.slice(..bytes.len() as u64));pass.set_bind_group(0,&self.bind,&[]);
             // Stencil = 1 only at the nearest visible flat ground. Shadows
             // increment it once, so overlapping projected shadows never stack.
             pass.set_pipeline(&self.ground);pass.set_stencil_reference(1);pass.draw(0..g,0..1);
             if s>g{pass.set_pipeline(&self.solid);pass.set_stencil_reference(0);pass.draw(g..s,0..1);}
-            if end>s{pass.set_pipeline(&self.shadow);pass.set_stencil_reference(1);pass.draw(s..end,0..1);}
+            if end>s{pass.set_pipeline(&self.shadow);pass.set_stencil_reference(1);pass.draw(s..end,0..1);}}
         }
         enc.copy_texture_to_buffer(wgpu::TexelCopyTextureInfo{texture:&self.targets.color,mip_level:0,origin:wgpu::Origin3d::ZERO,aspect:wgpu::TextureAspect::All},wgpu::TexelCopyBufferInfo{buffer:&self.targets.readback,layout:wgpu::TexelCopyBufferLayout{offset:0,bytes_per_row:Some(size*4),rows_per_image:Some(size)}},wgpu::Extent3d{width:size,height:size,depth_or_array_layers:1});
         self.queue.submit(Some(enc.finish()));

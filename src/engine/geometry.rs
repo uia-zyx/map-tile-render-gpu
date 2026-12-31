@@ -1401,6 +1401,11 @@ impl Scene {
     pub fn append_oblique_mesh(&self,tile:Tile,pad:f64,style:&Style,
         building_hint:bool,default_height_m:f64,order:u32,mesh:&mut super::oblique_raster::Mesh,
         stats:&mut super::oblique_scene::SceneStats)->Result<()> {
+        self.append_oblique_mesh_with_terrain(tile,pad,style,building_hint,default_height_m,order,mesh,stats,None)
+    }
+    pub fn append_oblique_mesh_with_terrain(&self,tile:Tile,pad:f64,style:&Style,
+        building_hint:bool,default_height_m:f64,order:u32,mesh:&mut super::oblique_raster::Mesh,
+        stats:&mut super::oblique_scene::SceneStats,terrain:Option<&super::oblique_terrain::TerrainGrid>)->Result<()> {
         use super::{oblique_scene::{Role,SceneStyle},oblique_raster as r};
         let options=style.scene3d.as_ref().cloned().unwrap_or(SceneStyle{fallback_height_m:default_height_m,..Default::default()});
         options.validate()?;if options.role==Role::Omit{return Ok(())}
@@ -1420,7 +1425,9 @@ impl Scene {
         let m=r::metres_per_pixel(tile.z);let mut visible:Vec<_>=self.tree.locate_in_envelope_intersecting(&AABB::from_corners([a,b],[c,d])).filter(|item|item.visible_at(style,tile.z)).collect();
         anyhow::ensure!(visible.len()<=20_000,"3D source part budget; zoom in");
         visible.sort_unstable_by_key(|i|i.order);
+        let mut terrain_work=0u64;
         for item in visible {
+            let start=mesh.triangles().len();
             let paint=style.resolved_for_properties(&item.properties,tile.z);
             let is_building=options.role==Role::Building||(options.role==Role::Auto&&(item.building||building_hint));
             match &item.shape {
@@ -1440,6 +1447,18 @@ impl Scene {
                         mesh.triangle([pa,pb,[p[0],p[1],h]],c,order,true)?;mesh.triangle([pb,pa,[p[0],p[1],h*0.31]],c,order,true)?;}
                     stats.trees+=1;
                 },_=>{}
+            }
+            if let Some(dem)=terrain{
+                if mesh.triangles().len()>start{
+                    match &item.shape{
+                        Shape::Polygon{..} if is_building=>{
+                            let anchor=[(item.bounds.lower()[0]+item.bounds.upper()[0])*0.5,(item.bounds.lower()[1]+item.bounds.upper()[1])*0.5];
+                            if !dem.ground_building(mesh,start,anchor)?{stats.terrain_skipped+=1}
+                        }
+                        Shape::Point(p)=>{if !dem.ground_rigid(mesh,start,*p)?{stats.terrain_skipped+=1}}
+                        _=>dem.drape(mesh,start,&mut terrain_work)?,
+                    }
+                }
             }
         }Ok(())
     }
