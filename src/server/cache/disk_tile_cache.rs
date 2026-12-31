@@ -207,6 +207,16 @@ impl DiskCache {
         }
         Ok(cache)
     }
+    /// Root 3D demo only: its layers are in-memory GeoJSON loaded at startup.
+    /// Bind exact decoded source bytes, not a path or unversioned SQL source.
+    pub(super) fn bind_static_oblique(self:&Arc<Self>, identities:&[[u8;32]])->Option<Binding>{
+        if identities.is_empty(){return None;}
+        let mut h=Sha256::new();
+        part(&mut h,self.namespace.as_bytes());
+        part(&mut h,b"root-static-oblique-v1");
+        for identity in identities{part(&mut h,identity);}
+        Some(Binding{cache:self.clone(),scope:hex(&h.finalize())})
+    }
     pub(super) fn bind(self:&Arc<Self>, app:&App, draft:&map_tile_render_gpu::project::ProjectDraft, revision:Option<&str>)->Option<Binding> {
         // A non-versioned/damaged project is never admitted to persistent storage.
         let revision=revision?;

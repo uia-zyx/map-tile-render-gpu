@@ -47,6 +47,7 @@ struct Vertex {
     @location(3) color: vec3<f32>,
     @location(4) pbr: vec4<f32>, // roughness, metallic, AO, bump amplitude
     @location(5) emission_kind: vec4<f32>, // RGB emission, profile
+    @location(6) depth_plane: vec4<f32>,
 };
 struct Out {
     @builtin(position) clip: vec4<f32>,
@@ -55,9 +56,10 @@ struct Out {
     @location(2) @interpolate(flat) color: vec3<f32>,
     @location(3) @interpolate(flat) pbr: vec4<f32>,
     @location(4) @interpolate(flat) emission_kind: vec4<f32>,
+    @location(5) @interpolate(flat) depth_plane: vec4<f32>,
 };
 @vertex fn vertex(v: Vertex) -> Out {
-    return Out(vec4(v.clip, 1.0), v.pos, v.normal, v.color, v.pbr, v.emission_kind);
+    return Out(vec4(v.clip, 1.0), v.pos, v.normal, v.color, v.pbr, v.emission_kind, v.depth_plane);
 }
 const PI:f32 = 3.14159265359;
 // World-space hash of full signed lattice coordinates, not modulo a
@@ -127,7 +129,7 @@ fn smith(nv:f32, nl:f32, r:f32)->f32{
     let k=(r+1.0)*(r+1.0)/8.0;
     return nv/(nv*(1.0-k)+k)*nl/(nl*(1.0-k)+k);
 }
-@fragment fn fragment(v:Out)->@location(0) vec4<f32> {
+fn shade(v:Out)->vec4<f32>{
     let kind=u32(v.emission_kind.w+0.5);
     let night=g.settings.x;
     var base=v.color;
@@ -227,6 +229,16 @@ fn smith(nv:f32, nl:f32, r:f32)->f32{
     let exposed=max(radiance,vec3(0.0));
     let mapped=exposed/(vec3(1.0)+exposed*0.22);
     return vec4(clamp(mapped,vec3(0.0),vec3(1.0)),1.0);
+}
+@fragment fn fragment(v:Out)->@location(0) vec4<f32>{return shade(v);}
+struct TerrainOutput{@location(0) color:vec4<f32>,@builtin(frag_depth) depth:f32}
+@fragment fn terrain_fragment(v:Out)->TerrainOutput{
+    // Exact pixel-center depth from the physical face plane, independent
+    // of fixed-point edge setup and arbitrary drape triangulation.
+    let p=v.depth_plane;
+    var depth=v.clip.z;
+    if p.w>0.0{depth=clamp(dot(p.xy,v.clip.xy-vec2(p.w))+p.z,0.0,1.0);}
+    return TerrainOutput(shade(v),depth);
 }
 @fragment fn shadow_fragment()->@location(0) vec4<f32>{
     return vec4(0.0,0.0,0.0,0.32);

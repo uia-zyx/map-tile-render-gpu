@@ -538,6 +538,7 @@ fn build(
         disk_cache:base.disk_cache.clone(),
         disk_write_only:base.disk_write_only,
         disk_tiles:None,
+        oblique_disk_tiles:None,
         source_cache,
         source_identities,
         diagnostics:diagnostics::DiagnosticStore::default(),

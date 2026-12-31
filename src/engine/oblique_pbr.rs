@@ -63,14 +63,14 @@ pub type MaterialPalette=BTreeMap<u32,PbrMaterial>;
 
 #[repr(C)]
 #[derive(Clone,Copy,Pod,Zeroable)]
-struct Vertex{clip:[f32;3],pos:[f32;3],normal:[f32;3],color:[f32;3],pbr:[f32;4],emission_kind:[f32;4]}
+struct Vertex{clip:[f32;3],pos:[f32;3],normal:[f32;3],color:[f32;3],pbr:[f32;4],emission_kind:[f32;4],depth_plane:[f32;4]}
 #[repr(C)]
 #[derive(Clone,Copy,Pod,Zeroable)]
 struct Globals{light:[f32;4],view_dir:[f32;4],ambient:[f32;4],settings:[f32;4],world_cells:[i32;4],shadow_pos:[f32;4],shadow_depth:[f32;4]}
 struct Targets{size:u32,color:wgpu::Texture,depth:wgpu::Texture,readback:wgpu::Buffer}
 pub struct GpuPbrRenderer{
     device:wgpu::Device,queue:wgpu::Queue,
-    ground:wgpu::RenderPipeline,solid:wgpu::RenderPipeline,shadow:wgpu::RenderPipeline,
+    ground:wgpu::RenderPipeline,solid:wgpu::RenderPipeline,terrain:wgpu::RenderPipeline,shadow:wgpu::RenderPipeline,
     uniform:wgpu::Buffer,bind:wgpu::BindGroup,shadow_bind:wgpu::BindGroup,shadow_layout:wgpu::BindGroupLayout,shadow_sampler:wgpu::Sampler,light_pipeline:wgpu::RenderPipeline,light_target:wgpu::Texture,light_size:u32,light_vertex:wgpu::Buffer,light_capacity:u64,vertex:wgpu::Buffer,capacity:u64,targets:Targets,
     pub adapter:wgpu::AdapterInfo,_material_textures:MaterialTextures,
 }
@@ -84,7 +84,7 @@ fn normal(p:[[f64;3];3])->Option<[f32;3]>{
     let len=n[0].hypot(n[1]).hypot(n[2]);if len<1e-14{None}else{Some(n.map(|x|(x/len) as f32))}
 }
 #[derive(Clone,Copy)]
-struct Projection{origin:[f64;2],m:f64,size:f64,u:[f64;2],tan:f64,sin:f64,cos:f64,range:f64}
+struct Projection{origin:[f64;2],m:f64,size:f64,u:[f64;2],tan:f64,sin:f64,cos:f64,range:f64,center_depth:f64}
 impl Projection{
     fn new(rect:TileRect,camera:Camera)->Self{
         let m=metres_per_pixel(rect.z);let size=rect.size() as f64;
@@ -92,12 +92,27 @@ impl Projection{
         let t=(camera.tilt as f64).to_radians();let a=(camera.azimuth as f64).to_radians();
         // Camera-relative depth avoids loss of f32 precision near the world edge.
         // Fixed range per zoom, independent of geometry/tile span.
-        Self{origin,m,size,u:[a.sin(),a.cos()],tan:t.tan(),sin:t.sin(),cos:t.cos(),range:(8192.*m).max(131_072.)}
+        Self{origin,m,size,u:[a.sin(),a.cos()],tan:t.tan(),sin:t.sin(),cos:t.cos(),range:(8192.*m).max(131_072.),center_depth:0.}
     }
     fn project(self,p:[f64;3])->[f64;3]{
         let x=p[0]-self.origin[0];let y=p[1]-self.origin[1];
         [(x-self.u[0]*p[2]*self.tan)/self.m,(self.u[1]*p[2]*self.tan-y)/self.m,
-         0.5+((self.u[0]*x+self.u[1]*y)*self.sin+p[2]*self.cos)/self.range]
+         0.5+((self.u[0]*x+self.u[1]*y)*self.sin+p[2]*self.cos-self.center_depth)/self.range]
+    }
+    /// Fit physical camera depth to screen rectangle and actual source
+    /// altitude bounds. For a visible screen point depth is dot(screen,u)
+    /// * sin(tilt) + z/cos(tilt), so even enormous offscreen polygon
+    /// vertices don't waste the quantization range. Flat reference unchanged.
+    fn fit_terrain_depth(mut self,mesh:&Mesh,palette:&MaterialPalette)->Self{
+        if !mesh.dem_surface(){return self}
+        let Some((lo,hi))=light_bounds(mesh,palette) else{return self};
+        let extent=self.size*self.m;
+        let x=self.u[0]*self.sin*extent;let y=-self.u[1]*self.sin*extent;
+        let min=x.min(0.)+y.min(0.)+lo/self.cos;
+        let max=x.max(0.)+y.max(0.)+hi/self.cos;
+        self.center_depth=(min+max)*0.5;
+        self.range=(max-min+8.).max(32.);
+        self
     }
     fn texture_coord(self,p:[f64;3])->[f32;3]{
         [((p[0]-self.origin[0])+self.origin[0].rem_euclid(1024.)) as f32,((p[1]-self.origin[1])+self.origin[1].rem_euclid(1024.)) as f32,p[2] as f32]
@@ -122,11 +137,21 @@ fn prepare(t:&Triangle,mut material:PbrMaterial,p:Projection)->Option<[Vertex;3]
     // Flat polygons supplied with arbitrary winding should be lit from above.
     let mut n=normal(points)?;if n[2] < -0.9999 {n=n.map(|x|-x);}
     let color=t.color.map(srgb_to_linear);
+    let ex=v[1][0]-v[0][0];let ey=v[1][1]-v[0][1];let ez=v[1][2]-v[0][2];
+    let fx=v[2][0]-v[0][0];let fy=v[2][1]-v[0][1];let fz=v[2][2]-v[0][2];
+    let area=ex*fy-ey*fx;
+    let depth_plane=if area.abs()>1e-14{
+        let ax=(ez*fy-ey*fz)/area;let ay=(ex*fz-ez*fx)/area;
+        let half=p.size*0.5;
+        let center=v[0][2]+ax*(half-v[0][0])+ay*(half-v[0][1]);
+        [ax as f32,ay as f32,center as f32,half as f32]
+    }else{[0.,0.,0.,0.]};
+
     Some(std::array::from_fn(|i|Vertex{
         clip:[(v[i][0]/p.size*2.-1.) as f32,(1.-v[i][1]/p.size*2.) as f32,v[i][2] as f32],
         pos:p.texture_coord(points[i]),normal:n,color,
         pbr:[material.roughness,material.metallic,material.ao,material.normal_strength],
-        emission_kind:[material.emissive[0],material.emissive[1],material.emissive[2],material.kind as u32 as f32],
+        emission_kind:[material.emissive[0],material.emissive[1],material.emissive[2],material.kind as u32 as f32],depth_plane,
     }))
 }
 // Bound projected bounding-box work like the CPU reference. Triangle limits
@@ -237,18 +262,18 @@ impl GpuPbrRenderer{
         let shadow_sampler=device.create_sampler(&wgpu::SamplerDescriptor{label:Some("terrain sun PCF compare"),compare:Some(wgpu::CompareFunction::GreaterEqual),..Default::default()});
         let shadow_layout=device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor{label:Some("3D light/camera and CC0 materials, terrain sun map"),entries:&[wgpu::BindGroupLayoutEntry{binding:0,visibility:wgpu::ShaderStages::VERTEX_FRAGMENT,ty:wgpu::BindingType::Buffer{ty:wgpu::BufferBindingType::Uniform,has_dynamic_offset:false,min_binding_size:None},count:None},texture_entry(1),texture_entry(2),wgpu::BindGroupLayoutEntry{binding:3,visibility:wgpu::ShaderStages::FRAGMENT,ty:wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),count:None},wgpu::BindGroupLayoutEntry{binding:4,visibility:wgpu::ShaderStages::FRAGMENT,ty:wgpu::BindingType::Texture{sample_type:wgpu::TextureSampleType::Depth,view_dimension:wgpu::TextureViewDimension::D2,multisampled:false},count:None},wgpu::BindGroupLayoutEntry{binding:5,visibility:wgpu::ShaderStages::FRAGMENT,ty:wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison),count:None}]});
         let pipe_layout=device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor{label:Some("3D PBR pipeline layout"),bind_group_layouts:&[&shadow_layout],push_constant_ranges:&[]});
-        let attrs=wgpu::vertex_attr_array![0=>Float32x3,1=>Float32x3,2=>Float32x3,3=>Float32x3,4=>Float32x4,5=>Float32x4];
-        let pipeline=|shadow:bool,flat_ground:bool|{
+        let attrs=wgpu::vertex_attr_array![0=>Float32x3,1=>Float32x3,2=>Float32x3,3=>Float32x3,4=>Float32x4,5=>Float32x4,6=>Float32x4];
+        let pipeline=|shadow:bool,flat_ground:bool,terrain_depth:bool|{
             let face=wgpu::StencilFaceState{compare:if shadow{wgpu::CompareFunction::Equal}else{wgpu::CompareFunction::Always},fail_op:wgpu::StencilOperation::Keep,depth_fail_op:wgpu::StencilOperation::Keep,pass_op:if shadow{wgpu::StencilOperation::IncrementClamp}else{wgpu::StencilOperation::Replace}};
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor{
                 label:Some(if shadow{"3D shadow mask"}else{"3D PBR depth raster"}),layout:Some(&pipe_layout),
                 vertex:wgpu::VertexState{module:&shader,entry_point:Some("vertex"),compilation_options:Default::default(),buffers:&[wgpu::VertexBufferLayout{array_stride:std::mem::size_of::<Vertex>() as u64,step_mode:wgpu::VertexStepMode::Vertex,attributes:&attrs}]},
                 primitive:wgpu::PrimitiveState{cull_mode:None,..Default::default()},
                 depth_stencil:Some(wgpu::DepthStencilState{format:DEPTH,depth_write_enabled:!shadow,depth_compare:if shadow||flat_ground{wgpu::CompareFunction::Always}else{wgpu::CompareFunction::GreaterEqual},stencil:wgpu::StencilState{front:face,back:face,read_mask:0xff,write_mask:0xff},bias:Default::default()}),
-                multisample:Default::default(),fragment:Some(wgpu::FragmentState{module:&shader,entry_point:Some(if shadow{"shadow_fragment"}else{"fragment"}),compilation_options:Default::default(),targets:&[Some(wgpu::ColorTargetState{format:COLOR,blend:if shadow{Some(wgpu::BlendState::ALPHA_BLENDING)}else{None},write_mask:wgpu::ColorWrites::ALL})]}),multiview:None,cache:None
+                multisample:Default::default(),fragment:Some(wgpu::FragmentState{module:&shader,entry_point:Some(if shadow{"shadow_fragment"}else if terrain_depth{"terrain_fragment"}else{"fragment"}),compilation_options:Default::default(),targets:&[Some(wgpu::ColorTargetState{format:COLOR,blend:if shadow{Some(wgpu::BlendState::ALPHA_BLENDING)}else{None},write_mask:wgpu::ColorWrites::ALL})]}),multiview:None,cache:None
             })
         };
-        let ground=pipeline(false,true);let solid=pipeline(false,false);let shadow=pipeline(true,false);
+        let ground=pipeline(false,true,false);let solid=pipeline(false,false,false);let terrain=pipeline(false,false,true);let shadow=pipeline(true,false,false);
         let light_layout=device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor{label:Some("terrain sun pass light coordinates"),entries:&[wgpu::BindGroupLayoutEntry{binding:0,visibility:wgpu::ShaderStages::VERTEX,ty:wgpu::BindingType::Buffer{ty:wgpu::BufferBindingType::Uniform,has_dynamic_offset:false,min_binding_size:None},count:None}]});
         let light_pipe=device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor{label:Some("terrain sun pass"),bind_group_layouts:&[&light_layout],push_constant_ranges:&[]});
         let light_attrs=wgpu::vertex_attr_array![0=>Float32x3];
@@ -259,7 +284,7 @@ impl GpuPbrRenderer{
         let light_capacity=65536;let light_vertex=vertex_buffer(&device,light_capacity);
         let capacity=65536;let vertex=vertex_buffer(&device,capacity);let targets=Targets::new(&device,256);
         if let Some(e)=device.pop_error_scope().await{return Err(anyhow!("3D GPU pipeline validation: {e}"))}
-        Ok(Self{device,queue,ground,solid,shadow,uniform,bind,shadow_bind,shadow_layout,shadow_sampler,light_pipeline,light_target,light_size,light_vertex,light_capacity,vertex,capacity,targets,adapter:info,_material_textures:material_textures})
+        Ok(Self{device,queue,ground,solid,terrain,shadow,uniform,bind,shadow_bind,shadow_layout,shadow_sampler,light_pipeline,light_target,light_size,light_vertex,light_capacity,vertex,capacity,targets,adapter:info,_material_textures:material_textures})
     }
     fn main_bind(device:&wgpu::Device,layout:&wgpu::BindGroupLayout,uniform:&wgpu::Buffer,materials:&MaterialTextures,target:&wgpu::Texture,sampler:&wgpu::Sampler)->wgpu::BindGroup{
         let view=target.create_view(&Default::default());
@@ -284,23 +309,30 @@ impl GpuPbrRenderer{
     pub fn render_with_terrain_shadows(&mut self,mesh:&Mesh,rect:TileRect,camera:Camera,bg:[u8;3],light:Lighting,palette:&MaterialPalette,textures_enabled:bool,terrain_shadows:bool)->Result<PbrRendered>{
         Camera::new(camera.tilt,camera.azimuth)?;TileRect::new(rect.z,rect.x,rect.y,rect.span)?.with_halo(rect.halo)?;
         for m in palette.values(){m.validate()?;}
-        let p=Projection::new(rect,camera);let size=rect.size() as u32;
+        let p=Projection::new(rect,camera).fit_terrain_depth(mesh,palette);let size=rect.size() as u32;
         // Sky/ground plane supplies depth for empty background and accepts the
         // same shadow mask as real flat ground; no painter's-order overlays.
         let [x,y]=p.origin;let s=p.size*p.m;
         let a=[x,y,0.];let b=[x,y-s,0.];let c=[x+s,y-s,0.];let d=[x+s,y,0.];
-        let mut ground=Vec::new();let mut solid=Vec::new();let mut shadows=Vec::new();
+        let mut ground=Vec::new();let mut terrain=Vec::new();let mut solid=Vec::new();let mut shadows=Vec::new();
         if !mesh.dem_surface(){for tri in [[a,b,c],[a,c,d]]{if let Some(v)=prepare(&Triangle{vertices:tri,color:bg,order:0,lit:false,shadow:false},PbrMaterial::preset(MaterialKind::Unlit),p){ground.extend(v)}}}
         let mut pixel_work=(size as u64).pow(2)*2;let work_limit=if is_hardware(&self.adapter){120_000_000}else{40_000_000};
-        let mut triangles:Vec<_>=mesh.triangles().iter().collect();
-        triangles.sort_by_key(|t|(t.order,t.color));
-        for t in triangles{
+        let mut triangles:Vec<_>=mesh.triangles().iter().enumerate().collect();
+        triangles.sort_by_key(|(_,t)|(t.order,t.color));
+        // Distinct overlay layer rank, not arbitrary u32 order. A bounded
+        // eight-ULP priority only changes raster depth, not world geometry,
+        // source heights, normals, textures or shadow maps. Raised objects
+        // continue to win by physical camera depth.
+        let mut drape_ranks=BTreeMap::new();
+        if mesh.dem_surface(){for &(i,t) in &triangles{if mesh.is_draped(i)&&!drape_ranks.contains_key(&t.order){let rank=drape_ranks.len()+1;drape_ranks.insert(t.order,rank);}}}
+        ensure!(drape_ranks.len()<=4096,"3D GPU ordered drape layer limit");
+        for (i,t) in triangles{
             let mat=palette.get(&t.order).copied().unwrap_or_else(||PbrMaterial::preset(if t.lit{MaterialKind::Neutral}else{MaterialKind::Unlit}));
             if t.shadow&&(matches!(light,Lighting::Night)||mesh.dem_surface()){continue}
-            if let Some(v)=prepare(t,mat,p){pixel_work=pixel_work.saturating_add(estimated_pixel_work(&v,size));ensure!(pixel_work<=work_limit,"3D GPU raster work budget exceeded; zoom in");if t.shadow{shadows.extend(v)}else if !mesh.dem_surface()&&mat.displacement_m==0.&&t.vertices.iter().all(|v|v[2].abs()<1e-8){ground.extend(v)}else{solid.extend(v)}}
+            if let Some(mut v)=prepare(t,mat,p){if mesh.is_draped(i){let rank=drape_ranks.get(&t.order).copied().unwrap_or(0);let bias=rank as f32*(8.0/16_777_216.0);for a in &mut v{a.depth_plane[2]+=bias;}}pixel_work=pixel_work.saturating_add(estimated_pixel_work(&v,size));ensure!(pixel_work<=work_limit,"3D GPU raster work budget exceeded; zoom in");if t.shadow{shadows.extend(v)}else if !mesh.dem_surface()&&mat.displacement_m==0.&&t.vertices.iter().all(|v|v[2].abs()<1e-8){ground.extend(v)}else if mesh.dem_surface()&&(mesh.is_draped(i)||t.order==0){terrain.extend(v)}else{solid.extend(v)}}
         }
-        let g=ground.len() as u32;let s=g+solid.len() as u32;let end=s+shadows.len() as u32;
-        let mut data=ground;data.extend(solid);data.extend(shadows);let bytes=bytemuck::cast_slice::<Vertex,u8>(&data);
+        let g=ground.len() as u32;let h=g+terrain.len() as u32;let s=h+solid.len() as u32;let end=s+shadows.len() as u32;
+        let mut data=ground;data.extend(terrain);data.extend(solid);data.extend(shadows);let bytes=bytemuck::cast_slice::<Vertex,u8>(&data);
         ensure!(bytes.len() as u64<=self.device.limits().max_buffer_size,"3D GPU vertex buffer limit");
         if bytes.len() as u64>self.capacity{self.capacity=(bytes.len() as u64).next_power_of_two().min(self.device.limits().max_buffer_size);self.vertex=vertex_buffer(&self.device,self.capacity);}
         if size!=self.targets.size {self.targets=Targets::new(&self.device,size);}
@@ -344,7 +376,8 @@ impl GpuPbrRenderer{
             // Stencil = 1 only at the nearest visible flat ground. Shadows
             // increment it once, so overlapping projected shadows never stack.
             pass.set_pipeline(&self.ground);pass.set_stencil_reference(1);pass.draw(0..g,0..1);
-            if s>g{pass.set_pipeline(&self.solid);pass.set_stencil_reference(0);pass.draw(g..s,0..1);}
+            if h>g{pass.set_pipeline(&self.terrain);pass.set_stencil_reference(0);pass.draw(g..h,0..1);}
+            if s>h{pass.set_pipeline(&self.solid);pass.set_stencil_reference(0);pass.draw(h..s,0..1);}
             if end>s{pass.set_pipeline(&self.shadow);pass.set_stencil_reference(1);pass.draw(s..end,0..1);}}
         }
         enc.copy_texture_to_buffer(wgpu::TexelCopyTextureInfo{texture:&self.targets.color,mip_level:0,origin:wgpu::Origin3d::ZERO,aspect:wgpu::TextureAspect::All},wgpu::TexelCopyBufferInfo{buffer:&self.targets.readback,layout:wgpu::TexelCopyBufferLayout{offset:0,bytes_per_row:Some(size*4),rows_per_image:Some(size)}},wgpu::Extent3d{width:size,height:size,depth_or_array_layers:1});

@@ -246,6 +246,7 @@ struct App {
     disk_cache: Option<Arc<disk_tile_cache::DiskCache>>,
     disk_write_only: bool,
     disk_tiles: Option<disk_tile_cache::Binding>,
+    oblique_disk_tiles: Option<disk_tile_cache::Binding>,
     cache: Mutex<TilePngCache>,
     source_cache: Arc<source_cache::SourceCache>,
     source_identities: Vec<Option<source_cache::SourceIdentity>>,
@@ -402,6 +403,10 @@ impl App {
         }
         let mut ids = HashMap::new();
         let mut layers = Vec::new();
+        // Keep only an exact identity of decoded geometry. Root demo caches
+        // are opt-in and never bind dynamic SQL, raster or archive data.
+        let static_oblique_enabled=std::env::var("MAP_DISK_TILE_CACHE_MODE").is_ok_and(|v|v=="read-write"||v=="write")&&!request_guard::public_viewer_enabled();
+        let mut static_oblique_identities:Vec<[u8;32]>=Vec::new();
         if conf.view.as_ref().is_some_and(|v| {
             !v.lon.is_finite()
                 || !v.lat.is_finite()
@@ -513,6 +518,18 @@ impl App {
                         // A vector MBTiles must never fall back to whole-file OGR extraction.
                         anyhow::ensure!(!p.extension().and_then(|v|v.to_str()).is_some_and(|v|v.eq_ignore_ascii_case("mbtiles")||v.eq_ignore_ascii_case("rmsvector")),"vector MBTiles requires explicit vector_mbtiles layer selection");
                         let j = sources::load_vector(p, None).await?;
+                        if static_oblique_enabled&&matches!(c.kind,Kind::Geojson){
+                            use sha2::{Sha256,Digest};
+                            // Streaming serialization avoids a duplicate full GeoJSON buffer.
+                            struct HashWriter(Sha256);
+                            impl std::io::Write for HashWriter{
+                                fn write(&mut self,buf:&[u8])->std::io::Result<usize>{self.0.update(buf);Ok(buf.len())}
+                                fn flush(&mut self)->std::io::Result<()>{Ok(())}
+                            }
+                            let mut writer=HashWriter(Sha256::new());
+                            serde_json::to_writer(&mut writer,&j)?;
+                            static_oblique_identities.push(writer.0.finalize().into());
+                        }
                         let parsed=Scene::new(j)?;
                         anyhow::ensure!(c.style.symbol_passes.is_none()||parsed.metadata().point_parts==0,
                             "symbol passes require line/polygon geometry without point parts");
@@ -564,6 +581,7 @@ impl App {
         let source_identities = source_cache::source_identities(&layers)?;
         let public_viewer = request_guard::public_viewer_enabled();
         let disk_cache=disk_tile_cache::DiskCache::configured(config_path,public_viewer)?;
+        let oblique_disk_tiles=if static_oblique_identities.len()==layers.len(){disk_cache.as_ref().and_then(|d|d.bind_static_oblique(&static_oblique_identities))}else{None};
         let disk_write_only=!public_viewer&&std::env::var("MAP_DISK_TILE_CACHE_MODE").is_ok_and(|v|v=="write");
         let cache_bytes = (if public_viewer { 16 } else { 64 }) * tile_cache::MIB;
         let source_cache=source_cache::SourceCache::configured()?;
@@ -571,6 +589,7 @@ impl App {
             disk_cache,
             disk_write_only,
             disk_tiles:None,
+            oblique_disk_tiles,
             source_cache,
             source_identities,
             diagnostics:diagnostics::DiagnosticStore::default(),
@@ -936,7 +955,7 @@ async fn builtin_symbols(State(s): State<Shared>) -> ApiResult<Json<serde_json::
 }
 async fn health(State(s): State<Shared>) -> Json<serde_json::Value> {
     let style_features=serde_json::json!({"linked_styles":true,"project_palettes":true,"style_expressions":true,"raster_display":true,"symbol_passes":true,"polygon_fills":true,"labels":true,"curved_labels":true,"dash":true,"casing":true,"symbol":true,"hatch":true,"pattern":s.patterns.enabled(),"point_asset":s.patterns.enabled(),"point_outline":true,"feature_fill":true,"spatial_mask":true,"civil_symbols":true,"shared_overlap":true,"composite_batch":true,"composite_preview":true,"partial_composite":!request_guard::public_viewer_enabled(),"layer_blend":true,"blend_modes":map_tile_render_gpu::blend::BlendMode::ALL,"vector_mvt":mvt::enabled(),"aggregate_vector_mvt":mvt::aggregate_enabled(),"max_composite_layers":composite::MAX_COMPOSITE_LAYERS,"road_network":true,"line_grade":true,"line_options":true,"max_shared_layers":composite::MAX_SHARED_LAYERS});
-    let mut health=serde_json::json!({"status":"ok","public_viewer":request_guard::public_viewer_enabled(),"project":s.project_slug,"project_revision":s.project_revision,"backend":s.backend,"gpu_available":s.gpu.is_some(),"adapter":s.adapter,"software":s.software,"hardware_confirmed":s.hardware_confirmed,"view":s.view,"attribution":s.attribution,"label_fonts":labels::available_fonts(),"postgis_source":s.source_cache.stats(),"tegola_cache":tegola_live::status(&s),"full_vector_archive":full_vector_native::stats(),"raster_source_cache":map_tile_render_gpu::raster_cache::stats(),"disk_tile_cache":s.disk_tiles.as_ref().map(|b|b.stats()).unwrap_or_else(||serde_json::json!({"enabled":false,"mode":"off"})),"partial_render_receipts":s.diagnostics.receipt_count(),"observability":observability::snapshot(),"style_features":style_features,"oblique3d":!request_guard::public_viewer_enabled()});
+    let mut health=serde_json::json!({"status":"ok","public_viewer":request_guard::public_viewer_enabled(),"project":s.project_slug,"project_revision":s.project_revision,"backend":s.backend,"gpu_available":s.gpu.is_some(),"adapter":s.adapter,"software":s.software,"hardware_confirmed":s.hardware_confirmed,"view":s.view,"attribution":s.attribution,"label_fonts":labels::available_fonts(),"postgis_source":s.source_cache.stats(),"tegola_cache":tegola_live::status(&s),"full_vector_archive":full_vector_native::stats(),"raster_source_cache":map_tile_render_gpu::raster_cache::stats(),"disk_tile_cache":s.disk_tiles.as_ref().map(|b|b.stats()).unwrap_or_else(||serde_json::json!({"enabled":false,"mode":"off"})),"partial_render_receipts":s.diagnostics.receipt_count(),"observability":observability::snapshot(),"style_features":style_features,"oblique3d":!request_guard::public_viewer_enabled(),"oblique_disk_tile_cache":s.disk_tiles.as_ref().or(s.oblique_disk_tiles.as_ref()).map(|b|b.stats()).unwrap_or_else(||serde_json::json!({"enabled":false,"mode":"off"}))});
     health["render_admission"] = admission::snapshot();
     health["postgis_pool"] = map_tile_render_gpu::postgis_pool_snapshot();
     Json(health)

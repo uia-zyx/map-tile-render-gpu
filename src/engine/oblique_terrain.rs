@@ -104,7 +104,7 @@ impl TerrainGrid {
                     for i in 1..poly.len()-1{
                         let [a,mut b,mut c]=[poly[0],poly[i],poly[i+1]];
                         let area=cross(a,b,c);if area.abs()<1e-10{continue}if area<0.{std::mem::swap(&mut b,&mut c)}
-                        let vertices=[vertex(a),vertex(b),vertex(c)];if self.visible(vertices){mesh.add(Triangle{vertices,lit:true,..t})?;}
+                        let vertices=[vertex(a),vertex(b),vertex(c)];if self.visible(vertices){mesh.add_draped(Triangle{vertices,lit:true,..t})?;}
                     }
                 }
             }}

@@ -10,7 +10,7 @@ use map_tile_render_gpu::engine::oblique_sensor::{self,Sensor};
 pub(super) struct Params { tilt:u8,azimuth:u16,lighting:String,fallback_height:u16,layers:Option<String>,dem:Option<String>,mesh_revision:Option<String>,sensor:String,gsd_cm:u16,blur:u8,haze:u8,noise:u8,noise_kind:u8 }
 impl Default for Params{fn default()->Self {Self{tilt:45,azimuth:135,lighting:"day".into(),fallback_height:10,layers:None,dem:None,mesh_revision:None,sensor:"none".into(),gsd_cm:100,blur:2,haze:8,noise:3,noise_kind:1}}}
 static COLD:std::sync::OnceLock<tokio::sync::Mutex<()>>=std::sync::OnceLock::new();
-const VERSION:u8=6;
+const VERSION:u8=7;
 #[derive(Clone)]
 enum Backend{Cpu,Gpu{device:Arc<std::sync::Mutex<GpuPbrRenderer>>,identity:wgpu::AdapterInfo}}
 impl Backend{
@@ -22,7 +22,7 @@ impl Backend{
   }
  }}
  fn material_identity(&self,app:&App,ids:&[usize])->anyhow::Result<[u8;32]>{
-  use sha2::{Digest,Sha256};let mut h=Sha256::new();h.update(b"3d-engine-material-v6");h.update(self.label().as_bytes());
+  use sha2::{Digest,Sha256};let mut h=Sha256::new();h.update(b"3d-engine-material-v7");h.update(self.label().as_bytes());
   if let Self::Gpu{identity,..}=self{h.update(format!("{identity:?}").as_bytes());}
   // Scope also includes the saved project revision; explicit material/style
   // lineage ensures no accidental CPU/GPU or material cache aliases.
@@ -79,10 +79,11 @@ fn layer_ids(app:&App,p:&Params,z:u8)->ApiResult<Vec<usize>>{
 fn key(tile:Tile,ids:&[usize],camera:r::Camera,night:bool,fallback:u16,render_stamp:[u8;32],stamp:Option<[u8;32]>)->tile_cache::Key{
  tile_cache::Key::Oblique{version:VERSION,tile,layers:ids.to_vec(),tilt:camera.tilt,azimuth:camera.azimuth,night,fallback,render_stamp,source_stamp:stamp}
 }
+fn disk_binding(app:&Shared)->Option<&disk_tile_cache::Binding>{app.disk_tiles.as_ref().or(app.oblique_disk_tiles.as_ref())}
 async fn cached(app:&Shared,key:&tile_cache::Key)->Option<Arc<Vec<u8>>>{
- if app.disk_write_only||app.disk_tiles.as_ref().is_some_and(|d|d.write_only()){return None}
+ if app.disk_write_only||disk_binding(app).is_some_and(|d|d.write_only()){return None}
  if let Some(hit)=app.cache.lock().unwrap().get_fresh(key){return Some(hit)}
- if let Some(disk)=&app.disk_tiles{if !disk.write_only(){let v=disk.lookup(key).await?;app.cache.lock().unwrap().put(key.clone(),v.clone());return Some(v)}}None
+ if let Some(disk)=disk_binding(app){if !disk.write_only(){let v=disk.lookup(key).await?;app.cache.lock().unwrap().put(key.clone(),v.clone());return Some(v)}}None
 }
 fn building_hint(id:&str)->bool{id=="building"||id=="buildings"||id.starts_with("building-")||id.ends_with("-buildings")}
 type PreparedScenes=Vec<(Arc<map_tile_render_gpu::engine::geometry::Scene>,map_tile_render_gpu::engine::geometry::Style,bool,u32)>;
@@ -144,7 +145,7 @@ pub(super) async fn tile(State(app):State<Shared>,AxPath((z,x,y)):AxPath<(u8,u32
  let pad=(if let Some(profile)=profile{(profile.max_relative_projected_m+profile.max_structure_projected_m)*(f64::from(camera.tilt).to_radians().tan())/r::metres_per_pixel(z)+128.}else{camera.query_pad_px(z,max_lat_scale)})+if sensor.mode!=0{32.}else{0.};if pad>50_000.{return Err(work_limit("3D source buffer too large at this zoom/latitude"));}
  let terrain_grid=if let (Some(d),Some(profile))=(&dem,profile){{let mut grid=terrain::oblique_dem_grid(d,profile,view,pad).await?;grid.set_visibility(r::TileRect::new(z,view.x,view.y,view.span()).map_err(bad)?,camera,if sensor.mode!=0{32.}else{0.});Some(grid)}}else{None};
  let (scenes,flat_clipped)=prepare_scenes(&app,view,pad,&ids,terrain_grid.as_ref().is_none_or(|g|g.has_faces())).await?;
- let disk_ticket=app.disk_tiles.as_ref().map(|d|d.generation());let fallback=p.fallback_height;let worker_backend=backend.clone();
+ let disk_ticket=disk_binding(&app).map(|d|d.generation());let fallback=p.fallback_height;let worker_backend=backend.clone();
  let outputs=tokio::task::spawn_blocking(move||->anyhow::Result<_>{
     let _permit=permit;let mut mesh=r::Mesh::default();let mut stats=SceneStats::default();
     let mut palette=MaterialPalette::new();
@@ -174,7 +175,7 @@ pub(super) async fn tile(State(app):State<Shared>,AxPath((z,x,y)):AxPath<(u8,u32
  let result=outputs.iter().find(|(child,_)|*child==t).map(|(_,png)|png.clone()).ok_or_else(||work_limit("missing 3D tile crop"))?;
  if policy.is_some()&&current(){for(child,png) in outputs{
     let k=key(child,&ids,camera,night,fallback,render_stamp,policy.and_then(|p|p.stamp));
-    app.cache.lock().unwrap().put(k.clone(),png.clone());if let (Some(d),Some(ticket))=(&app.disk_tiles,disk_ticket){d.store_with_age(&k,ticket,png,None).await;}
+    app.cache.lock().unwrap().put(k.clone(),png.clone());if let (Some(d),Some(ticket))=(disk_binding(&app),disk_ticket){d.store_with_age(&k,ticket,png,None).await;}
  }}
  Ok(reply(result,false,start.elapsed(),&backend,sensor,terrain_kind))
 }

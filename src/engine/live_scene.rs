@@ -5,6 +5,7 @@
 use super::oblique_raster::{Mesh,Point3};
 use serde_json::{json,Value};
 use anyhow::{bail,Result};
+use std::collections::BTreeMap;
 const R:f64=6_378_137.;
 const E2:f64=0.0066943799901413165;
 const MAX_VERTICES:usize=900_000;
@@ -43,20 +44,46 @@ pub fn export_with_reference(mesh:&Mesh,bounds:[f64;4],content_uri:&str,referenc
  if !reference_m.is_finite(){bail!("invalid scene reference elevation")}
  // Restore source-wide physical reference in the geospatial transform,
  // retaining local relative vertices and their precision. No geoid correction.
- let mut transform=frame.transform();for i in 0..3{transform[12+i]+=frame.u[i]*reference_m;}let mut pos=Vec::new();let mut norms=Vec::new();let mut colors=Vec::new();let(mut lo,mut hi)=([f64::INFINITY;3],[f64::NEG_INFINITY;3]);
- for t in mesh.triangles().iter().filter(|t|!t.shadow){let p=clip(t.vertices,bounds);for i in 1..p.len().saturating_sub(1){let mut v=[frame.point(p[0]),frame.point(p[i]),frame.point(p[i+1])];
-  // Match renderer layering for coplanar, unlit cartographic fills and road
-  // strips. Offset only those display surfaces (max 2.56 m for 128 layers);
-  // lit building/terrain geometry retains its measured height. A tiny offset
-  // avoids depth ambiguity in standards-compliant 3D Tiles clients.
-  if !t.lit{for q in &mut v{q[1]+=f64::from(t.order.min(128))*0.02;}}
-  let Some(n)=normal(v)else{continue};
-  if pos.len()/12+3>MAX_VERTICES{bail!("live 3D vertex budget exceeded; zoom in")}
-  for xyz in v{for j in 0..3{let f=xyz[j] as f32;lo[j]=lo[j].min(f as f64);hi[j]=hi[j].max(f as f64);pos.extend(f.to_le_bytes());norms.extend((n[j]as f32).to_le_bytes());colors.extend(linear(t.color[j]).to_le_bytes());}}
+ let mut transform=frame.transform();for i in 0..3{transform[12+i]+=frame.u[i]*reference_m;}
+ // Keep physical geometry in the ordinary primitive and explicitly separate
+ // cartography ground layers. This avoids treating every lit primitive as a
+ // physical object: DEM draping deliberately marks overlays lit for shading.
+ // Standard glTF readers need no proprietary extension to retain layer order.
+ let mut groups:BTreeMap<Option<u32>,Vec<_>>=BTreeMap::new();
+ for (index,t) in mesh.triangles().iter().enumerate(){if !t.shadow{
+  let draped=mesh.is_draped(index)||!t.lit;
+  groups.entry(draped.then_some(t.order.min(128))).or_default().push(t);
  }}
- let count=pos.len()/12;if count==0{bail!("region has no supported 3D geometry")}
- let offset_n=pos.len();let offset_c=offset_n+norms.len();pos.extend(norms);pos.extend(colors);
- let root=json!({"asset":{"version":"2.0","generator":"RustMap Studio · live experimental 3D"},"scene":0,"scenes":[{"nodes":[0]}],"nodes":[{"mesh":0}],"meshes":[{"primitives":[{"attributes":{"POSITION":0,"NORMAL":1,"COLOR_0":2},"material":0}]}],"materials":[{"doubleSided":true,"pbrMetallicRoughness":{"baseColorFactor":[1,1,1,1],"metallicFactor":0,"roughnessFactor":0.9}}],"buffers":[{"byteLength":pos.len()}],"bufferViews":[{"buffer":0,"byteOffset":0,"byteLength":offset_n,"target":34962},{"buffer":0,"byteOffset":offset_n,"byteLength":offset_c-offset_n,"target":34962},{"buffer":0,"byteOffset":offset_c,"byteLength":pos.len()-offset_c,"target":34962}],"accessors":[{"bufferView":0,"componentType":5126,"count":count,"type":"VEC3","min":lo,"max":hi},{"bufferView":1,"componentType":5126,"count":count,"type":"VEC3"},{"bufferView":2,"componentType":5126,"count":count,"type":"VEC3"}],"extras":{"verticalReference":"source-relative vertices, source elevation reference restored in tileset; no independent ellipsoid datum correction","referenceMetres":reference_m}});
+ let mut buffer=Vec::new();let mut views=Vec::new();let mut accessors=Vec::new();let mut primitives=Vec::new();let mut materials=Vec::new();
+ let(mut lo,mut hi)=([f64::INFINITY;3],[f64::NEG_INFINITY;3]);let mut count=0usize;
+ for (order,group) in groups{
+  let mut pos=Vec::new();let mut norms=Vec::new();let mut colors=Vec::new();let(mut group_lo,mut group_hi)=([f64::INFINITY;3],[f64::NEG_INFINITY;3]);
+  // Stable per saved-layer rank, not per-tile compacted rank: adjacent tiles
+  // receive the same centimetre-scale display separation on shared seams.
+  // Base terrain, foundations, roofs and rigid models receive no offset.
+  let bias=order.map_or(0.,|o|f64::from(o)*0.02);
+  for t in group{let p=clip(t.vertices,bounds);for i in 1..p.len().saturating_sub(1){
+   let mut v=[frame.point(p[0]),frame.point(p[i]),frame.point(p[i+1])];
+   if bias!=0.{for q in &mut v{q[1]+=bias;}}
+   let Some(n)=normal(v)else{continue};
+   if count+3>MAX_VERTICES{bail!("live 3D vertex budget exceeded; zoom in")};count+=3;
+   for xyz in v{for j in 0..3{let f=xyz[j] as f32;group_lo[j]=group_lo[j].min(f as f64);group_hi[j]=group_hi[j].max(f as f64);pos.extend(f.to_le_bytes());norms.extend((n[j]as f32).to_le_bytes());colors.extend(linear(t.color[j]).to_le_bytes());}}
+  }}
+  let n=pos.len()/12;if n==0{continue}
+  for j in 0..3{lo[j]=lo[j].min(group_lo[j]);hi[j]=hi[j].max(group_hi[j]);}
+  let first=accessors.len();
+  for (i,data) in [pos,norms,colors].into_iter().enumerate(){
+   let view=views.len();views.push(json!({"buffer":0,"byteOffset":buffer.len(),"byteLength":data.len(),"target":34962}));buffer.extend(data);
+   let mut accessor=json!({"bufferView":view,"componentType":5126,"count":n,"type":"VEC3"});
+   if i==0{accessor["min"]=json!(group_lo);accessor["max"]=json!(group_hi)}accessors.push(accessor);
+  }
+  let mat=materials.len();let mut material=json!({"doubleSided":true,"pbrMetallicRoughness":{"baseColorFactor":[1,1,1,1],"metallicFactor":0,"roughnessFactor":0.9}});
+  if let Some(o)=order{material["extras"]=json!({"rustmapDrapeOrder":o,"displayElevationBiasMetres":bias});}
+  materials.push(material);primitives.push(json!({"attributes":{"POSITION":first,"NORMAL":first+1,"COLOR_0":first+2},"material":mat}));
+ }
+ if count==0{bail!("region has no supported 3D geometry")}
+ let root=json!({"asset":{"version":"2.0","generator":"RustMap Studio · live experimental 3D"},"scene":0,"scenes":[{"nodes":[0]}],"nodes":[{"mesh":0}],"meshes":[{"primitives":primitives}],"materials":materials,"buffers":[{"byteLength":buffer.len()}],"bufferViews":views,"accessors":accessors,"extras":{"verticalReference":"source-relative vertices, source elevation reference restored in tileset; no independent ellipsoid datum correction","referenceMetres":reference_m,"cartographicDisplayBias":"2 centimetres per saved layer rank; none for physical terrain and raised objects"}});
+ let mut pos=buffer;
  let mut metadata=serde_json::to_vec(&root)?;align(&mut metadata,b' ');align(&mut pos,0);let mut glb=Vec::with_capacity(28+metadata.len()+pos.len());glb.extend(b"glTF");push32(&mut glb,2);push32(&mut glb,(28+metadata.len()+pos.len())as u32);push32(&mut glb,metadata.len()as u32);glb.extend(b"JSON");glb.extend(metadata);push32(&mut glb,pos.len()as u32);glb.extend(b"BIN\0");glb.extend(pos);
  // glTF Y-up -> 3D Tiles Z-up rotates local South into negative North.
  let center=[(hi[0]+lo[0])*0.5,-(hi[2]+lo[2])*0.5,(hi[1]+lo[1])*0.5];let half=[(hi[0]-lo[0])*0.5,(hi[2]-lo[2])*0.5,(hi[1]-lo[1])*0.5].map(|v|v.max(0.01));
@@ -65,5 +92,19 @@ pub fn export_with_reference(mesh:&Mesh,bounds:[f64;4],content_uri:&str,referenc
 }
 #[cfg(test)]mod tests{use super::*;
  #[test]fn clips_and_exports_valid_glb(){let mut m=Mesh::default();m.triangle([[-10.,0.,0.],[8.,0.,0.],[0.,12.,4.]],[180,120,0],1,true).unwrap();let a=export(&m,[-5.,-5.,5.,5.],"model.glb").unwrap();assert_eq!(&a.glb[..4],b"glTF");assert_eq!(u32::from_le_bytes(a.glb[8..12].try_into().unwrap())as usize,a.glb.len());assert!(a.triangles>=2);assert_eq!(a.tileset["asset"]["version"],"1.1");assert_eq!(a.tileset["root"]["transform"][12],R);assert!(export(&m,[-1e6,-1e6,1e6,1e6],"model.glb").is_err());}
+ #[test]fn drape_layer_order_does_not_move_physical_meshes(){
+  use super::super::oblique_raster::Triangle;
+  let mut m=Mesh::default();let v=[[0.,0.,4.],[1.,0.,4.],[0.,1.,4.]];
+  m.triangle(v,[50;3],9,true).unwrap();
+  for order in [1,8]{m.add_draped(Triangle{vertices:v,color:[90;3],order,lit:true,shadow:false}).unwrap()}
+  let a=export(&m,[-2.,-2.,2.,2.],"model.glb").unwrap();
+  let jlen=u32::from_le_bytes(a.glb[12..16].try_into().unwrap())as usize;let j:Value=serde_json::from_slice(&a.glb[20..20+jlen]).unwrap();
+  let p=j["meshes"][0]["primitives"].as_array().unwrap();assert_eq!(p.len(),3);assert_eq!(a.triangles,3);
+  let y=|i:usize|j["accessors"][p[i]["attributes"]["POSITION"].as_u64().unwrap()as usize]["max"][1].as_f64().unwrap();
+  assert!((y(0)-4.).abs()<1e-5);assert!((y(1)-y(0)-0.02).abs()<1e-5);assert!((y(2)-y(0)-0.16).abs()<1e-5);
+  assert!(j["materials"][0]["extras"].is_null());assert_eq!(j["materials"][2]["extras"]["rustmapDrapeOrder"],8);
+  assert_eq!(m.triangles()[0].vertices,v);assert_eq!(m.triangles()[2].vertices,v);
+  let bbox=&a.tileset["root"]["boundingVolume"]["box"];assert!((bbox[2].as_f64().unwrap()+bbox[11].as_f64().unwrap()-y(2)).abs()<1e-5);
+ }
  #[test]fn height_in_metres_at_latitude(){let y=R*(45f64.to_radians().tan().asinh());let f=Frame::new([-10.,y-10.,10.,y+10.]);let p=f.point([0.,y,100./45f64.to_radians().cos()]);assert!((p[1]-100.).abs()<1e-6);assert!(p[0].abs()<1e-6&&p[2].abs()<1e-6);}
 }
