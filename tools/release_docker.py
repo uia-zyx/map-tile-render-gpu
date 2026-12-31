@@ -11,6 +11,7 @@ import math
 import os
 from pathlib import Path, PurePosixPath
 import re
+import shlex
 import subprocess
 import sys
 import tarfile
@@ -43,7 +44,7 @@ DEMO_FILES = tuple("data/" + name for name in (
 ROOT_PATHS = (
     "Dockerfile", ".dockerignore", "Cargo.toml", "Cargo.lock", "src", "web",
     "examples/presets", "examples/tests/geometry_preparation_profile.rs", "tools/tegola-ipc/go.mod", "tools/tegola-ipc/go.sum", "tools/tegola-ipc/main.go", "tools/tegola-ipc/main_test.go", "LICENSE", "sdk/README.md", "sdk/examples/render_vector.rs", "config.json", "config.civil.example.json",
-    "config.catalog.example.json", "docker/entrypoint.sh", *DEMO_FILES,
+    "config.catalog.example.json", "docker/entrypoint.sh", "docker/install-duckdb-spatial.sh", *DEMO_FILES,
 )
 IMPORT_PATHS = tuple("examples/" + name for name in (
     ".dockerignore", "import/Dockerfile", "import/import.py", "import/regional_data.py",
@@ -396,7 +397,34 @@ def prepare_context(revision: str, destination: Path, importer: bool) -> Path:
             if member.isfile() and member.name not in names:
                 raise ReleaseError("Unexpected release archive file.")
         tar.extractall(destination)
-    return destination / "examples" if importer else destination
+    context = destination / "examples" if importer else destination
+    verify_copy_sources(context, context / ("import/Dockerfile" if importer else "Dockerfile"))
+    return context
+
+
+def verify_copy_sources(context: Path, dockerfile: Path):
+    """Fail before BuildKit on missing local COPY inputs, including globs.
+
+    Stage-to-stage copies are build outputs, not archive inputs. Reject new
+    unsupported COPY syntax rather than silently accepting a partial archive.
+    """
+    for line in dockerfile.read_text().replace("\\\n", " ").splitlines():
+        if not re.match(r"^\s*COPY\s+", line, re.IGNORECASE):
+            continue
+        fields = shlex.split(line)
+        if any(field.startswith("--from=") for field in fields[1:]):
+            continue
+        fields = fields[1:]
+        while fields and fields[0].startswith("--"):
+            fields.pop(0)
+        if len(fields) < 2:
+            raise ReleaseError("Unsupported Dockerfile COPY instruction: " + line)
+        for source in fields[:-1]:
+            path = PurePosixPath(source)
+            if path.is_absolute() or ".." in path.parts or "$" in source or "[" in source:
+                raise ReleaseError("Unsupported local Dockerfile COPY source: " + source)
+            if not any(context.glob(source)):
+                raise ReleaseError("Missing local Dockerfile COPY source: " + source)
 
 
 def inspect_digest(name: str, *, missing_ok=False) -> str | None:
@@ -558,7 +586,10 @@ def smoke_image(kind: str, digest: str, version: str, revision: str):
 
 
 def publish():
-    version, revision = validate_ref()
+    _publish_verified(*validate_ref())
+
+
+def _publish_verified(version: str, revision: str):
     preflight(version)
     with tempfile.TemporaryDirectory(prefix="rustmap-release-") as work:
         root=Path(work)
@@ -586,17 +617,79 @@ def publish():
             run(["docker","buildx","imagetools","create","--prefer-index=false","--tag",tag,IMAGE+"@"+digest])
             if inspect_digest(tag)!=digest:
                 raise ReleaseError("Published tag digest differs from the validated build: "+tag)
+            print("Validated published image:", tag, digest, flush=True)
+
+
+RECOVERY_VERSION = "v0.2.1"
+RECOVERY_REVISION = "8a9f4ab187f37dec619fd63e249d30fdcc55f820"
+RECOVERY_RUN = 53023863184
+
+
+def verify_recovery_v021() -> tuple[str, str]:
+    """Recover the one failed packaging job, never change the released source.
+
+    Trust the exact original workflow's successful reusable validation jobs
+    and independently recheck the successful skipped gates. Only this fixed
+    released tag and original run can be recovered, from canonical main.
+    """
+    revision = os.environ.get("GITHUB_SHA", "")
+    if (os.environ.get("GITHUB_ACTIONS") != "true" or
+            os.environ.get("GITHUB_EVENT_NAME") != "push" or
+            os.environ.get("GITHUB_REPOSITORY") != REPOSITORY or
+            os.environ.get("GITHUB_REF") != "refs/heads/main" or
+            not SHA.fullmatch(revision)):
+        raise ReleaseError("Recovery requires a canonical main push.")
+    event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
+    if (event.get("after") != revision or event.get("ref") != "refs/heads/main" or
+            event.get("deleted") is not False or event.get("forced") is True or
+            git("rev-parse", "HEAD") != revision):
+        raise ReleaseError("Unexpected recovery checkout or main push.")
+    main = github_api("GET", "/git/ref/heads/main")
+    if (main.get("ref") != "refs/heads/main" or main.get("object", {}).get("type") != "commit"
+            or main["object"].get("sha") != revision):
+        raise ReleaseError("Main advanced; refusing recovery from stale tooling.")
+    published_release(RECOVERY_VERSION)
+    if (remote_tag_commit(RECOVERY_VERSION) != RECOVERY_REVISION or
+            git("rev-parse", f"refs/tags/{RECOVERY_VERSION}^{{commit}}") != RECOVERY_REVISION or
+            run(["git", "merge-base", "--is-ancestor", RECOVERY_REVISION, revision], check=False).returncode):
+        raise ReleaseError("Recovery is restricted to the unchanged released source in main.")
+    original = github_api("GET", f"/actions/runs/{RECOVERY_RUN}")
+    if (original.get("id") != RECOVERY_RUN or original.get("head_sha") != RECOVERY_REVISION
+            or original.get("path") != ".github/workflows/release-images.yml"
+            or original.get("event") != "workflow_dispatch"
+            or original.get("status") != "completed" or original.get("conclusion") != "failure"):
+        raise ReleaseError("Original exact Docker run not confirmed.")
+    payload = github_api("GET", f"/actions/runs/{RECOVERY_RUN}/jobs?per_page=100")
+    jobs = payload.get("jobs", [])
+    expected = {"gate": "success", "direct / real-direct": "success",
+                "catalog / data-catalog": "success", "regional / full-region": "success",
+                "profile / auto-profile": "success", "cuda": "skipped",
+                "core": "skipped", "sdk": "skipped", "publish": "failure"}
+    actual = {j.get("name"): j.get("conclusion") for j in jobs if j.get("status") == "completed"}
+    if (len(jobs) != len(expected) or payload.get("total_count") != len(expected)
+            or actual != expected):
+        raise ReleaseError("Original required validations are not exactly successful.")
+    for key in ("core", "cuda", "sdk"):
+        if query_validation(VALIDATIONS[key], RECOVERY_REVISION, os.environ["GH_TOKEN"]) != "success":
+            raise ReleaseError("Previously skipped exact validation no longer successful: " + key)
+    print("Verified original exact source and all required validations:", RECOVERY_REVISION, flush=True)
+    return RECOVERY_VERSION, RECOVERY_REVISION
+
+
+def recover_v021():
+    _publish_verified(*verify_recovery_v021())
 
 
 def main(argv=None):
     parser=argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command",choices=("gate","publish","context-check","bootstrap-v0.2.0","bootstrap-v0.2.1"))
+    parser.add_argument("command",choices=("gate","publish","context-check","bootstrap-v0.2.0","bootstrap-v0.2.1","recover-docker-v0.2.1"))
     args=parser.parse_args(argv)
     try:
         if args.command=="gate":gate()
         elif args.command=="bootstrap-v0.2.0":bootstrap_v020()
         elif args.command=="bootstrap-v0.2.1":bootstrap_v021()
         elif args.command=="publish":publish()
+        elif args.command=="recover-docker-v0.2.1":recover_v021()
         else:
             revision=git("rev-parse","HEAD")
             with tempfile.TemporaryDirectory(prefix="rustmap-context-check-") as work:

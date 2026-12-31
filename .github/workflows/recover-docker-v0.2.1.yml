@@ -1,0 +1,57 @@
+name: Recover immutable RustMap 0.2.1 Docker publication
+on:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/recover-docker-v0.2.1.yml
+permissions:
+  contents: read
+concurrency:
+  group: rustmap-ghcr-release
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: github.repository == 'uia-zyx/rust-map-studio' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      actions: read
+      packages: write
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify release policy and the exact immutable source archive
+        run: |
+          python3 -m unittest discover -s tests -p test_release_docker.py -q
+          python3 - <<'PY'
+          import tempfile
+          from pathlib import Path
+          from tools.release_docker import prepare_context, RECOVERY_REVISION
+          with tempfile.TemporaryDirectory() as work:
+              for importer in (False, True):
+                  path = prepare_context(RECOVERY_REVISION, Path(work) / ("import" if importer else "renderer"), importer)
+                  print(path.name, "reviewed files", sum(p.is_file() for p in path.rglob("*")))
+          PY
+      - name: Log in to GitHub Container Registry
+        env:
+          GHCR_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+      - name: Prepare isolated BuildKit builder
+        run: |
+          docker buildx create --name rustmap-release --driver docker-container --use
+          docker buildx inspect --bootstrap
+      - name: Recheck original validation run, build exact tag, smoke-test and publish new tags
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 tools/release_docker.py recover-docker-v0.2.1
+      - if: always()
+        run: |
+          docker logout ghcr.io || true
+          docker buildx rm rustmap-release || true

@@ -173,6 +173,62 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual((root/"web/src/vendor/liquid-glass/LICENSE").read_bytes(),
                          (root/"web/public/third-party/liquid-glass-LICENSE.txt").read_bytes())
 
+    def test_release_archive_contains_every_local_copy_source(self):
+        rev=subprocess.check_output(["git","rev-parse","HEAD"],text=True).strip()
+        with tempfile.TemporaryDirectory() as temp:
+            root=Path(temp)
+            renderer=rel.prepare_context(rev,root/"renderer",False)
+            self.assertTrue((renderer/"docker/install-duckdb-spatial.sh").is_file())
+            rel.prepare_context(rev,root/"importer",True)
+            (renderer/"docker/install-duckdb-spatial.sh").unlink()
+            with self.assertRaisesRegex(rel.ReleaseError,"docker/install-duckdb-spatial.sh"):
+                rel.verify_copy_sources(renderer,renderer/"Dockerfile")
+        self.assertTrue(rel.allowed_path("docker/install-duckdb-spatial.sh",False))
+        self.assertFalse(rel.allowed_path("docker/unreviewed.sh",False))
+        self.assertFalse(rel.allowed_path("docker/.env",False))
+
+    def test_recover_only_unchanged_v021_and_original_verified_jobs(self):
+        fixed=rel.RECOVERY_REVISION
+        run_info=dict(id=rel.RECOVERY_RUN,head_sha=fixed,path=".github/workflows/release-images.yml",
+                      event="workflow_dispatch",status="completed",conclusion="failure")
+        expected={"gate":"success","direct / real-direct":"success","catalog / data-catalog":"success",
+                  "regional / full-region":"success","profile / auto-profile":"success","cuda":"skipped",
+                  "core":"skipped","sdk":"skipped","publish":"failure"}
+        jobs=[dict(name=k,status="completed",conclusion=v) for k,v in expected.items()]
+        main=dict(ref="refs/heads/main",object=dict(type="commit",sha=REV))
+        with tempfile.TemporaryDirectory() as temp:
+            path=Path(temp)/"event.json"
+            path.write_text(json.dumps(dict(deleted=False,forced=False,ref="refs/heads/main",after=REV)))
+            env=dict(self._env(path,event="push",ref="refs/heads/main"),GH_TOKEN="fixture")
+            def verify(tag=fixed, original=run_info, results=jobs, validation="success", main_ref=main):
+                def api(method,suffix,**kwargs):
+                    self.assertEqual(method,"GET")
+                    return {"/git/ref/heads/main":main_ref,
+                            f"/actions/runs/{rel.RECOVERY_RUN}":original,
+                            f"/actions/runs/{rel.RECOVERY_RUN}/jobs?per_page=100":dict(jobs=results,total_count=len(results))}[suffix]
+                return (patch.dict(os.environ,env,clear=True),
+                        patch.object(rel,"git",side_effect=[REV,fixed]),
+                        patch.object(rel,"run",return_value=subprocess.CompletedProcess([],0,"","")),
+                        patch.object(rel,"github_api",side_effect=api),
+                        patch.object(rel,"published_release"),
+                        patch.object(rel,"remote_tag_commit",return_value=tag),
+                        patch.object(rel,"query_validation",return_value=validation))
+            from contextlib import ExitStack
+            with ExitStack() as stack:
+                for m in verify():stack.enter_context(m)
+                self.assertEqual(rel.verify_recovery_v021(),("v0.2.1",fixed))
+            for bad in (dict(tag=REV),dict(original=dict(run_info,head_sha=REV)),
+                        dict(results=jobs[:-1]),dict(results=[dict(j,conclusion="failure") if j["name"]=="gate" else j for j in jobs]),
+                        dict(validation="failed"),dict(main_ref=dict(main,object=dict(type="commit",sha=fixed)))):
+                with ExitStack() as stack:
+                    for m in verify(**bad):stack.enter_context(m)
+                    with self.assertRaises(rel.ReleaseError):rel.verify_recovery_v021()
+            with patch.dict(os.environ,dict(env,GITHUB_REF="refs/heads/another"),clear=True):
+                with self.assertRaises(rel.ReleaseError):rel.verify_recovery_v021()
+        with patch.object(rel,"verify_recovery_v021",return_value=("v0.2.1",fixed)), patch.object(rel,"_publish_verified") as pub:
+            rel.recover_v021()
+            pub.assert_called_once_with("v0.2.1",fixed)
+
     def test_existing_or_opaque_registry_state_never_overwrites(self):
         with patch.object(rel,"inspect_digest",return_value=DIG):
             with self.assertRaisesRegex(rel.ReleaseError,"already exists"):rel.preflight("v1.2.3")
