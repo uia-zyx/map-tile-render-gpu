@@ -84,6 +84,19 @@ async fn main()->Result<()>{
         image::save_buffer(out.join(format!("{name}.png")),&r.rgba,r.size as u32,r.size as u32,image::ColorType::Rgba8)?;
         println!("{name}: mesh_tri={} submitted={} upload_bytes={} p50_ms={:.3} samples={elapsed:?}",r.triangles,r.submitted_triangles,r.upload_bytes,elapsed[2]);
     }
+    // Actual texture-on/off comparison; identical mesh, viewpoint and shader.
+    let p=materials(false);let cam=Camera::new(0,0)?;
+    let mut timings=[Vec::new(),Vec::new()];let mut renders=[None,None];
+    for _ in 0..3{for (i,enabled) in [false,true].into_iter().enumerate(){
+        let start=Instant::now();
+        renders[i]=Some(gpu.render_with_texture_details(&mesh,rect,cam,[158,185,126],Lighting::Day,&p,enabled)?);
+        timings[i].push(start.elapsed().as_secs_f64()*1000.);
+    }}
+    let plain=renders[0].take().unwrap();let textured=renders[1].take().unwrap();
+    let changed=plain.rgba.chunks_exact(4).zip(textured.rgba.chunks_exact(4)).filter(|(a,b)|a!=b).count();
+    anyhow::ensure!(changed>1000,"phototexture channels did not contribute to pixels");
+    image::save_buffer(out.join("overhead-procedural-only.png"),&plain.rgba,plain.size as u32,plain.size as u32,image::ColorType::Rgba8)?;
+    println!("texture_enabled_changed_pixels={changed}; disabled/enabled timings_ms={timings:?}");
     // Prove real PBR material changes independently of geometry.
     let p=materials(false);let day=gpu.render(&mesh,rect,camera,[158,185,126],Lighting::Day,&p)?;
     let mut altered=p.clone();altered.insert(2,PbrMaterial::preset(MaterialKind::Unlit));let changed=gpu.render(&mesh,rect,camera,[158,185,126],Lighting::Day,&altered)?;

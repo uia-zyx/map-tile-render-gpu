@@ -16,3 +16,5 @@ pub mod oblique_raster;
 pub mod oblique_scene;
 
 pub mod oblique_pbr;
+
+mod material_assets;

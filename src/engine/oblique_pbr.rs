@@ -6,6 +6,7 @@ use anyhow::{anyhow, ensure, Result};
 use bytemuck::{Pod, Zeroable};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use super::material_assets::MaterialTextures;
 
 const COLOR:wgpu::TextureFormat=wgpu::TextureFormat::Rgba8UnormSrgb;
 const DEPTH:wgpu::TextureFormat=wgpu::TextureFormat::Depth24PlusStencil8;
@@ -64,13 +65,13 @@ pub type MaterialPalette=BTreeMap<u32,PbrMaterial>;
 struct Vertex{clip:[f32;3],pos:[f32;3],normal:[f32;3],color:[f32;3],pbr:[f32;4],emission_kind:[f32;4]}
 #[repr(C)]
 #[derive(Clone,Copy,Pod,Zeroable)]
-struct Globals{light:[f32;4],view_dir:[f32;4],ambient:[f32;4],settings:[f32;4]}
+struct Globals{light:[f32;4],view_dir:[f32;4],ambient:[f32;4],settings:[f32;4],world_cells:[i32;4]}
 struct Targets{size:u32,color:wgpu::Texture,depth:wgpu::Texture,readback:wgpu::Buffer}
 pub struct GpuPbrRenderer{
     device:wgpu::Device,queue:wgpu::Queue,
     ground:wgpu::RenderPipeline,solid:wgpu::RenderPipeline,shadow:wgpu::RenderPipeline,
     uniform:wgpu::Buffer,bind:wgpu::BindGroup,vertex:wgpu::Buffer,capacity:u64,targets:Targets,
-    pub adapter:wgpu::AdapterInfo,
+    pub adapter:wgpu::AdapterInfo,_material_textures:MaterialTextures,
 }
 #[derive(Debug)]
 pub struct PbrRendered{pub rgba:Vec<u8>,pub size:usize,pub triangles:usize,pub submitted_triangles:usize,pub upload_bytes:usize}
@@ -98,7 +99,7 @@ impl Projection{
          0.5+((self.u[0]*x+self.u[1]*y)*self.sin+p[2]*self.cos)/self.range]
     }
     fn texture_coord(self,p:[f64;3])->[f32;3]{
-        [((p[0]-self.origin[0])+self.origin[0].rem_euclid(256.)) as f32,((p[1]-self.origin[1])+self.origin[1].rem_euclid(256.)) as f32,p[2] as f32]
+        [((p[0]-self.origin[0])+self.origin[0].rem_euclid(1024.)) as f32,((p[1]-self.origin[1])+self.origin[1].rem_euclid(1024.)) as f32,p[2] as f32]
     }
 }
 fn displace(mut p:[f64;3],material:PbrMaterial)->[f64;3]{
@@ -174,7 +175,9 @@ impl GpuPbrRenderer{
         let (device,queue)=adapter.request_device(&wgpu::DeviceDescriptor{label:Some("3D PBR tile renderer"),required_features:wgpu::Features::empty(),required_limits:wgpu::Limits::downlevel_defaults(),memory_hints:wgpu::MemoryHints::Performance},None).await?;
         device.push_error_scope(wgpu::ErrorFilter::Validation);
         let shader=device.create_shader_module(wgpu::ShaderModuleDescriptor{label:Some("3D world-space PBR"),source:wgpu::ShaderSource::Wgsl(SHADER.into())});
-        let layout=device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor{label:Some("3D light/camera parameters"),entries:&[wgpu::BindGroupLayoutEntry{binding:0,visibility:wgpu::ShaderStages::VERTEX_FRAGMENT,ty:wgpu::BindingType::Buffer{ty:wgpu::BufferBindingType::Uniform,has_dynamic_offset:false,min_binding_size:None},count:None}]});
+        let material_textures=MaterialTextures::new(&device,&queue)?;
+        let texture_entry=|binding|wgpu::BindGroupLayoutEntry{binding,visibility:wgpu::ShaderStages::FRAGMENT,ty:wgpu::BindingType::Texture{sample_type:wgpu::TextureSampleType::Float{filterable:true},view_dimension:wgpu::TextureViewDimension::D2Array,multisampled:false},count:None};
+        let layout=device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor{label:Some("3D light/camera and CC0 materials"),entries:&[wgpu::BindGroupLayoutEntry{binding:0,visibility:wgpu::ShaderStages::VERTEX_FRAGMENT,ty:wgpu::BindingType::Buffer{ty:wgpu::BufferBindingType::Uniform,has_dynamic_offset:false,min_binding_size:None},count:None},texture_entry(1),texture_entry(2),wgpu::BindGroupLayoutEntry{binding:3,visibility:wgpu::ShaderStages::FRAGMENT,ty:wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),count:None}]});
         let pipe_layout=device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor{label:Some("3D PBR pipeline layout"),bind_group_layouts:&[&layout],push_constant_ranges:&[]});
         let attrs=wgpu::vertex_attr_array![0=>Float32x3,1=>Float32x3,2=>Float32x3,3=>Float32x3,4=>Float32x4,5=>Float32x4];
         let pipeline=|shadow:bool,flat_ground:bool|{
@@ -189,12 +192,17 @@ impl GpuPbrRenderer{
         };
         let ground=pipeline(false,true);let solid=pipeline(false,false);let shadow=pipeline(true,false);
         let uniform=device.create_buffer(&wgpu::BufferDescriptor{label:Some("3D global lighting"),size:std::mem::size_of::<Globals>() as u64,usage:wgpu::BufferUsages::UNIFORM|wgpu::BufferUsages::COPY_DST,mapped_at_creation:false});
-        let bind=device.create_bind_group(&wgpu::BindGroupDescriptor{label:Some("3D light bindings"),layout:&layout,entries:&[wgpu::BindGroupEntry{binding:0,resource:uniform.as_entire_binding()}]});
+        let bind=device.create_bind_group(&wgpu::BindGroupDescriptor{label:Some("3D light and material bindings"),layout:&layout,entries:&[wgpu::BindGroupEntry{binding:0,resource:uniform.as_entire_binding()},wgpu::BindGroupEntry{binding:1,resource:wgpu::BindingResource::TextureView(&material_textures.diffuse_view)},wgpu::BindGroupEntry{binding:2,resource:wgpu::BindingResource::TextureView(&material_textures.packed_view)},wgpu::BindGroupEntry{binding:3,resource:wgpu::BindingResource::Sampler(&material_textures.sampler)}]});
         let capacity=65536;let vertex=vertex_buffer(&device,capacity);let targets=Targets::new(&device,256);
         if let Some(e)=device.pop_error_scope().await{return Err(anyhow!("3D GPU pipeline validation: {e}"))}
-        Ok(Self{device,queue,ground,solid,shadow,uniform,bind,vertex,capacity,targets,adapter:info})
+        Ok(Self{device,queue,ground,solid,shadow,uniform,bind,vertex,capacity,targets,adapter:info,_material_textures:material_textures})
     }
     pub fn render(&mut self,mesh:&Mesh,rect:TileRect,camera:Camera,bg:[u8;3],light:Lighting,palette:&MaterialPalette)->Result<PbrRendered>{
+        self.render_with_texture_details(mesh,rect,camera,bg,light,palette,true)
+    }
+    /// Native comparison/preview control. The server always uses bundled
+    /// textures; callers with their own PNG cache must distinguish this flag.
+    pub fn render_with_texture_details(&mut self,mesh:&Mesh,rect:TileRect,camera:Camera,bg:[u8;3],light:Lighting,palette:&MaterialPalette,textures_enabled:bool)->Result<PbrRendered>{
         Camera::new(camera.tilt,camera.azimuth)?;TileRect::new(rect.z,rect.x,rect.y,rect.span)?;
         for m in palette.values(){m.validate()?;}
         let p=Projection::new(rect,camera);let size=rect.size() as u32;
@@ -219,7 +227,7 @@ impl GpuPbrRenderer{
         if size!=self.targets.size {self.targets=Targets::new(&self.device,size);}
         self.queue.write_buffer(&self.vertex,0,bytes);
         let night=matches!(light,Lighting::Night);
-        let settings=Globals{light:[SUN[0],SUN[1],SUN[2],if night{0.20}else{2.25}],view_dir:[(p.u[0]*p.sin) as f32,(p.u[1]*p.sin) as f32,p.cos as f32,0.],ambient:if night{[0.045,0.075,0.16,0.]}else{[0.43,0.48,0.56,0.]},settings:[if night{1.}else{0.},p.m as f32,0.,0.]};
+        let settings=Globals{light:[SUN[0],SUN[1],SUN[2],if night{0.20}else{2.25}],view_dir:[(p.u[0]*p.sin) as f32,(p.u[1]*p.sin) as f32,p.cos as f32,0.],ambient:if night{[0.045,0.075,0.16,0.]}else{[0.43,0.48,0.56,0.]},settings:[if night{1.}else{0.},p.m as f32,if textures_enabled{1.}else{0.},0.],world_cells:[(p.origin[0]/1024.).floor() as i32,(p.origin[1]/1024.).floor() as i32,0,0]};
         self.queue.write_buffer(&self.uniform,0,bytemuck::bytes_of(&settings));
         let color=self.targets.color.create_view(&Default::default());let depth=self.targets.depth.create_view(&Default::default());
         let mut enc=self.device.create_command_encoder(&Default::default());
