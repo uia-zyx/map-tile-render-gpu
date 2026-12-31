@@ -71,12 +71,19 @@ pub fn asset_pad(opts:&AssetPlacement,z:u8,northing:f64)->f64{
 pub struct PlacementBudget{seen:HashSet<(i64,i64)>,candidates:usize,pub instances:usize}
 impl PlacementBudget{
  pub fn point(&mut self,opts:&AssetPlacement,p:[f64;2],z:u8,order:u32,tint:Option<[u8;3]>,mesh:&mut Mesh)->anyhow::Result<bool>{
+   self.point_grounded(opts,p,z,order,tint,mesh,None)
+ }
+ pub fn point_grounded(&mut self,opts:&AssetPlacement,p:[f64;2],z:u8,order:u32,tint:Option<[u8;3]>,mesh:&mut Mesh,ground:Option<&dyn Fn([f64;2])->Option<f64>>)->anyhow::Result<bool>{
    if z<opts.min_zoom{return Ok(false)}
+   let elevation=match ground{Some(sample)=>match sample(p).filter(|e|e.is_finite()){Some(e)=>e,None=>return Ok(false)},None=>0.};
    let hash=cell_hash((p[0]*100.).round() as i64,(p[1]*100.).round() as i64,opts.seed);
    self.instances+=1;anyhow::ensure!(self.instances<=MAX_INSTANCES,"3D model instance budget; zoom in");
-   emit(opts,p,z,order,hash,tint,mesh,false)?;Ok(true)
+   emit(opts,p,z,order,hash,tint,mesh,false,elevation,ground.is_some())?;Ok(true)
  }
  pub fn scatter(&mut self,opts:&AssetPlacement,rings:&[Vec<[f64;2]>],bbox:[f64;4],source_bounds:[f64;4],z:u8,order:u32,tint:Option<[u8;3]>,mesh:&mut Mesh)->anyhow::Result<usize>{
+  self.scatter_grounded(opts,rings,bbox,source_bounds,z,order,tint,mesh,None)
+ }
+ pub fn scatter_grounded(&mut self,opts:&AssetPlacement,rings:&[Vec<[f64;2]>],bbox:[f64;4],source_bounds:[f64;4],z:u8,order:u32,tint:Option<[u8;3]>,mesh:&mut Mesh,ground:Option<&dyn Fn([f64;2])->Option<f64>>)->anyhow::Result<usize>{
   if z<opts.min_zoom||rings.is_empty(){return Ok(0)}
   let step=effective_spacing(opts,z);
   let minx=bbox[0].max(source_bounds[0]);let miny=bbox[1].max(source_bounds[1]);
@@ -92,18 +99,19 @@ impl PlacementBudget{
    let hash=cell_hash(x,y,opts.seed);
    let p=[(x as f64+0.12+unit(hash)*0.76)*step,(y as f64+0.12+unit(mix(hash))*0.76)*step];
    if p[0]<minx||p[0]>maxx||p[1]<miny||p[1]>maxy||!inside_polygon(p,rings)||!self.seen.insert((x,y)){continue}
+   let elevation=match ground{Some(sample)=>match sample(p).filter(|e|e.is_finite()){Some(e)=>e,None=>continue},None=>0.};
    self.instances+=1;anyhow::ensure!(self.instances<=MAX_INSTANCES,"3D vegetation instance budget; zoom in");
-   emit(opts,p,z,order,hash,tint,mesh,true)?;count+=1;
+   emit(opts,p,z,order,hash,tint,mesh,true,elevation,ground.is_some())?;count+=1;
   }}Ok(count)
  }
 }
-fn emit(opts:&AssetPlacement,p:[f64;2],z:u8,order:u32,hash:u64,tint:Option<[u8;3]>,mesh:&mut Mesh,scatter:bool)->anyhow::Result<()>{
+fn emit(opts:&AssetPlacement,p:[f64;2],z:u8,order:u32,hash:u64,tint:Option<[u8;3]>,mesh:&mut Mesh,scatter:bool,elevation:f64,terrain:bool)->anyhow::Result<()>{
  let model=model(opts.asset.model(hash));
  let variant=if opts.asset.vegetation(){0.78+unit(mix(hash^0x542a))*0.44}else{1.};
  let h=r::mercator_height(opts.height_m*variant,p[1]);
  let angle=unit(mix(hash^0x9876))*std::f64::consts::TAU;let(s,c)=angle.sin_cos();
  let coord=|v:[i16;3]|{let x=v[0] as f64/4096.*h;let y=v[1] as f64/4096.*h;
-  [p[0]+x*c-y*s,p[1]+x*s+y*c,v[2] as f64/4096.*h]};
+  [p[0]+x*c-y*s,p[1]+x*s+y*c,elevation+v[2] as f64/4096.*h]};
  let full=z>=opts.detail_zoom&&(!scatter||effective_spacing(opts,z)>=8.||z>=21);
  let col=|color:[u8;3]|if let Some(t)=tint{std::array::from_fn(|i|((u16::from(color[i])+u16::from(t[i]))/2) as u8)}else{color};
  if full{
@@ -111,10 +119,10 @@ fn emit(opts:&AssetPlacement,p:[f64;2],z:u8,order:u32,hash:u64,tint:Option<[u8;3
  }else if opts.asset.vegetation(){
   // Generalized canopy: 8 triangular facets, no per-pixel billboards or
   // expensive detail at overview scales. Ground polygons remain visible.
-  let rad=if opts.asset.tree(){h*0.28}else{h*0.56};let top=[p[0],p[1],h];
+  let rad=if opts.asset.tree(){h*0.28}else{h*0.56};let top=[p[0],p[1],elevation+h];
   let color=col(if opts.asset.tree(){[78,119,63]}else{[91,129,66]});
   for i in 0..8{let a=i as f64*std::f64::consts::TAU/8.;let b=(i+1) as f64*std::f64::consts::TAU/8.;
-   mesh.triangle([[p[0]+rad*a.cos(),p[1]+rad*a.sin(),h*0.45],[p[0]+rad*b.cos(),p[1]+rad*b.sin(),h*0.45],top],color,order,true)?;
+   mesh.triangle([[p[0]+rad*a.cos(),p[1]+rad*a.sin(),elevation+h*0.45],[p[0]+rad*b.cos(),p[1]+rad*b.sin(),elevation+h*0.45],top],color,order,true)?;
   }
  }else{
   // Simplified oriented bounding box; actual imported mesh replaces it at
@@ -123,11 +131,16 @@ fn emit(opts:&AssetPlacement,p:[f64;2],z:u8,order:u32,hash:u64,tint:Option<[u8;3
   for v in &model.vertices{for i in 0..3{min[i]=min[i].min(v[i]);max[i]=max[i].max(v[i]);}}
   let v=[coord([min[0],min[1],0]),coord([max[0],min[1],0]),coord([max[0],max[1],0]),coord([min[0],max[1],0])];
   let ring=v.map(|v|[v[0],v[1]]);
-  let color=col(model.colors[0]);mesh.prism(&[ring[0],ring[1],ring[2],ring[0],ring[2],ring[3]],&[ring.to_vec()],h,color,order)?;
+  let color=col(model.colors[0]);
+  if !terrain{mesh.prism(&[ring[0],ring[1],ring[2],ring[0],ring[2],ring[3]],&[ring.to_vec()],h,color,order)?;}else{
+   let top=ring.map(|r|[r[0],r[1],elevation+h]);let base=ring.map(|r|[r[0],r[1],elevation]);
+   mesh.triangle([top[0],top[1],top[2]],color,order,true)?;mesh.triangle([top[0],top[2],top[3]],color,order,true)?;
+   for i in 0..4{let j=(i+1)%4;mesh.triangle([base[i],base[j],top[j]],color,order,true)?;mesh.triangle([base[i],top[j],top[i]],color,order,true)?;}
+  }
  }
  // Simple canopy shadow ellipse, aligned with the same world-fixed sun as
  // the raster reference. Imported models are otherwise real mesh triangles.
- if opts.asset.tree(){
+ if opts.asset.tree()&&!terrain{
   let rad=h*0.23;let cx=p[0]+h*0.48/0.794*0.75;let cy=p[1]+h*0.37/0.794*0.75;
   for i in 0..6{let a=i as f64*std::f64::consts::TAU/6.;let b=(i+1) as f64*std::f64::consts::TAU/6.;
    mesh.add(Triangle{vertices:[[cx,cy,0.],[cx+rad*a.cos(),cy+rad*a.sin(),0.],[cx+rad*b.cos(),cy+rad*b.sin(),0.]],color:[0;3],order:0,lit:false,shadow:true})?;
@@ -155,4 +168,19 @@ mod tests{
   assert_eq!(mesh.triangles().len(),lm.triangles().len()+rm.triangles().len());
   assert!(a.scatter(&opts,&rings,b,b,14,1,None,&mut mesh).unwrap()==0);
  }
+ #[test]fn terrain_places_each_model_rigidly_and_rejects_missing(){
+  let opts=AssetPlacement{asset:Asset::Oak,placement:Placement::Points,min_zoom:15,detail_zoom:18,..Default::default()};
+  let mut budget=PlacementBudget::default();let mut mesh=Mesh::default();
+  let sample=|p:[f64;2]|if p[0]<10.{Some(42.)}else{None};
+  assert!(budget.point_grounded(&opts,[3.,5.],20,1,None,&mut mesh,Some(&sample)).unwrap());
+  assert!(!budget.point_grounded(&opts,[30.,5.],20,1,None,&mut mesh,Some(&sample)).unwrap());
+  assert!(mesh.triangles().iter().all(|t|!t.shadow&&t.vertices.iter().all(|v|v[2]>=42.)));
+  assert!(mesh.triangles().iter().any(|t|t.vertices.iter().any(|v|v[2]==42.)));
+  let mut b=PlacementBudget::default();let rings=vec![vec![[0.,0.],[30.,0.],[30.,30.],[0.,30.]]];let bb=[0.,0.,30.,30.];
+  let sample=|p:[f64;2]|Some(p[0]+p[1]);
+  let mut ground_mesh=Mesh::default();
+  assert!(b.scatter_grounded(&opts,&rings,bb,bb,20,1,None,&mut ground_mesh,Some(&sample)).unwrap()>0);
+  assert!(ground_mesh.triangles().iter().all(|t|!t.shadow&&t.vertices.iter().all(|v|v[2]>0.)));
+ }
+
 }
