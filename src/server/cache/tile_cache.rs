@@ -22,6 +22,7 @@ const TTL: Duration = Duration::from_secs(30);
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub(super) enum Key {
     Layer(usize, Tile, bool),
+    Oblique { version:u8, tile:Tile, layers:Vec<usize>, tilt:u8, azimuth:u16, night:bool, fallback:u16, source_stamp:Option<[u8;32]> },
     Composite {
         tile: Tile,
         gpu: bool,

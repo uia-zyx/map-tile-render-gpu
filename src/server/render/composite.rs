@@ -1009,8 +1009,8 @@ async fn render_png(
 /// may keep the finished image independently of raw-query/warp cache age.
 /// Mixed mutable PostGIS keeps its oldest actual source deadline.
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
-struct FinalLineage{stamp:Option<[u8;32]>,immutable:bool,raster:bool}
-fn final_source_stamp(s:&Shared,tile:Tile,layers:&[usize])->Result<FinalLineage,&'static str>{
+pub(super) struct FinalLineage{pub(super) stamp:Option<[u8;32]>,immutable:bool,raster:bool}
+pub(super) fn final_source_stamp(s:&Shared,tile:Tile,layers:&[usize])->Result<FinalLineage,&'static str>{
     if s.direct_sql{return Err("direct_sql_uncached");}
     use sha2::{Digest,Sha256};
     let lineage_started=Instant::now();

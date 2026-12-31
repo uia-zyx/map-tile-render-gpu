@@ -314,6 +314,9 @@ impl FeatureFill {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Style {
+    /// Optional independent 3D scene paint; 2D drawing ignores this field.
+    #[serde(skip_serializing_if="Option::is_none")]
+    pub scene3d: Option<super::oblique_scene::SceneStyle>,
     pub fill: [f32; 4],
     #[serde(default,skip_serializing_if = "Option::is_none")]
     pub polygon_fills: Option<Vec<PolygonFill>>,
@@ -380,6 +383,7 @@ pub struct Style {
 impl Default for Style {
     fn default() -> Self {
         Self {
+            scene3d: None,
             fill: [0.18, 0.55, 0.39, 0.85],
             polygon_fills: None,
             expressions: None,
@@ -494,6 +498,7 @@ impl Style {
         }
     }
     pub fn validate(&self) -> Result<()> {
+        if let Some(scene)=&self.scene3d{scene.validate()?;}
         for c in self.fill.into_iter().chain(self.stroke).chain(self.point) {
             if !c.is_finite() || !(0.0..=1.0).contains(&c) {
                 bail!("RGBA components must be in [0,1]")
@@ -1390,6 +1395,54 @@ impl Scene {
         Some(DeclaredContourMetadata{interval_m:interval?,vertical_datum:datum})
     }
 
+    /// Build a separate scene of world-space 3D meshes from native geometry.
+    /// No use of the 2D tessellated screen vertices or painted PNG.
+    /// The polygon roof triangulation was computed from full source geometry.
+    pub fn append_oblique_mesh(&self,tile:Tile,pad:f64,style:&Style,
+        building_hint:bool,default_height_m:f64,order:u32,mesh:&mut super::oblique_raster::Mesh,
+        stats:&mut super::oblique_scene::SceneStats)->Result<()> {
+        use super::{oblique_scene::{Role,SceneStyle},oblique_raster as r};
+        let options=style.scene3d.as_ref().cloned().unwrap_or(SceneStyle{fallback_height_m:default_height_m,..Default::default()});
+        options.validate()?;if options.role==Role::Omit{return Ok(())}
+        let [a,b,c,d]=tile.padded_bounds(pad);
+        let rgb=|v:[f32;4]|[v[0],v[1],v[2]].map(|n|(n.clamp(0.,1.)*255.).round() as u8);
+        let height_value=|item:&Item,field:&str|feature_property(&item.properties,field).or_else(||{
+            item.properties.get("tags").and_then(|v|v.get(field))
+        }).and_then(|v|v.as_f64().or_else(||v.as_str()?.trim().trim_end_matches(" m").parse::<f64>().ok())).filter(|v|v.is_finite()&&*v>=0.5);
+        let height=|item:&Item,tree:bool,stats:&mut super::oblique_scene::SceneStats|{
+            let mut h=if let Some(h)=options.fixed_height_m{stats.supplied_height+=1;h}
+                else if let Some(h)=height_value(item,&options.height_field){stats.supplied_height+=1;h}
+                else if !tree&&height_value(item,&options.levels_field).is_some(){stats.inferred_levels+=1;height_value(item,&options.levels_field).unwrap()*options.level_height_m}
+                else {stats.estimated_height+=1;options.fallback_height_m};
+            if h>r::MAX_HEIGHT_M {h=r::MAX_HEIGHT_M;stats.height_capped+=1}
+            r::mercator_height(h,(item.bounds.lower()[1]+item.bounds.upper()[1])*0.5)
+        };
+        let m=r::metres_per_pixel(tile.z);let mut visible:Vec<_>=self.tree.locate_in_envelope_intersecting(&AABB::from_corners([a,b],[c,d])).filter(|item|item.visible_at(style,tile.z)).collect();
+        anyhow::ensure!(visible.len()<=20_000,"3D source part budget; zoom in");
+        visible.sort_unstable_by_key(|i|i.order);
+        for item in visible {
+            let paint=style.resolved_for_properties(&item.properties,tile.z);
+            let is_building=options.role==Role::Building||(options.role==Role::Auto&&(item.building||building_hint));
+            match &item.shape {
+                Shape::Polygon{rings,tri} if paint.fill[3]>0.||options.color.is_some()=>{
+                    let color=options.color.unwrap_or_else(||rgb(paint.fill));
+                    if is_building {mesh.prism(tri,rings,height(item,false,stats),color,order)?;stats.buildings+=1;}
+                    else {for p in tri.chunks_exact(3){mesh.triangle([[p[0][0],p[0][1],0.],[p[1][0],p[1][1],0.],[p[2][0],p[2][1],0.]],color,order,false)?;}stats.surfaces+=1;}
+                },
+                Shape::Line(points) if paint.width>0.&&paint.stroke[3]>0.=>{
+                    let color=options.color.unwrap_or_else(||rgb(paint.stroke));mesh.road(points,paint.width*m,color,order)?;stats.roads+=1;
+                },
+                Shape::Point(p) if options.role==Role::Tree||(options.role==Role::Auto&&feature_property(&item.properties,"natural").and_then(|v|v.as_str())==Some("tree"))=>{
+                    let h=height(item,true,stats);let rad=h*0.24;let c=options.color.unwrap_or([83,125,70]);
+                    let trunk=[[p[0]-h*0.05,p[1]-h*0.05],[p[0]+h*0.05,p[1]-h*0.05],[p[0]+h*0.05,p[1]+h*0.05],[p[0]-h*0.05,p[1]+h*0.05]];
+                    mesh.prism(&[trunk[0],trunk[1],trunk[2],trunk[0],trunk[2],trunk[3]],&[trunk.to_vec()],h*0.52,[117,86,59],order)?;
+                    for i in 0..8{let a=i as f64*std::f64::consts::TAU/8.;let b=(i+1) as f64*std::f64::consts::TAU/8.;let pa=[p[0]+a.cos()*rad,p[1]+a.sin()*rad,h*0.54];let pb=[p[0]+b.cos()*rad,p[1]+b.sin()*rad,h*0.54];
+                        mesh.triangle([pa,pb,[p[0],p[1],h]],c,order,true)?;mesh.triangle([pb,pa,[p[0],p[1],h*0.31]],c,order,true)?;}
+                    stats.trees+=1;
+                },_=>{}
+            }
+        }Ok(())
+    }
     /// Bounded visible geometry for MVT. Source attributes and ids are never
     /// serialized to the client or to the GDAL staging file. Scene parts are
     /// individual geometric features (multipart identity is not retained).

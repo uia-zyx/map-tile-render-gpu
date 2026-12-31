@@ -1,0 +1,112 @@
+//! Independent experimental XYZ PNG scene endpoint. Saved source authority,
+//! cache lineage and admission are reused; the actual painter never calls the
+//! legacy 2D renderer. A project can switch modes without changing its map.
+use super::*;
+use map_tile_render_gpu::engine::{oblique_raster as r,oblique_scene::{Role,SceneStats}};
+use std::time::{Duration,Instant};
+#[derive(Deserialize)]
+#[serde(default,deny_unknown_fields)]
+pub(super) struct Params { tilt:u8,azimuth:u16,lighting:String,fallback_height:u16,layers:Option<String> }
+impl Default for Params{fn default()->Self {Self{tilt:45,azimuth:135,lighting:"day".into(),fallback_height:10,layers:None}}}
+static COLD:std::sync::OnceLock<tokio::sync::Mutex<()>>=std::sync::OnceLock::new();
+const VERSION:u8=1;
+fn disabled()->ApiError{ApiError(StatusCode::FORBIDDEN,"Experimental 3D rendering is disabled in public viewer".into())}
+fn work_limit(e:impl ToString)->ApiError{ApiError(StatusCode::UNPROCESSABLE_ENTITY,e.to_string())}
+fn reply(bytes:Arc<Vec<u8>>,hit:bool,elapsed:Duration)->Response{
+ let mut response=( [(header::CONTENT_TYPE,"image/png"),(header::CACHE_CONTROL,"no-store")],(*bytes).clone()).into_response();
+ response.headers_mut().insert("x-map-3d-cache",if hit{"hit"}else{"rendered"}.parse().unwrap());
+ response.headers_mut().insert("x-map-3d-backend","cpu-reference".parse().unwrap());
+ if let Ok(t)=format!("oblique;dur={:.3}",elapsed.as_secs_f64()*1000.).parse(){response.headers_mut().insert("server-timing",t);}
+ response
+}
+pub(super) async fn capabilities()->Json<serde_json::Value>{Json(serde_json::json!({"enabled":!request_guard::public_viewer_enabled(),"experimental":true,"renderer":"cpu-reference","projection":"ground_registered_orthographic","maxzoom":22,"tilt":[0,30,45,60],"azimuth":[0,45,90,135,180,225,270,315],"lighting":["day","night"],"tile_size":256,"height_fallback":"explicit_estimate","terrain_source":"not_yet_wired","obj_upload":false,"version":VERSION}))}
+fn layer_ids(app:&App,p:&Params,z:u8)->ApiResult<Vec<usize>>{
+ let mut ids=Vec::new();
+ if let Some(raw)=p.layers.as_ref(){
+  if raw.len()>8192{return Err(bad("3D layer selection too long"));}
+  for id in raw.split(',').filter(|v|!v.is_empty()){
+    let idx=*app.ids.get(id).ok_or_else(||bad("unknown 3D layer"))?;
+    if ids.contains(&idx){return Err(bad("duplicate 3D layer"))}ids.push(idx);
+  }
+ }else{ids.extend(app.layers.iter().enumerate().filter(|(_,l)|l.cfg.visible).map(|(i,_)|i));}
+ if ids.len()>128{return Err(bad("3D supports at most 128 selected layers"));}
+ ids.retain(|&i|{let c=&app.layers[i].cfg;c.opacity>0.&&(c.min_zoom..=c.max_zoom).contains(&z)&&c.scale_range().includes(super::scale_visibility::xyz(z))
+  &&!matches!(c.kind,Kind::Raster|Kind::Hillshade)&&c.vector_mbtiles.is_none()&&c.style.scene3d.as_ref().is_none_or(|s|s.role!=Role::Omit)});
+ Ok(ids)
+}
+fn key(tile:Tile,ids:&[usize],camera:r::Camera,night:bool,fallback:u16,stamp:Option<[u8;32]>)->tile_cache::Key{
+ tile_cache::Key::Oblique{version:VERSION,tile,layers:ids.to_vec(),tilt:camera.tilt,azimuth:camera.azimuth,night,fallback,source_stamp:stamp}
+}
+async fn cached(app:&Shared,key:&tile_cache::Key)->Option<Arc<Vec<u8>>>{
+ if app.disk_write_only||app.disk_tiles.as_ref().is_some_and(|d|d.write_only()){return None}
+ if let Some(hit)=app.cache.lock().unwrap().get_fresh(key){return Some(hit)}
+ if let Some(disk)=&app.disk_tiles{if !disk.write_only(){let v=disk.lookup(key).await?;app.cache.lock().unwrap().put(key.clone(),v.clone());return Some(v)}}None
+}
+fn building_hint(id:&str)->bool{id=="building"||id=="buildings"||id.starts_with("building-")||id.ends_with("-buildings")}
+pub(super) async fn tile(State(app):State<Shared>,AxPath((z,x,y)):AxPath<(u8,u32,String)>,Query(p):Query<Params>)->ApiResult<Response>{
+ if request_guard::public_viewer_enabled(){return Err(disabled())}
+ let y=y.strip_suffix(".png").ok_or_else(||bad("3D tile must end with .png"))?.parse::<u32>().map_err(bad)?;
+ let t=Tile::new(z,x,y).map_err(bad)?;let camera=r::Camera::new(p.tilt,p.azimuth).map_err(bad)?;
+ let light=match p.lighting.as_str(){"day"=>r::Lighting::Day,"night"=>r::Lighting::Night,_=>return Err(bad("invalid 3D lighting"))};
+ if !(1..=300).contains(&p.fallback_height){return Err(bad("estimated building height must be 1..300 m"))}
+ let start=Instant::now();let ids=layer_ids(&app,&p,z)?;
+ let policy=composite::final_source_stamp(&app,t,&ids).ok();
+ let night=light==r::Lighting::Night;let cache_key=key(t,&ids,camera,night,p.fallback_height,policy.and_then(|v|v.stamp));
+ let current=||composite::final_source_stamp(&app,t,&ids).ok()==policy;
+ if policy.is_some(){if let Some(hit)=cached(&app,&cache_key).await.filter(|_|current()){return Ok(reply(hit,true,start.elapsed()));}}
+ // Bound all experimental cold render work process-wide. The middleware also
+ // limits queued HTTP work. Existing 2D requests have independent painters.
+ let _flight=tokio::time::timeout(Duration::from_secs(30),COLD.get_or_init(||tokio::sync::Mutex::new(())).lock()).await.map_err(|_|ApiError(StatusCode::SERVICE_UNAVAILABLE,"3D renderer busy".into()))?;
+ if policy.is_some(){if let Some(hit)=cached(&app,&cache_key).await.filter(|_|current()){return Ok(reply(hit,true,start.elapsed()));}}
+ let permit=app.permits.clone().acquire_owned().await.map_err(|_|ApiError(StatusCode::SERVICE_UNAVAILABLE,"3D renderer stopped".into()))?;
+ let managed=ids.iter().any(|&i|app.layers[i].dsn.is_some()&&tegola_live::required(&app,&app.layers[i]));
+ // The ordinary frozen Tegola generation may have exact-XYZ-only schedules;
+ // do not manufacture a metatile query that its declared coverage cannot serve.
+ // Local immutable vectors use 2x2 geographic tiles, encoding all four crops.
+ let view=if policy.is_some()&&z>0&&!managed{Tile::metatile(z,x&!1,y&!1,2).map_err(bad)?}else{t};
+ let bounds=view.bounds();let max_lat_scale=r::mercator_height(r::MAX_HEIGHT_M,bounds[1].abs().max(bounds[3].abs())+10_000.);
+ let pad=camera.query_pad_px(z,max_lat_scale);if pad>50_000.{return Err(work_limit("3D source buffer too large at this zoom/latitude"));}
+ let bbox=view.lonlat_bounds(pad);
+ let mut scenes=Vec::new();let mut flat_clipped=0usize;
+ let memo=source_cache::FailureMemo::default();
+ for (rank,&idx) in ids.iter().enumerate(){
+  let layer=&app.layers[idx];let mut style=layer.cfg.style.clone();
+  let mut hint=building_hint(&layer.cfg.id);
+  let scene=if let Some(scene)=layer.scene.clone(){scene}else if layer.dsn.is_some(){
+    if tegola_live::required(&app,layer){let rt=tegola_live::active(&app)?;
+      if !rt.oblique_complete_geometry(idx)&&style.scene3d.as_ref().is_none_or(|v|v.role==Role::Auto||v.role==Role::Building){
+        // A clipped MVT polygon has artificial tile-edge rings, not actual
+        // building facades. Render it flat; explicit extrusion asks for
+        // complete geometry and therefore fails closed instead.
+        if style.scene3d.as_ref().is_some_and(|v|v.role==Role::Building){return Err(work_limit("3D building layer requires retained full geometry in Tegola"));}
+        let mut opts=style.scene3d.clone().unwrap_or_default();opts.role=Role::Ground;style.scene3d=Some(opts);hint=false;flat_clipped+=1;
+      }
+    }
+    // Fetch with ORIGINAL saved style signature (3D-only paint never changes
+    // compiler authorization). The enlarged bbox is an explicit requirement.
+    let raw=source_cache::fetch_vector_diagnostic_with_tile(&app,idx,bbox,layer.cfg.style.feature_zoom.as_ref().map(|v|(v,z)),None,false,Some(&memo),Some(view),None,None).await.map_err(diagnostics::SourceRenderFailure::strict)?;
+    raw.prepare().map_err(fail)?.0
+  }else{continue};
+  let prepared=if let Some((overlay,kind))=&layer.overlay{Arc::new(scene.joined_drawing(overlay,drawing_geometry_name(*kind)).map_err(fail)?)}else{scene};
+  scenes.push((prepared,style,hint,(rank+1) as u32));
+ }
+ let disk_ticket=app.disk_tiles.as_ref().map(|d|d.generation());let fallback=p.fallback_height;
+ let outputs=tokio::task::spawn_blocking(move||->anyhow::Result<_>{
+    let _permit=permit;let mut mesh=r::Mesh::default();let mut stats=SceneStats::default();
+    for (scene,style,hint,order) in scenes{scene.append_oblique_mesh(view,pad,&style,hint,fallback as f64,order,&mut mesh,&mut stats)?;}
+    let render_started=Instant::now();let rect=r::TileRect::new(z,view.x,view.y,view.span())?;
+    let output=r::render_with_light(&mesh,rect,camera,[229,231,211],light)?;
+    let mut result=Vec::new();let size=output.size;
+    for dy in 0..u32::from(view.span()){for dx in 0..u32::from(view.span()){
+        let mut rgba=Vec::with_capacity(256*256*4);for iy in 0..256{let offset=((dy as usize*256+iy)*size+dx as usize*256)*4;rgba.extend_from_slice(&output.rgba[offset..offset+1024]);}
+        result.push((Tile::new(z,view.x+dx,view.y+dy)?,Arc::new(png(&rgba)?)));
+    }}
+    tracing::debug!(target:"map_tile_render_gpu::oblique",elapsed_ms=render_started.elapsed().as_secs_f64()*1000.,triangles=output.triangles,tested=output.tested_samples,buildings=stats.buildings,trees=stats.trees,supplied_height=stats.supplied_height,estimated_height=stats.estimated_height,inferred_levels=stats.inferred_levels,height_capped=stats.height_capped,flat_clipped,"oblique 3D CPU render");Ok(result)
+ }).await.map_err(|_|work_limit("3D worker failed"))?.map_err(|e|work_limit(e.to_string()))?;
+ let result=outputs.iter().find(|(child,_)|*child==t).map(|(_,png)|png.clone()).ok_or_else(||work_limit("missing 3D tile crop"))?;
+ if policy.is_some()&&current(){for(child,png) in outputs{
+    let k=key(child,&ids,camera,night,fallback,policy.and_then(|p|p.stamp));
+    app.cache.lock().unwrap().put(k.clone(),png.clone());if let (Some(d),Some(ticket))=(&app.disk_tiles,disk_ticket){d.store_with_age(&k,ticket,png,None).await;}
+ }}
+ Ok(reply(result,false,start.elapsed()))
+}

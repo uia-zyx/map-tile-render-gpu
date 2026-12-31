@@ -1,0 +1,31 @@
+//! Saved per-layer 3D paint. Geometry ingestion is shared with the GIS reader,
+//! but rendering is entirely separate from the 2D stage.
+use serde::{Deserialize,Serialize};
+#[derive(Clone,Copy,Debug,Default,PartialEq,Eq,Deserialize,Serialize)]
+#[serde(rename_all="snake_case")]
+pub enum Role { #[default] Auto, Ground, Building, Tree, Omit }
+#[derive(Clone,Debug,Deserialize,Serialize)]
+#[serde(default,deny_unknown_fields)]
+pub struct SceneStyle {
+    pub role: Role,
+    pub height_field: String,
+    pub levels_field: String,
+    pub level_height_m: f64,
+    /// A fixed, explicitly authored height; otherwise attribute or fallback.
+    pub fixed_height_m: Option<f64>,
+    /// Estimated, never reported as a measured/natively supplied height.
+    pub fallback_height_m: f64,
+    pub color: Option<[u8;3]>,
+}
+impl Default for SceneStyle { fn default()->Self { Self{role:Role::Auto,height_field:"height".into(),levels_field:"building:levels".into(),level_height_m:3.2,fixed_height_m:None,fallback_height_m:10.,color:None} } }
+impl SceneStyle {
+ pub fn validate(&self)->anyhow::Result<()> {
+  let field=|s:&str|!s.is_empty()&&s.len()<=128&&s.chars().all(|c|c.is_alphanumeric()||matches!(c,'_'|':'|'.'|'-'));
+  anyhow::ensure!(field(&self.height_field)&&field(&self.levels_field),"invalid 3D height field");
+  let height=|n:f64|n.is_finite()&&(0.5..=super::oblique_raster::MAX_HEIGHT_M).contains(&n);
+  anyhow::ensure!(height(self.fallback_height_m)&&self.fixed_height_m.is_none_or(height)&&self.level_height_m.is_finite()&&(1.0..=8.0).contains(&self.level_height_m),"invalid bounded 3D height");
+  Ok(())
+ }
+}
+#[derive(Default,Debug,Serialize)]
+pub struct SceneStats { pub supplied_height:usize, pub inferred_levels:usize,pub estimated_height:usize,pub height_capped:usize,pub buildings:usize,pub trees:usize,pub surfaces:usize,pub roads:usize }

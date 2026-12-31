@@ -330,6 +330,7 @@ impl Runtime{
     pub(super) fn omitted_reason(&self,idx:usize)->Option<&str>{self.omitted_layers.get(&idx).map(String::as_str)}
     pub(super) fn split_overlay_enabled(&self)->bool{self.bindings.values().any(|v|v.overlay_profile.is_some())}
     pub(super) fn exact_point_overlay_enabled(&self)->bool{self.bindings.values().any(|v|v.overlay_profile==Some(NativeOverlayProfile::ExactPoint))}
+    pub(super) fn oblique_complete_geometry(&self,idx:usize)->bool{self.bindings.get(&idx).is_some_and(|leaf|self.cache.original_geometry_source(&leaf.source_layer).is_some())}
     pub(super) fn verify(&self,app:&App)->Result<()>{
         ensure!(self.active.preview_binding.is_none()||!super::request_guard::public_viewer_enabled(),"private partial preview unavailable");
         let current:Active=read_json(&self.pointer,4096)?;
