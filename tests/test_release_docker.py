@@ -45,6 +45,16 @@ class ReleaseTests(unittest.TestCase):
         self.assertFalse(rel.allowed_path("examples/.env",True))
         self.assertFalse(rel.allowed_path("examples/store/vector/region.osm.pbf",True))
 
+    def test_reviewed_vendor_notice_included_without_broad_extension_allowlist(self):
+        for path in rel.REVIEWED_VENDOR_NOTICES:
+            self.assertTrue(rel.allowed_path(path,False),path)
+            self.assertFalse(rel.allowed_path(path,True),path)
+        self.assertFalse(rel.allowed_path("web/private/LICENSE",False))
+        self.assertFalse(rel.allowed_path("web/unreviewed.txt",False))
+        root=Path(__file__).resolve().parents[1]
+        self.assertEqual((root/"web/src/vendor/liquid-glass/LICENSE").read_bytes(),
+                         (root/"web/public/third-party/liquid-glass-LICENSE.txt").read_bytes())
+
     def test_existing_or_opaque_registry_state_never_overwrites(self):
         with patch.object(rel,"inspect_digest",return_value=DIG):
             with self.assertRaisesRegex(rel.ReleaseError,"already exists"):rel.preflight("v1.2.3")

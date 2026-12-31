@@ -50,6 +50,7 @@ IMPORT_PATHS = tuple("examples/" + name for name in (
     "import/paper-background.geojson", "import/relief-colors.txt", "tests/test_regional_data.py",
     "tests/test_import_auto.py",
 ))
+REVIEWED_VENDOR_NOTICES = {"web/src/vendor/liquid-glass/LICENSE", "web/public/third-party/liquid-glass-LICENSE.txt"}
 SOURCE_SUFFIXES = {".rs", ".cu", ".py", ".ts", ".tsx", ".css", ".html",
                    ".json", ".svg", ".md"}
 DENY_PARTS = {"store", "projects", "node_modules", "dist", "target", ".git",
@@ -162,7 +163,7 @@ def allowed_path(name: str, importer: bool) -> bool:
             or any(p.startswith(".") for p in path.parts if p != ".gitignore")):
         return False
     if name.startswith(("src/", "web/", "examples/presets/")):
-        return path.suffix.lower() in SOURCE_SUFFIXES or path.name == ".gitignore"
+        return name in REVIEWED_VENDOR_NOTICES or path.suffix.lower() in SOURCE_SUFFIXES or path.name == ".gitignore"
     return False
 
 

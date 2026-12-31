@@ -78,7 +78,7 @@ try{
  const noOverflow='document.documentElement.scrollWidth<=document.documentElement.clientWidth+1';
  const mapRendered='!!document.querySelector("#tileStatus")?.textContent.match(/PNG · [1-9][0-9]* получено/) && !document.querySelector(".map-tile-error")';
  const nav=label=>clickText('.workspace-nav>button',label);
- const choose=(label,value)=>evaluate(`(()=>{const e=Array.from(document.querySelectorAll('select')).find(e=>e.getAttribute('aria-label')===${JSON.stringify(label)});if(!e)throw Error('missing select '+${JSON.stringify(label)});e.value=${JSON.stringify(value)};e.dispatchEvent(new Event('change',{bubbles:true}));return true;})()`);
+ const choose=(label,value)=>evaluate(`(()=>{const label=${JSON.stringify(label)},value=${JSON.stringify(value)};const e=Array.from(document.querySelectorAll('select')).find(e=>e.getAttribute('aria-label')===label);if(e){e.value=value;e.dispatchEvent(new Event('change',{bubbles:true}));return true;}const group=Array.from(document.querySelectorAll('[role=group],[role=radiogroup]')).find(el=>el.getAttribute('aria-label')===label);const labels={zoom:['Zoom (z)','Приближение (z)'],scale:['Scale (1:N)','Масштаб (1:N)']};const target=group&&Array.from(group.querySelectorAll('button,[role=radio]')).find(el=>labels[value]?.includes(el.textContent.trim()));if(!target)throw Error('missing control '+label+' '+value);target.click();return true;})()`);
  const project='workspace-ui-fixture',projectPath='/api/projects/'+project;
  const readProject=()=>evaluate("fetch("+JSON.stringify(projectPath)+").then(r=>r.json()).then(r=>r.active)");
  const projectNode=(nodes,title)=>{for(const n of nodes){if(n.title===title)return n;if(n.kind==='group'){const hit=projectNode(n.children,title);if(hit)return hit;}}return null;};
@@ -247,7 +247,7 @@ try{
  let scaleNode=projectNode((await readProject()).nodes,'Точки региона');
  assert.equal(scaleNode.min_scale_denominator,25000);assert.equal(scaleNode.max_scale_denominator,100000);assert.equal(scaleNode.min_zoom,0);assert.equal(scaleNode.max_zoom,22);
  await clickText('.selected-layer-actions button','Properties');
- await until('document.querySelector('+JSON.stringify(modal+' select[aria-label="Visibility unit"]')+')?.value==="scale"','exact scale persisted after reopen');
+ await until(`(()=>{const modal=document.querySelector(${JSON.stringify(modal)});if(!modal?.querySelector('.scale-pair'))return false;const select=modal.querySelector('select[aria-label="Visibility unit"]');if(select)return select.value==='scale';const group=modal.querySelector('[aria-label="Visibility unit"]');return !!group&&Array.from(group.querySelectorAll('button[aria-pressed=true],[role=radio][aria-checked=true]')).some(el=>el.textContent.trim()==='Scale (1:N)');})()`,'exact scale persisted after reopen');
  await choose('Visibility unit','zoom');
  await until('!!document.querySelector('+JSON.stringify(modal+' select[aria-label="Minimum zoom"]')+')','explicit switch back to zoom');
  assert.ok(dialogMessages.some(m=>m.includes("saved 1:N limit will be removed")));
