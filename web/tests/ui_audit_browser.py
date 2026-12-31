@@ -89,6 +89,7 @@ with sync_playwright() as pw:
   p.screenshot(path=str(out/f'{width}-map.png'))
   if not baseline:
    assert max(overflow(p).values())<=1,(width,overflow(p))
+   assert p.evaluate("()=>[...document.querySelectorAll('.topbar .docs-link,.topbar .project-ai-launch')].every(b=>{const r=b.getBoundingClientRect();return [...b.querySelectorAll('span')].filter(s=>s.getClientRects().length&&getComputedStyle(s).display!=='none').every(s=>{const a=s.getBoundingClientRect();return a.left>=r.left-1&&a.right<=r.right+1})})"),'toolbar label outside its own pill'
    # A pane can be narrow even on desktop with both docks open. The output
    # switch must never obscure the camera status.
    assert p.evaluate("""()=>{const a=document.querySelector('.map-output-switch')?.getBoundingClientRect(),b=document.querySelector('.map-top .map-chip')?.getBoundingClientRect();return !a||!b||a.right<=b.left||b.right<=a.left||a.bottom<=b.top||b.bottom<=a.top}"""), 'output switch overlaps camera status'

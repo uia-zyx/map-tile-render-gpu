@@ -106,3 +106,9 @@ input:focus-visible,select:focus-visible,textarea:focus-visible,button:focus-vis
 @media(max-width:850px){.topbar{margin:0;border-radius:0 0 18px 18px;padding-inline:8px;gap:5px}.workspace-nav{margin:5px 5px 6px;border-radius:19px;padding:4px;gap:4px}.workspace-nav>button{min-height:44px;border-radius:16px;padding:6px 2px}.workspace{padding:0 4px 4px}.map-main{border-radius:17px}.left-dock,.right-dock{border-radius:19px}.map-mobile-bottom{border:0;border-top:1px solid var(--glass-line);background:var(--glass-base);border-radius:0 0 17px 17px}.map-mobile-bottom>button{border-radius:999px}.statusbar{margin-inline:4px}.map-output-switch{padding:3px}.tool-stack,.drawing-group{border-radius:999px}.studio-liquid-button.icon-btn{width:32px;min-height:32px}.studio-liquid-select{max-width:100%}}
 @media(max-width:360px){.topbar{padding:0 5px;gap:3px}.workspace-nav{margin-inline:3px}.workspace{padding-inline:3px}.topbar-right{gap:3px}.statusbar{margin-inline:3px}}
 @media(prefers-reduced-motion:reduce),(forced-colors:active){.workspace-nav>button{transition:none}.map-output-switch,.tool-stack,.drawing-group,.map-chip,.tool-help-card,dialog::backdrop{backdrop-filter:none}}
+/* Text-bearing toolbar pills keep their labels inside their own material. */
+.icon-btn.docs-link,.icon-btn.project-ai-launch,.studio-liquid-button.icon-btn.project-ai-launch{width:auto;min-width:36px;padding-inline:10px;white-space:nowrap;flex:none}
+.layer-name,.tree-group-name{border-radius:11px}
+.layer-row.selected .layer-name,.layer-row.selected .layer-name:hover,.tree-group-name:hover{background:transparent;box-shadow:none;border-color:transparent}
+.layer-row:not(.selected) .layer-name:hover{background:var(--glass-well)}
+@media(max-width:850px){.icon-btn.docs-link,.icon-btn.project-ai-launch,.studio-liquid-button.icon-btn.project-ai-launch{width:32px;min-width:32px;padding:0}.icon-btn.docs-link>span,.icon-btn.project-ai-launch>span{display:none}}
