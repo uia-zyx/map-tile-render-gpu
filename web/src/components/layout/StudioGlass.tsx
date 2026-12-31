@@ -14,6 +14,7 @@ function canUseHardwareGlass(){
 const supported=()=>{const requested=new URLSearchParams(location.search).get('glass');return !matchMedia('(prefers-reduced-motion: reduce)').matches&&!matchMedia('(forced-colors: active)').matches&&requested!=='off'&&(requested==='on'||matchMedia('(min-width: 851px) and (pointer: fine)').matches&&canUseHardwareGlass());};
 export function StudioGlassProvider({children}:{children:ReactNode}){
  const [enabled,setEnabled]=useState(false);
+ useEffect(()=>{const q=matchMedia('(prefers-color-scheme: dark)');const sync=()=>{document.documentElement.dataset.glassSystemDark=String(q.matches);};sync();q.addEventListener('change',sync);return()=>q.removeEventListener('change',sync);},[]);
  useEffect(()=>{
   const queries=[matchMedia('(prefers-reduced-motion: reduce)'),matchMedia('(forced-colors: active)'),matchMedia('(min-width: 851px) and (pointer: fine)')];let alive=true,seq=0,timer:ReturnType<typeof setTimeout>|undefined;
   const update=()=>{const token=++seq;if(timer)clearTimeout(timer);if(!supported()){setEnabled(false);return;}

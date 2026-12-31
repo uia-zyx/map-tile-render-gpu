@@ -5,4 +5,4 @@
 @import "tailwindcss/utilities.css" layer(utilities);
 @source "../vendor/liquid-glass";
 @source "../components";
-@custom-variant dark (&:where([data-theme=dark], [data-theme=dark] *));
+@custom-variant dark (&:where([data-theme=dark], [data-theme=dark] *, [data-theme=system][data-glass-system-dark=true], [data-theme=system][data-glass-system-dark=true] *));
