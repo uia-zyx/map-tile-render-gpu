@@ -3,7 +3,15 @@ const GlassLayer=lazy(()=>import('../../vendor/liquid-glass/glass-layer'));
 const Active=createContext(false);
 /** One shared mode setting; mobile/reduced-motion keep native interaction and CSS
  * fallback. ?glass=on opts in on touch hardware; ?glass=off is a diagnostic fallback. */
-const supported=()=>{const requested=new URLSearchParams(location.search).get('glass');return !matchMedia('(prefers-reduced-motion: reduce)').matches&&!matchMedia('(forced-colors: active)').matches&&requested!=='off'&&(requested==='on'||matchMedia('(min-width: 851px) and (pointer: fine)').matches);};
+let hardwareGlass:boolean|undefined;
+function canUseHardwareGlass(){
+ if(hardwareGlass!==undefined)return hardwareGlass;
+ try{const c=document.createElement('canvas'),gl=c.getContext('webgl2');if(!gl)return hardwareGlass=false;
+  const debug=gl.getExtension('WEBGL_debug_renderer_info'),renderer=debug?String(gl.getParameter(debug.UNMASKED_RENDERER_WEBGL)):String(gl.getParameter(gl.RENDERER));
+  hardwareGlass=!/swiftshader|llvmpipe|softpipe|software|basic render|warp rasterizer/i.test(renderer);gl.getExtension('WEBGL_lose_context')?.loseContext();return hardwareGlass;
+ }catch{return hardwareGlass=false;}
+}
+const supported=()=>{const requested=new URLSearchParams(location.search).get('glass');return !matchMedia('(prefers-reduced-motion: reduce)').matches&&!matchMedia('(forced-colors: active)').matches&&requested!=='off'&&(requested==='on'||matchMedia('(min-width: 851px) and (pointer: fine)').matches&&canUseHardwareGlass());};
 export function StudioGlassProvider({children}:{children:ReactNode}){
  const [enabled,setEnabled]=useState(false);
  useEffect(()=>{

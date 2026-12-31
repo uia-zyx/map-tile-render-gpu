@@ -81,13 +81,9 @@ with sync_playwright() as pw:
   state=copy.deepcopy(project);calls.clear()
   c=browser.new_context(viewport={'width':width,'height':height},color_scheme=theme);c.route('**/*',route);p=c.new_page();errors=[];p.on('pageerror',lambda e:errors.append(str(e)))
   p.goto(f'{base}/studio?project=audit&lang={lang}');p.locator('#health[data-status=ok]').wait_for(state='attached',timeout=90000);p.locator('.selected-title h2').wait_for(state='attached');p.wait_for_timeout(250)
-  if width==1440 and not baseline:
-   # Prove the original Liquid Glass engine drew actual surfaces, not just CSS.
-   p.locator('.workspace-nav>button.active[data-glass-ready]').wait_for(timeout=45000)
-   assert p.locator('[data-glass-host]>canvas').count()<=80
-   p.wait_for_function("()=>document.querySelectorAll('.studio-liquid-button[data-glass-host]').length>3",timeout=45000)
-   active_canvas=p.locator('.workspace-nav>button.active>canvas');assert active_canvas.evaluate('(c)=>c.width>1&&c.height>1')
-   print('LIQUID_GLASS_WEBGL_READY',p.locator('[data-glass-ready]').count(),flush=True)
+  # Default software-WebGL mode must preserve the native Studio experience;
+  # the separate forced library case below verifies real upstream components.
+  if not baseline:assert p.locator('[data-glass-host]>canvas').count()==0
   if width<851 and not baseline:assert p.locator('[data-glass-host]>canvas').count()==0
   print('map',width,height,lang,overflow(p),flush=True)
   p.screenshot(path=str(out/f'{width}-map.png'))
@@ -238,8 +234,12 @@ with sync_playwright() as pw:
   # Glass is opt-out and honours accessibility preferences without losing controls.
   for query,options in [('glass=off',{}),('',{'reduced_motion':'reduce'})]:
    state=copy.deepcopy(project);c=browser.new_context(viewport={'width':1024,'height':700},**options);c.route('**/*',route);p=c.new_page();p.goto(f'{base}/studio?project=audit&lang=ru&{query}');p.locator('#health[data-status=ok]').wait_for(state='attached',timeout=90000);assert p.locator('[data-glass-host]>canvas').count()==0;p.locator('.workspace-nav>button').nth(1).click();p.locator('.sources-workspace').wait_for();c.close()
-  # Additional full-size light theme screenshot of styling tools.
-  state=copy.deepcopy(project);c=browser.new_context(viewport={'width':1440,'height':900},color_scheme='light');c.route('**/*',route);p=c.new_page();p.goto(f'{base}/studio?project=audit&lang=ru');p.locator('#health[data-status=ok]').wait_for(state='attached',timeout=90000);p.locator('.workspace-nav>button.active[data-glass-ready]').wait_for(timeout=45000);p.locator('[data-node-id="land"] .layer-name').click();p.locator('.style-editor').wait_for();p.wait_for_timeout(300);p.screenshot(path=str(out/'1440-liquid-light.png'));c.close()
+  # Explicitly exercise original full-kit components on software WebGL in a
+  # bounded Settings view. Ordinary interaction tests above cover the automatic
+  # low-cost fallback, which is the intended behavior on software renderers.
+  state=copy.deepcopy(project);c=browser.new_context(viewport={'width':1440,'height':900},color_scheme='light');c.route('**/*',route);p=c.new_page();p.goto(f'{base}/studio?project=audit&lang=ru&workspace=settings&glass=on');p.locator('#health[data-status=ok]').wait_for(state='attached',timeout=120000);p.locator('.studio-liquid-select').wait_for(timeout=120000);p.locator('.studio-liquid-button[data-glass-ready]').first.wait_for(timeout=120000)
+  assert p.locator('.studio-liquid-card[data-glass-host]').count()>0 and p.locator('.studio-liquid-select [data-glass-host]').count()>0
+  p.screenshot(path=str(out/'1440-liquid-full-kit-settings.png'));print('LIQUID_GLASS_FULL_KIT_READY',p.locator('[data-glass-ready]').count(),flush=True);c.close()
   # History navigation cannot bypass the unsaved style confirmation.
   state=copy.deepcopy(project);c=browser.new_context(viewport={'width':1440,'height':900});c.route('**/*',route);p=c.new_page();p.goto(f'{base}/studio?project=audit&lang=ru');p.locator('#health[data-status=ok]').wait_for(state='attached',timeout=90000);p.locator('.workspace-nav>button').nth(1).click();p.locator('.sources-workspace').wait_for();p.locator('.workspace-nav>button').nth(2).click();p.locator('[data-node-id="places"] .layer-name').click();p.locator('.style-editor').wait_for()
   p.get_by_text('Подписи объектов',exact=True).click();p.get_by_role('checkbox',name='Показывать подписи').check();p.get_by_text('Черновик',exact=True).wait_for();p.locator('.studio-project-title').get_by_text('Не сохранено',exact=True).wait_for();deny=[]
