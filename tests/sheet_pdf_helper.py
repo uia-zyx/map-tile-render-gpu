@@ -10,6 +10,20 @@ ROOT=Path(__file__).resolve().parents[1]
 spec=importlib.util.spec_from_file_location("sheet_layout",ROOT/"src/server/api/sheet_layout.py")
 s=importlib.util.module_from_spec(spec);spec.loader.exec_module(s)
 def command(*args):return subprocess.check_output(args,text=True)
+def png_filter0_parity():
+    import zlib
+    for channels in (3,4):
+        for width,rows in ((1,1),(1025,64),(790,60)):
+            stride=width*channels
+            data=bytes(i%256 for i in range(stride*rows))
+            expected=b"".join(b"\0"+data[i:i+stride] for i in range(0,len(data),stride))
+            for source in (data,bytearray(data)):
+                output=s.png_filter0_rows(source,stride,rows)
+                assert output==expected and zlib.compress(output,5)==zlib.compress(expected,5)
+    try:s.png_filter0_rows(b"short",12,2)
+    except ValueError:pass
+    else:raise AssertionError("incomplete strip accepted")
+    print("PASS exact RGB/RGBA zero-filter rows including hidden RGB and incomplete strip rejection",flush=True)
 def native_mosaic_parity():
     """Compare single raw and legacy independent PNG source through real GDAL.
     The alpha and channel gradients deliberately cross all internal seams."""
@@ -39,6 +53,21 @@ def native_mosaic_parity():
             assert new.ReadRaster()==before
             assert new.GetGeoTransform()==transform and new.GetProjection()==crs
             new=None
+            # Real GDAL→large WMS PNG, including a partial final strip.
+            # The direct raw RGBA path must preserve all channels; opaque
+            # composition retains Pillow's exact alpha and background rule.
+            for transparent in (True,False):
+                bg=(193,57,216)
+                s.write_wms(dict(plan=p,tile_count=(c-a+1)*(d-b+1),scale=25000,
+                    transparent=transparent,background=bg))
+                ds=gdal.Open("map.tif")
+                raw=ds.ReadRaster(0,0,790,700,buf_type=gdal.GDT_Byte,band_list=[1,2,3,4],
+                    buf_pixel_space=4,buf_line_space=790*4,buf_band_space=1)
+                expected=Image.frombytes("RGBA",(790,700),bytes(raw));ds=None
+                if not transparent:expected=Image.alpha_composite(Image.new("RGBA",expected.size,bg+(255,)),expected)
+                with Image.open("map.png") as actual:
+                    assert actual.size==expected.size and actual.tobytes()==expected.tobytes()
+            print("PASS projected WMS strip PNG RGBA/opaque composition and final short strip",flush=True)
             # A damaged raw spool is an error, never a partial map.
             mosaic_path.write_bytes(b"short")
             try:s.vrt(p)
@@ -99,6 +128,7 @@ def verify(n):
                         assert sum(min(c)>240 for c in px.getdata())<mw*.05
             print(f"PASS {n}px hybrid PDF, {len(rows)} exact strips, 2 pages, {72*n/p['dpi']:.2f}pt",flush=True)
         finally:os.chdir(prior)
+png_filter0_parity()
 native_mosaic_parity()
 verify(2000)
 if os.getenv("SHEET_PDF_LARGE")=="1":verify(10000)

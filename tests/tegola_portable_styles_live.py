@@ -54,6 +54,27 @@ def require_park_paint(style,expected):
         assert rgba[3]*alpha==(1 if name=='park' else 0),paint
     return layer
 
+def require_road_width(raw,dpr):
+    # The fixture has a 15px blue casing and 6px cyan core at native XYZ14.
+    # Measure solid-colored vertical runs in the actual Studio canvas rather
+    # than rely on nominal JSON widths: MapLibre's 256px TileJSON path used
+    # to draw both strokes about twice as wide. Allow antialiasing/subpixel
+    # differences and require substantial support along the horizontal road.
+    im=Image.open(io.BytesIO(raw)).convert('RGB');px=im.load();profiles=[]
+    for x in range(im.width):
+        run=core=0
+        for y in range(im.height+1):
+            if y<im.height:
+                r,g,b=px[x,y]
+                if r<30 and b>230:
+                    run+=1;core+=g>230;continue
+            if core>=2*dpr and run-core>=2*dpr:profiles.append((core/dpr,run/dpr))
+            run=core=0
+    assert len(profiles)>15*dpr,profiles
+    widths=sorted(x[0] for x in profiles);casings=sorted(x[1] for x in profiles)
+    core=widths[len(widths)//2];casing=casings[len(casings)//2]
+    assert 4<=core<=8 and 12<=casing<=18,(core,casing)
+
 def require_browser_colors(browser,base,w,h,red=False):
     page=browser.new_page(viewport={'width':w,'height':h},device_scale_factor=2 if w<600 else 1);errors=[];requests=[]
     try:
@@ -70,7 +91,8 @@ def require_browser_colors(browser,base,w,h,red=False):
         raw=page.locator('#map').screenshot(path=str(OUT/file));require_colors(raw,red=red)
         # Inspect the canvas itself, not HTML controls that could happen to
         # be red or green. A stale copy of the previous paint must be absent.
-        c=require_colors(canvas.screenshot(),red=red)
+        canvas_raw=canvas.screenshot();c=require_colors(canvas_raw,red=red)
+        require_road_width(canvas_raw,2 if w<600 else 1)
         assert c['green' if red else 'red']==0,c
         assert any('/tegola/tiles/14/' in u for u in requests[before:])
         assert not errors,errors

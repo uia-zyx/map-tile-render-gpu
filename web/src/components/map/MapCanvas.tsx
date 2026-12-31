@@ -4,7 +4,7 @@ import {StudioToolbarGroup} from "../layout/StudioGlassControls";
 import {useTranslation,translateIssue} from "../../i18n";
 import {PlaceSearch,type Place} from "./PlaceSearch";
 import {useEffect,useLayoutEffect,useRef,useState,forwardRef,useImperativeHandle} from 'react';
-import {Map as LibreMap,ScaleControl,addProtocol,setWorkerUrl,type StyleSpecification,type LayerSpecification,type GeoJSONSource,type MapMouseEvent,type LngLatBoundsLike} from 'maplibre-gl';
+import {Map as LibreMap,ScaleControl,addProtocol,setWorkerUrl,getVersion,type StyleSpecification,type LayerSpecification,type GeoJSONSource,type MapMouseEvent,type LngLatBoundsLike} from 'maplibre-gl';
 import 'maplibre-gl/dist/maplibre-gl.css';
 import workerUrl from 'maplibre-gl/dist/maplibre-gl-worker.mjs?url';
 import {fromLonLat,toLonLat} from 'ol/proj';
@@ -17,6 +17,7 @@ import {browserMetatileLoader,metatileUrl,type MetaSpan} from '../../domain/rend
 import type {TerrainPreview,ContourPreview} from '../../domain/map/terrainPreviewDomain';
 import {vectorPreviewPlan,vectorZoomWindow,mvtTileUrl} from '../../domain/render/vectorPreviewDomain';
 import {nativeToLibreZoom,libreToNativeZoom} from '../../domain/render/aggregateVectorStyle';
+import {studioXyz256Paint} from '../../domain/render/studioXyz256Paint';
 import {parseDiagnosticReport,receiptId,type DiagnosticReport} from '../../domain/render/renderDiagnosticsDomain';
 import {fetchSharedTile} from '../../domain/render/sharedTileFetch';
 import {RenderHttpError,renderHttpError,renderFailureMessage,type RenderFailure} from '../../domain/render/renderHttpError';
@@ -272,10 +273,11 @@ export const MapCanvas=forwardRef<MapApi,Props>(function MapCanvas(props,ref){
    style.sources[id]={type:'geojson',data:empty(),maxzoom:22,tolerance:0};
    style.layers.push({id:id+'-fill',type:'fill',source:id,filter:['==',['geometry-type'],'Polygon'],paint:{'fill-color':color,'fill-opacity':opacity}},{id:id+'-line',type:'line',source:id,filter:['any',['==',['geometry-type'],'Polygon'],['==',['geometry-type'],'LineString']],paint:{'line-color':color,'line-width':id===HIGHLIGHT?3:2,...(id===REGION?{'line-dasharray':[3.5,2]}:{})}},{id:id+'-point',type:'circle',source:id,filter:['==',['geometry-type'],'Point'],paint:{'circle-color':color,'circle-radius':id===HIGHLIGHT?8:4,'circle-opacity':.7,'circle-stroke-width':2,'circle-stroke-color':color}});
   }
-  const next=JSON.stringify(style);
+  const displayStyle=studioXyz256Paint(style,getVersion());
+  const next=JSON.stringify(displayStyle);
   if(next!==styleIdentity.current){styleIdentity.current=next;lastSourceData.current.clear();
    setVectorStatus('loading');setVectorDetail('');
-   try{m.setStyle(style,{diff:true});sync();}catch{setInitializationError(true);}
+   try{m.setStyle(displayStyle,{diff:true});sync();}catch{setInitializationError(true);}
   }
  },[props.paused,props.oblique,props.layers,props.renderer,props.prefix,props.shared,props.single,props.vector,props.vectorEnabled,props.metaSpan,props.refreshEpoch,zoom,props.recoverSources,props.diagnosticGeneration,props.aggregate,props.aggregateStyle,props.operatorPreviewBinding,props.paper,props.terrainPreview,props.terrainOpacity,terrainImage,props.contours]);
  useEffect(()=>{if(props.prefetchEnabled===false||props.selecting||props.drawing||props.inspect||props.loading)for(const e of records.current.values())e.pause();},[props.prefetchEnabled,props.selecting,props.drawing,props.inspect,props.loading]);

@@ -322,6 +322,19 @@ def png_chunk(f, kind, data):
     f.write(struct.pack(">I",binascii.crc32(data,binascii.crc32(kind))&0xffffffff))
 
 
+def png_filter0_rows(data, stride, rows):
+    """One bounded allocation for PNG's zero-filter row prefixes."""
+    if len(data)!=stride*rows:
+        raise ValueError("Invalid PNG strip byte length")
+    if rows==1:
+        return b"\0"+data
+    result=bytearray((stride+1)*rows)
+    source=memoryview(data);target=memoryview(result)
+    for row in range(rows):
+        target[row*(stride+1)+1:(row+1)*(stride+1)]=source[row*stride:(row+1)*stride]
+    return result
+
+
 def meridian_convergence(target, source_geo, lon, lat):
     """Grid north clockwise from true north, in degrees. Project the local
     true meridian with a centred finite difference; the physical grid is E/N.
@@ -812,10 +825,9 @@ def write_sheet(p, req):
                 else:
                     _,x,y,t,fo,c,anchor,halo=op
                     if y-fonts[fo].size*2<=sy+sh and y+fonts[fo].size*2>=sy:dr.text((x,y-sy),t,font=fonts[fo],fill=c,anchor=anchor,stroke_width=halo,stroke_fill=paper)
-            # Numpy isn't needed; use the C implementation of byte slicing
-            # plus compress raw rows. Filter 0 avoids slow per-byte Python.
-            data=im.tobytes(); stride=n*3
-            chunk=compressor.compress(b"".join(b"\0"+data[i:i+stride] for i in range(0,len(data),stride)))
+            # Filter 0 keeps the same PNG bytes without allocating per-row
+            # copies of the bounded RGB strip.
+            chunk=compressor.compress(png_filter0_rows(im.tobytes(),n*3,sh))
             if chunk:png_chunk(f,b"IDAT",chunk)
         chunk=compressor.flush()
         if chunk:png_chunk(f,b"IDAT",chunk)
@@ -838,11 +850,15 @@ def write_wms(req):
         for sy in range(0,h,64):
             sh=min(64,h-sy)
             raw=d.ReadRaster(0,sy,w,sh,buf_type=gdal.GDT_Byte,band_list=[1,2,3,4],buf_pixel_space=4,buf_line_space=4*w,buf_band_space=1)
-            im=Image.frombytes("RGBA",(w,sh),bytes(raw))
-            if not req["transparent"]:
+            if req["transparent"]:
+                # GDAL already returned interleaved RGBA8. Preserve all four
+                # channels (including hidden RGB) without a Pillow round-trip.
+                chunk=compressor.compress(png_filter0_rows(raw,w*4,sh))
+            else:
+                im=Image.frombytes("RGBA",(w,sh),bytes(raw))
                 im=Image.alpha_composite(Image.new("RGBA",(w,sh),tuple(req["background"])+(255,)),im)
-            data=im.tobytes();stride=w*4
-            chunk=compressor.compress(b"".join(b"\0"+data[i:i+stride] for i in range(0,len(data),stride)))
+                data=im.tobytes();stride=w*4
+                chunk=compressor.compress(b"".join(b"\0"+data[i:i+stride] for i in range(0,len(data),stride)))
             if chunk:png_chunk(f,b"IDAT",chunk)
         chunk=compressor.flush()
         if chunk:png_chunk(f,b"IDAT",chunk)
