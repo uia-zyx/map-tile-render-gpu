@@ -342,13 +342,13 @@ assert regional_import["name"]==regional["name"]=="map-regional" and regional_im
 regional_expected={"MAP_LOG_LEVEL":"debug","MAP_LOG_FORMAT":"json","MAP_SOURCE_REVISION":"","MAP_TEGOLA_ACTIVATION":"1","MAP_TEGOLA_EXAMPLE_BOOTSTRAP":"1","MAP_TEGOLA_EXACT_POINT_PREVIEW":"1","MAP_MVT_ENABLE":"1","MAP_TEGOLA_HELPER_WORKERS":"4","MAP_TEGOLA_MAX_WORKERS":"4",
     "MAP_DISK_TILE_CACHE_MODE":"read-write","MAP_DISK_TILE_CACHE_DIR":"/app/store/cache/tile-png-v1","MAP_DISK_TILE_CACHE_MAX_MIB":"unlimited","MAP_DISK_TILE_CACHE_RESERVE_MIB":"5120","MAP_DISK_TILE_CACHE_TTL_SECS":"86400",
     "MAP_RASTER_SOURCE_CACHE_DIR":"/app/store/cache/raster-source-v1","MAP_RASTER_SOURCE_CACHE_MAX_MIB":"2048",
-    "MAP_CPU_THREADS":"auto","MAP_WMS_TILE_WORKERS":"auto","MAP_RENDER_MAX_ACTIVE":"2","MAP_POSTGIS_POOL_IDLE_PER_DSN":"2","MAP_RENDER_SOURCE_FANOUT":"auto","MAP_NOMINATIM_ENDPOINT":"","MAP_NOMINATIM_PUBLIC":"0","MAP_AI_ENABLE":"0"}
+    "MAP_CPU_THREADS":"auto","MAP_WMS_TILE_WORKERS":"auto","MAP_RENDER_MAX_ACTIVE":"2","MAP_POSTGIS_POOL_IDLE_PER_DSN":"2","MAP_RENDER_SOURCE_FANOUT":"auto","MAP_NOMINATIM_ENDPOINT":"","MAP_NOMINATIM_PUBLIC":"0","MAP_PHOTON_PUBLIC":"1","MAP_PHOTON_ENDPOINT":"","MAP_AI_ENABLE":"0"}
 for service,spec in regional["services"].items():
     if service.startswith("renderer"):
         for key,value in regional_expected.items():
             assert environment(spec).get(key)==value,(service,key)
 root_expected={"MAP_LOG_LEVEL":"info","MAP_LOG_FORMAT":"text","MAP_SOURCE_REVISION":"","MAP_TEGOLA_ACTIVATION":"0","MAP_TEGOLA_HELPER_WORKERS":"4","MAP_TEGOLA_MAX_WORKERS":"4",
-    "MAP_DISK_TILE_CACHE_MODE":"off","MAP_RASTER_SOURCE_CACHE_DIR":"","MAP_CPU_THREADS":"auto","MAP_WMS_TILE_WORKERS":"auto","MAP_RENDER_MAX_ACTIVE":"2","MAP_POSTGIS_POOL_IDLE_PER_DSN":"2","MAP_NOMINATIM_ENDPOINT":"","MAP_NOMINATIM_PUBLIC":"0"}
+    "MAP_DISK_TILE_CACHE_MODE":"off","MAP_RASTER_SOURCE_CACHE_DIR":"","MAP_CPU_THREADS":"auto","MAP_WMS_TILE_WORKERS":"auto","MAP_RENDER_MAX_ACTIVE":"2","MAP_POSTGIS_POOL_IDLE_PER_DSN":"2","MAP_NOMINATIM_ENDPOINT":"","MAP_NOMINATIM_PUBLIC":"0","MAP_PHOTON_PUBLIC":"0","MAP_PHOTON_ENDPOINT":""}
 for service,spec in root_defaults["services"].items():
     for key,value in root_expected.items():
         assert environment(spec).get(key)==value,(service,key)

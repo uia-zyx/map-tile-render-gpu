@@ -39,11 +39,15 @@ calls=[]
 state=copy.deepcopy(project)
 fail_layers=False
 fail_projects=False
+search_fixture=False
 def route(r):
  global state
  q=r.request;u=urlparse(q.url);path=u.path
  if u.netloc!=urlparse(base).netloc:r.abort();return
  prefix='/api/projects/audit';rest=path[len(prefix):] if path.startswith(prefix) else path
+ if search_fixture and path=='/search/places/status':r.fulfill(json={'enabled':True,'mode':'public','reason':'ready','providers':{'nominatim':'custom','photon':'public'},'default_provider':'photon'});return
+ if search_fixture and path=='/search/places':
+  calls.append(('SEARCH',q.post_data_json));r.fulfill(json={'results':[{'name':'Tula fixture','lat':54.2,'lon':37.6,'bbox':None}],'attribution':'© OpenStreetMap contributors'});return
  if path=='/api/projects':
   if fail_projects:r.fulfill(status=503,json={});return
   r.fulfill(json={'enabled':True,'projects':[{'id':'audit','title':project['title']}],'presets':[]});return
@@ -256,6 +260,26 @@ with sync_playwright() as pw:
   def reject_history(dialog):deny.append(dialog.message);dialog.dismiss()
   p.once('dialog',reject_history);p.evaluate('history.back()');p.wait_for_function("()=>!new URLSearchParams(location.search).has('workspace')");p.wait_for_timeout(200);assert deny and p.get_by_text('Черновик',exact=True).is_visible() and p.get_by_role('checkbox',name='Показывать подписи').is_checked()
   p.once('dialog',lambda msg:msg.accept());p.evaluate('history.back()');p.locator('.sources-workspace').wait_for();c.close()
+  # Both API choices remain explicit, with no request on typing, switching
+  # providers or opening the map. All responses are synthetic test fixtures.
+  search_fixture=True;state=copy.deepcopy(project);calls.clear()
+  c=browser.new_context(viewport={'width':1440,'height':900});c.route('**/*',route);p=c.new_page();p.goto(f'{base}/studio?project=audit&lang=en&workspace=settings&glass=off');p.locator('#health[data-status=ok]').wait_for(state='attached',timeout=90000)
+  p.locator('summary').filter(has_text='Address and place search').first.click()
+  p.get_by_label('Search provider',exact=True).select_option('nominatim')
+  assert not any(k=='SEARCH' for k,v in calls)
+  p.screenshot(path=str(out/'1440-search-settings.png'))
+  p.locator('.workspace-nav>button').nth(2).click()
+  p.get_by_role('button',name='Find a place').click()
+  p.get_by_label('Search provider',exact=True).wait_for()
+  assert p.get_by_label('Search provider',exact=True).input_value()=='nominatim'
+  p.locator('.place-search input').fill('Tula')
+  assert not any(k=='SEARCH' for k,v in calls)
+  p.get_by_label('Search provider',exact=True).select_option('photon')
+  assert not any(k=='SEARCH' for k,v in calls)
+  p.locator('.place-search-submit').click();p.get_by_text('Tula fixture',exact=True).wait_for()
+  assert [v for k,v in calls if k=='SEARCH']==[{'query':'Tula','language':'en','provider':'photon'}]
+  p.screenshot(path=str(out/'1440-photon-search.png'));c.close()
+  search_fixture=False
  browser.close()
 server.shutdown()
 print('UI fixture actual Chromium complete')
