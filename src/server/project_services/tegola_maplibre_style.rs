@@ -144,20 +144,48 @@ fn paint_layers(l:&Layer,name:&str,geom:&str,member:Option<&str>,s:&Style,previe
   out.push(x);
  }
  if preview{if let Some(label)=&s.label{
-  use map_tile_render_gpu::labels::{Placement,FontFamily};
+  use map_tile_render_gpu::labels::Placement;
   let min=lo.max(i32::from(label.min_zoom)-1);let max=hi.min(i32::from(label.max_zoom));
   if c.visible&&min<max{
    let mut x=common("label","symbol");
    x["minzoom"]=json!(min.max(0));x["maxzoom"]=json!(max.max(0));
    let line=geom=="LineString"&&matches!(label.placement,Placement::Auto|Placement::Line);
-   let font=match label.font_family{FontFamily::DejaVuSerif|FontFamily::DejaVuSerifCondensed|FontFamily::LiberationSerif|FontFamily::NotoSerif=>"serif",_=>"sans-serif"};
    let text=json!(["case",["has",label.field],["concat",["to-string",["get",label.field]],label.suffix],""]);
-   x["layout"]=json!({"text-field":text,"text-font":[font],"text-size":label.size,"symbol-placement":if line{if label.repeat_distance>0.{"line"}else{"line-center"}}else{"point"},"text-offset":[label.offset_px[0]/f64::from(label.size),label.offset_px[1]/f64::from(label.size)]});
+   x["layout"]=json!({"text-field":text,"text-font":label_font_stack(label),"text-size":label.size,"symbol-placement":if line{if label.repeat_distance>0.{"line"}else{"line-center"}}else{"point"},"text-offset":[label.offset_px[0]/f64::from(label.size),label.offset_px[1]/f64::from(label.size)]});
    if line&&label.repeat_distance>0.{x["layout"]["symbol-spacing"]=json!(label.repeat_distance.max(1.));}
    if let Some(paint)=label_paint(s,label,c.visible,min,max,c.opacity){x["paint"]=paint;out.push(x);}
   }
  }}
  out
+}
+
+/// The operator preview emits no glyph URL/font-faces. MapLibre's local
+/// TinySDF rasterizer infers weight and slant from the first stack name,
+/// then renders with the CSS fallback list. Retain the native typographic
+/// hierarchy without advertising exact historical glyphs or exporting fonts.
+fn label_font_stack(label:&map_tile_render_gpu::labels::LabelStyle)->Vec<String>{
+ use map_tile_render_gpu::labels::{FontFamily,FontWeight,FontSlant};
+ // The historical family groups follow the native historical_font fallback
+ // (ordinary sans/serif faces, not a claim that the historical file exists).
+ let family=match label.font_family{
+  FontFamily::DejaVuSerif|FontFamily::DejaVuSerifCondensed|FontFamily::LiberationSerif|FontFamily::NotoSerif|
+  FontFamily::HistoricalT132|FontFamily::HistoricalD432|FontFamily::HistoricalDo431|FontFamily::HistoricalD231|
+  FontFamily::HistoricalBm431|FontFamily::HistoricalD431=>"serif",
+  FontFamily::DejaVuSansMono|FontFamily::LiberationMono=>"monospace",
+  _=>"sans-serif",
+ };
+ let face=match (label.font_weight,label.font_slant){
+  (FontWeight::Bold,FontSlant::Normal)=>"Bold",
+  (FontWeight::Regular,FontSlant::Italic)=>"Italic",
+  (FontWeight::Bold,FontSlant::Italic)=>"Bold Italic",
+  (FontWeight::Regular,FontSlant::Normal)=>return vec![family.into()],
+ };
+ // Generic keywords cannot be part of a multiword CSS family (e.g.
+ // "serif Bold" is invalid and leaves Canvas at its 10px default).
+ // Use a known open family name with the style hint as first stack entry,
+ // followed by the actual generic family. No font files are required.
+ let hint=match family{"serif"=>"Liberation Serif","monospace"=>"Liberation Mono",_=>"Liberation Sans"};
+ vec![format!("{hint} {face}"),family.into()]
 }
 
 /// MapLibre's text-opacity applies to both ink and halo. Keep the saved
@@ -206,6 +234,43 @@ mod tests{
   alternate.color[3]=0.;
   assert!(!alternate.active(alternate.min_zoom));
   assert!(label_paint(&s,&alternate,true,-1,22,0.8).is_none());
+ }
+ #[test]
+ fn label_preview_keeps_native_weight_slant_and_family_hierarchy(){
+  use map_tile_render_gpu::labels::{FontFamily,FontWeight,FontSlant,LabelStyle};
+  let mut label=LabelStyle::default();
+  assert_eq!(label_font_stack(&label),["sans-serif"]);
+  label.font_weight=FontWeight::Bold;
+  assert_eq!(label_font_stack(&label),["Liberation Sans Bold","sans-serif"]);
+  label.font_family=FontFamily::LiberationSerif;
+  label.font_slant=FontSlant::Italic;
+  assert_eq!(label_font_stack(&label),["Liberation Serif Bold Italic","serif"]);
+  label.font_weight=FontWeight::Regular;
+  assert_eq!(label_font_stack(&label),["Liberation Serif Italic","serif"]);
+  label.font_family=FontFamily::HistoricalBm431;
+  assert_eq!(label_font_stack(&label),["Liberation Serif Italic","serif"]);
+  label.font_family=FontFamily::HistoricalCh122;label.font_weight=FontWeight::Bold;label.font_slant=FontSlant::Normal;
+  assert_eq!(label_font_stack(&label),["Liberation Sans Bold","sans-serif"]);
+  label.font_family=FontFamily::DejaVuSansMono;label.font_weight=FontWeight::Regular;
+  assert_eq!(label_font_stack(&label),["monospace"]);
+  // Exercise actual stock Russian-topo label roles rather than just fixtures.
+  let preset:Value=serde_json::from_str(include_str!("../../../examples/presets/russian-topo.json")).unwrap();
+  fn find_label(nodes:&Value,id:&str)->Option<LabelStyle>{
+   for node in nodes.as_array()?{
+    if node["id"]==id&&node["style"]["label"].is_object(){
+     return Some(serde_json::from_value(node["style"]["label"].clone()).unwrap())
+    }
+    if let Some(label)=find_label(&node["children"],id){return Some(label)}
+   }
+   None
+  }
+  for (id,expected) in [
+   ("places",["Liberation Serif Bold","serif"]),("streams",["Liberation Serif Italic","serif"]),
+   ("major-roads",["Liberation Sans Bold","sans-serif"]),
+  ]{
+   let label=find_label(&preset["nodes"],id).expect("stock label");
+   assert_eq!(label_font_stack(&label),expected,"{id}");
+  }
  }
  #[test]
  fn portable_maplibre_style_does_not_weaken_private_or_native_effects(){
