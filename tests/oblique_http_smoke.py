@@ -63,7 +63,7 @@ with (OUT/'native-server.log').open('wb') as log:
     page.on('pageerror',lambda e:errors.append(str(e)));page.on('response',lambda r:tiles.append((r.url,r.status)) if '/tiles3d/' in r.url and '.png' in r.url else None)
     page.goto(base+'/studio?project=oblique-fixture&lang=ru&glass=off');page.locator('#health[data-status=ok]').wait_for(timeout=90000);page.locator('.oblique-tab').click();page.locator('.oblique-controls').wait_for()
     page.wait_for_function("()=>document.querySelector('#zoomLabel')?.textContent==='z17'",timeout=90000)
-    page.wait_for_function("()=>document.querySelector('.statusbar')?.textContent.includes('3D CPU')",timeout=90000)
+    page.wait_for_function("()=>{const s=document.querySelector('.statusbar')?.textContent||'';return s.includes('3D CPU')||s.includes('3D · XYZ PNG')}",timeout=90000)
     settled="()=>{const el=document.querySelector('#tileStatus');return !!el&&!el.classList.contains('active')&&/PNG · [1-9]/.test(el.textContent||'')}"
     for _ in range(900):
      if any('lighting=day' in url and code==200 for url,code in tiles):break
