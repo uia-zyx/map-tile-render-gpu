@@ -1,10 +1,10 @@
 import {StudioButton} from "../layout/StudioGlassControls";
 import {useTranslation} from '../../i18n';
-import {useEffect,useRef,useState} from 'react';
+import {lazy,Suspense,useEffect,useRef,useState} from 'react';
 import {ImagePlus,PenTool,X} from 'lucide-react';
 import type {PatternStyle,Style} from '../../domain/types';
 import {clamp} from '../../domain';
-import {SvgEditor} from './SvgEditor';
+const SvgEditor=lazy(()=>import('./SvgEditor').then(m=>({default:m.SvgEditor})));
 import {createHistory,makeShape,shapesSvg,INITIAL_STYLE} from '../../domain/style/svgEditorDomain';
 export {shapesSvg} from '../../domain/style/svgEditorDomain';
 
@@ -30,7 +30,7 @@ export function SymbolAssetDialog({close,onAsset,prefix,libraryKind='polygon-pat
  return <dialog ref={dialog} className={tab==='draw'?'pattern-modal svg-editor-modal':'pattern-modal'} aria-label={t("Редактор узора")} onCancel={e=>{e.preventDefault();close();}}>
   <div className="pattern-modal-header"><strong><PenTool size={18}/>{" "+t("Редактор узора")}</strong><StudioButton className="icon-btn" onClick={close} aria-label={t("Закрыть редактор")}><X size={20}/></StudioButton></div>
   <div className="tabs pattern-tabs"><button type="button" aria-pressed={tab==='draw'} disabled={busy} onClick={()=>{setTab('draw');setAsset(null);}}>{t("Нарисовать")}</button><button type="button" aria-pressed={tab==='upload'} disabled={busy} onClick={()=>{setTab('upload');setAsset(null);}}>{t("Загрузить SVG/PNG/JPEG")}</button>{library.length>0&&<button type="button" aria-pressed={tab==='library'} disabled={busy} onClick={()=>{setTab('library');setAsset(null);}}>{t("Библиотека")}</button>}</div>
-  {tab==='library'?<div className="builtin-symbol-grid" aria-label={t("Библиотека символов")}>{library.map(a=><StudioButton type="button" className="secondary" key={a.id} aria-pressed={asset?.asset_id===a.asset_id} onClick={()=>{setAsset(a);setMessage(a.title);}} title={t(a.title)}><img loading="lazy" src={prefix+patternUrl(a.asset_id)} alt="" width={32} height={32}/><span>{t(a.title)}</span></StudioButton>)}</div>:tab==='draw'?<SvgEditor history={history} disabled={busy} onHistory={h=>{setHistory(h);setAsset(null);setMessage('');}}/>:<><p className="small muted">{t("SVG: фигуры и контуры, без CSS, ссылок, шрифтов, скриптов. Растр ≤ 256×256 px. Превью после проверки.")}</p><input type="file" accept="image/svg+xml,image/png,image/jpeg,.svg,.png,.jpg,.jpeg" aria-label={t("Файл узора")} disabled={busy} onChange={e=>{setFile(e.target.files?.[0]??null);setAsset(null);}}/></>}
+  {tab==='library'?<div className="builtin-symbol-grid" aria-label={t("Библиотека символов")}>{library.map(a=><StudioButton type="button" className="secondary" key={a.id} aria-pressed={asset?.asset_id===a.asset_id} onClick={()=>{setAsset(a);setMessage(a.title);}} title={t(a.title)}><img loading="lazy" src={prefix+patternUrl(a.asset_id)} alt="" width={32} height={32}/><span>{t(a.title)}</span></StudioButton>)}</div>:tab==='draw'?<Suspense fallback={<small role="status" className="muted">{t('Загрузка…')}</small>}><SvgEditor history={history} disabled={busy} onHistory={h=>{setHistory(h);setAsset(null);setMessage('');}}/></Suspense>:<><p className="small muted">{t("SVG: фигуры и контуры, без CSS, ссылок, шрифтов, скриптов. Растр ≤ 256×256 px. Превью после проверки.")}</p><input type="file" accept="image/svg+xml,image/png,image/jpeg,.svg,.png,.jpg,.jpeg" aria-label={t("Файл узора")} disabled={busy} onChange={e=>{setFile(e.target.files?.[0]??null);setAsset(null);}}/></>}
   {(asset||message)&&<div className="pattern-upload-result">{asset&&<img src={prefix+patternUrl(asset.asset_id)} alt={t("Проверенный узор")}/>}{message&&<p className="small" role="status">{t(message)}</p>}</div>}<div className="pattern-modal-footer">{tab!=='library'&&<StudioButton className="secondary" disabled={busy} onClick={upload}><ImagePlus size={16}/> {busy?(t("Проверка…")):(t("Проверить и сохранить"))}</StudioButton>}<StudioButton className="primary" disabled={!asset||busy} onClick={()=>asset&&onAsset(asset)}>{t("Выбрать узор")}</StudioButton></div>
  </dialog>;
 }

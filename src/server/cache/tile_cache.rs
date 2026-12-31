@@ -21,6 +21,9 @@ pub(super) const ALL_PROJECT_BYTES: usize = 64 * MIB;
 const TTL: Duration = Duration::from_secs(30);
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub(super) enum Key {
+    // Exact persistent scope + disk generation. Only used in process RAM,
+    // never serialized as a disk file name. Explicit clear/forget rotates it.
+    DiskResident { scope:String, generation:u64, key:Box<Key> },
     Layer(usize, Tile, bool),
     Oblique { version:u8, tile:Tile, layers:Vec<usize>, tilt:u8, azimuth:u16, night:bool, fallback:u16, render_stamp:[u8;32], source_stamp:Option<[u8;32]> },
     Composite {
@@ -169,6 +172,13 @@ impl<K: Eq + Hash> ByteCache<K> {
             self.remove(&old);group_bytes-=size;
         }
         self.put_until(key,data,at,expires)
+    }
+    /// Short process residency for already verified persistent data. Never
+    /// re-age the source: the deadline is capped by its original disk age.
+    pub(super) fn put_resident_at(&mut self,key:K,data:Arc<Vec<u8>>,at:Instant,source_ttl:Duration)->&'static str {
+        let Some(hot)=Instant::now().checked_add(self.ttl)else{return "expired";};
+        let Some(source)=at.checked_add(source_ttl)else{return "expired";};
+        self.put_until(key,data,at,Expiry::ResidentUntil(source.min(hot)))
     }
     pub(super) fn put(&mut self, key: K, data: Arc<Vec<u8>>) {
         self.put_at(key,data,Instant::now());

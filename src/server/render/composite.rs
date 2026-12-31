@@ -986,7 +986,7 @@ pub(super) async fn saved_metatile_png(
 
 async fn fresh_png(s: &Shared, key: Option<&tile_cache::Key>) -> (Option<Arc<Vec<u8>>>,&'static str) {
     let Some(k)=key else{return (None,"no_key")};
-    if let Some(disk)=&s.disk_tiles{return disk.lookup_diagnostic(k).await;}
+    if let Some(disk)=&s.disk_tiles{return disk.lookup_l1(k,&s.cache).await;}
     let (value,reason)=s.cache.lock().unwrap().get_fresh_diagnostic(k);
     (value.map(|(bytes,_)|bytes),reason)
 }
@@ -1150,7 +1150,7 @@ async fn render_png_outcome(s:&Shared,tile:Tile,ids:&[String],opts:&SharedOption
         let (data,reason)=fresh_png(s,key.as_ref()).await;
         if let Some(data)=data{
             if current_stamp(){
-                trace_lookup("hit","hit","initial");
+                trace_lookup("hit",reason,"initial");
                 tracing::debug!(target: observability::TARGET,request_id=observability::request_id(),stage="composite_cache",outcome="hit",duration_ms=ms(cache_started.elapsed()),"stage");
 
                 return Ok((data,true,None));
@@ -1174,8 +1174,8 @@ async fn render_png_outcome(s:&Shared,tile:Tile,ids:&[String],opts:&SharedOption
         })
     }else{None};
     if !recovery.fresh{
-        if let Some(data)=fresh_png(s,key.as_ref()).await.0.filter(|_|current_stamp()){
-            trace_lookup("hit","hit","after_key_flight");return Ok((data,true,None));
+        let (data,reason)=fresh_png(s,key.as_ref()).await; if let Some(data)=data.filter(|_|current_stamp()){
+            trace_lookup("hit",reason,"after_key_flight");return Ok((data,true,None));
         }
     }
     // Saved composite ZIP already waits for the bounded shared work slot;
@@ -1197,11 +1197,11 @@ async fn render_png_outcome(s:&Shared,tile:Tile,ids:&[String],opts:&SharedOption
     };
     queue.finish("ok");
     // A previous request may have populated the cache while we waited.
-    if !recovery.fresh {if let Some(data)=fresh_png(s,key.as_ref()).await.0.filter(|_|current_stamp()){
-        trace_lookup("hit","hit","after_queue");return Ok((data,true,None));
+    if !recovery.fresh {let (data,reason)=fresh_png(s,key.as_ref()).await; if let Some(data)=data.filter(|_|current_stamp()){
+        trace_lookup("hit",reason,"after_queue");return Ok((data,true,None));
     }}
     if recovery.fresh {if let Some(k)=key.as_ref(){s.cache.lock().unwrap().remove(k);}
-        if let Some((disk,k))=persistent{disk.forget(k).await;}
+        if let Some((disk,k))=persistent{disk.forget_l1(k,&s.cache).await;}
     }
     let ticket=persistent.map(|(disk,_)|disk.generation());
     if persistent.is_some()&&stamp.is_none(){recovery.fresh=true;}
@@ -1240,7 +1240,7 @@ async fn render_png_outcome(s:&Shared,tile:Tile,ids:&[String],opts:&SharedOption
         // A partial PNG is never a full-tile cache entry, even with no style
         // overrides. Discard any prior exact complete entry on observed failure.
         if let Some(k)=key.as_ref(){s.cache.lock().unwrap().remove(k);}
-        if let Some((disk,k))=persistent{disk.forget(k).await;}
+        if let Some((disk,k))=persistent{disk.forget_l1(k,&s.cache).await;}
         trace_admission("skipped","partial",bytes.len(),-1);
         Some(s.diagnostics.record(report))
     }else{
@@ -1256,7 +1256,7 @@ async fn render_png_outcome(s:&Shared,tile:Tile,ids:&[String],opts:&SharedOption
             // expiry; do not extend any mutable source's earliest deadline.
             else if lineage_policy.is_some_and(|p|p.immutable){
                 if let (Some((disk,k)),Some(ticket))=(persistent,ticket){
-                    disk.store_with_age_diagnostic(k,ticket,bytes.clone(),None).await
+                    disk.store_l1_with_age_diagnostic(k,ticket,bytes.clone(),None,&s.cache).await
                 }else if let Some(key)=key{
                     s.cache.lock().unwrap().put_at_diagnostic(key,bytes.clone(),Instant::now())
                 }else{"no_key"}
@@ -1264,7 +1264,7 @@ async fn render_png_outcome(s:&Shared,tile:Tile,ids:&[String],opts:&SharedOption
             else if let Some(deadline)=source_deadline{
                 if let (Some((disk,k)),Some(ticket))=(persistent,ticket){
                     if let Some(at)=cache_time_for_deadline(deadline,disk.ttl()){
-                        disk.store_with_age_diagnostic(k,ticket,bytes.clone(),Some(at)).await
+                        disk.store_l1_with_age_diagnostic(k,ticket,bytes.clone(),Some(at),&s.cache).await
                     }else{"source_deadline_expired"}
                 }else if let Some(key)=key{
                     let mut cache=s.cache.lock().unwrap();
@@ -1273,7 +1273,7 @@ async fn render_png_outcome(s:&Shared,tile:Tile,ids:&[String],opts:&SharedOption
                 }else{"no_key"}
             }else{"source_deadline_missing"};
         }else if let (Some((disk,k)),Some(ticket))=(persistent,ticket){
-            reason=disk.store_with_age_diagnostic(k,ticket,bytes.clone(),oldest_query_hit).await;
+            reason=disk.store_l1_with_age_diagnostic(k,ticket,bytes.clone(),oldest_query_hit,&s.cache).await;
         }
         else if let Some(key)=key{reason=s.cache.lock().unwrap().put_at_diagnostic(key,bytes.clone(),Instant::now());}
         else{reason=policy_reason;}

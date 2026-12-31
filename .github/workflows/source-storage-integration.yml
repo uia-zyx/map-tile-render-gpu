@@ -196,7 +196,7 @@ jobs:
           trap '"${compose[@]}" down -v --remove-orphans >/dev/null 2>&1 || true' EXIT
           "${compose[@]}" config --quiet
           "${compose[@]}" run --rm --build -T importer
-          "${compose[@]}" run --rm --no-deps -T --entrypoint python3 importer -m unittest -v test_regional_data test_import_auto
+          "${compose[@]}" run --rm --no-deps -T --entrypoint python3 importer -m unittest -v test_regional_data test_import_auto test_osmium_thematic
           rev=$(cat "$MAP_GENERATIONS_HOST_DIR/active")
           [[ "$rev" =~ ^[0-9a-f]{16}$ ]]
           python3 - "$MAP_GENERATIONS_HOST_DIR/$rev/manifest.json" "$OSM_SHA256" <<'PY'
@@ -211,3 +211,26 @@ jobs:
             echo 'Restricted PostGIS role unexpectedly allowed DELETE' >&2; exit 1
           fi
           echo 'Default managed PostGIS import, original tables and restricted reader verified separately'
+          # Explicit profile change publishes a separate immutable generation;
+          # the default Flex generation and its canonical bindings remain intact.
+          export OSM_IMPORT_PROFILE=osmium OSM_OSMIUM_ERROR_POLICY=report OSM_NODE_STORE=auto IMPORT_MODE=replace
+          "${compose[@]}" run --rm -T importer
+          osmium_rev=$(cat "$MAP_GENERATIONS_HOST_DIR/active")
+          [[ "$osmium_rev" =~ ^[0-9a-f]{16}$ && "$osmium_rev" != "$rev" ]]
+          test -f "$MAP_GENERATIONS_HOST_DIR/$rev/manifest.json"
+          python3 - "$MAP_GENERATIONS_HOST_DIR/$osmium_rev/manifest.json" "$OSM_SHA256" <<'PY'
+          import json,sys
+          m=json.load(open(sys.argv[1]));assert m["snapshot"]["sha256"]==sys.argv[2];assert m["settings"]["import_profile"]=="osmium";assert m["osmium"]["style_routes"]
+          PY
+          for table in planet_osm_point planet_osm_line planet_osm_polygon osm_buildings osm_roads_local osm_water; do
+            count=$("${compose[@]}" exec -T -e PGPASSWORD="$MAP_READER_PASSWORD" db psql -XAt -h 127.0.0.1 -U region_reader -d regional -v ON_ERROR_STOP=1 -c "SELECT count(*) FROM map_region_$osmium_rev.$table")
+            test "$count" -gt 0
+          done
+          if "${compose[@]}" exec -T -e PGPASSWORD="$MAP_READER_PASSWORD" db psql -XAt -h 127.0.0.1 -U region_reader -d regional -v ON_ERROR_STOP=1 -c "DELETE FROM map_region_$osmium_rev.osm_buildings WHERE false" >/dev/null 2>&1; then
+            echo 'Restricted Osmium reader unexpectedly allowed DELETE' >&2
+            exit 1
+          fi
+          export IMPORT_MODE=auto
+          "${compose[@]}" run --rm -T importer
+          test "$(cat "$MAP_GENERATIONS_HOST_DIR/active")" = "$osmium_rev"
+          echo 'Osmium physical thematic tables, reader and immutable reuse verified'

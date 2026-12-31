@@ -4,6 +4,7 @@
 import/*
 !import/Dockerfile
 !import/import.py
+!import/osmium_thematic.py
 !import/regional_data.py
 !import/resource-profile.sh
 !import/flex.lua
@@ -15,6 +16,7 @@ import/*
 tests/*
 !tests/test_regional_data.py
 !tests/test_import_auto.py
+!tests/test_osmium_thematic.py
 
 # Alternate source importer; exact reviewed inputs only.
 !import/storage/

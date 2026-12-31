@@ -15,6 +15,7 @@ import time
 import tempfile
 import psycopg2
 import regional_data as regional
+import osmium_thematic
 from psycopg2 import sql
 from psycopg2.extras import Json
 from regional_data import *
@@ -28,6 +29,10 @@ def settings_from_env():
     e=os.environ
     mode=e.get("IMPORT_MODE","auto")
     if mode not in ("auto","append","replace"):raise ValueError("IMPORT_MODE must be auto, append or replace")
+    profile=e.get("OSM_IMPORT_PROFILE","flex")
+    if profile not in ("flex","osmium"):raise ValueError("OSM_IMPORT_PROFILE must be flex or osmium")
+    error_policy=e.get("OSM_OSMIUM_ERROR_POLICY","report")
+    if error_policy not in ("fail","report"):raise ValueError("OSM_OSMIUM_ERROR_POLICY must be fail or report")
     dm=e.get("DEM_MODE","auto")
     if dm not in ("auto","manual","off"):raise ValueError("DEM_MODE must be auto, manual or off")
     manual=e.get("DEM_FILE","")
@@ -38,7 +43,7 @@ def settings_from_env():
         raise ValueError("Manual DEM requires DEM_FILE and explicit attribution")
     p=Path("/manual-dem")/manual if dm=="manual" else None
     if p:regular(p,DEM_TOTAL_MAX_BYTES)
-    return mode,p,{"render_mode":"direct","dem_mode":dm,"copernicus_license":e.get("DEM_ACCEPT_COPERNICUS_LICENSE","0")=="1",
+    return mode,p,{"render_mode":"direct","import_profile":profile,**({"osmium_error_policy":error_policy} if profile=="osmium" else {}),"dem_mode":dm,"copernicus_license":e.get("DEM_ACCEPT_COPERNICUS_LICENSE","0")=="1",
        "max_tiles":bounded_int(e.get("DEM_MAX_TILES","16"),"DEM_MAX_TILES",1,64),
        "resolution_m":bounded_int(e.get("DEM_RESOLUTION_M","30"),"DEM_RESOLUTION_M",30,1000),
        "contour_interval_m":bounded_int(e.get("DEM_CONTOUR_INTERVAL_M","20"),"DEM_CONTOUR_INTERVAL_M",5,1000),
@@ -127,9 +132,22 @@ def cleanup_generation(conn,g,expected):
             relations=expected["relations"]
             # The known importer creates simple relations, primary/GiST indexes
             # and plain functions. Refuse newly unsupported relation types.
-            if any(k not in ("r","i","S","t") for a,b,k in relations):
+            if any(k not in ("r","p","i","I","S","t") for a,b,k in relations):
                 conn.rollback();return False
-            tables=[sql.SQL("{}.{}").format(sql.Identifier(a),sql.Identifier(b)) for a,b,k in relations if k=="r"]
+            # A partitioned root auto-drops its own attached children even
+            # with RESTRICT, so first refuse inheritance across managed
+            # schema boundaries. Do not remove any external partition.
+            cur.execute("""SELECT cn.nspname,cc.relname,pn.nspname,pc.relname
+              FROM pg_inherits i JOIN pg_class cc ON cc.oid=i.inhrelid
+              JOIN pg_namespace cn ON cn.oid=cc.relnamespace
+              JOIN pg_class pc ON pc.oid=i.inhparent
+              JOIN pg_namespace pn ON pn.oid=pc.relnamespace
+              WHERE cn.nspname=ANY(%s) OR pn.nspname=ANY(%s)""",(schemas(g),schemas(g)))
+            edges=cur.fetchall();managed=set(schemas(g))
+            if any(cn not in managed or pn not in managed for cn,_,pn,_ in edges):
+                conn.rollback();return False
+            children={(cn,c) for cn,c,pn,p in edges}
+            tables=[sql.SQL("{}.{}").format(sql.Identifier(a),sql.Identifier(b)) for a,b,k in relations if k in ("r","p") and (a,b) not in children]
             if tables:cur.execute(sql.SQL("DROP TABLE {} RESTRICT").format(sql.SQL(",").join(tables)))
             for a,b,k in relations:
                 if k=="S":
@@ -188,11 +206,11 @@ def artifact_records(folder,terrain,deadline):
     return {name:{"bytes":regular(folder/name,limit),"sha256":sha256(folder/name,deadline)}
             for name,limit in artifact_paths(terrain).items()}
 
-def source_payload(snapshot,bbox):
+def source_payload(snapshot,bbox,profile="flex"):
     return {"source_id":"regional","sha256":snapshot["sha256"],"pbf_bytes":snapshot["pbf_bytes"],
             "replication_timestamp":snapshot["replication_timestamp"],"timestamp_basis":"PBF replication header",
             "actual_node_bbox":snapshot["actual_node_bbox"],"selected_render_bbox":bbox,
-            "import_method":"osm2pgsql 2.1.1 Flex / PostGIS (direct three tables)"}
+            "import_method":"Osmium Tool 1.18.0 / PostGIS (thematic physical partitions)" if profile=="osmium" else "osm2pgsql 2.1.1 Flex / PostGIS (direct three tables)"}
 
 def verified_auto_state(cur,state,folder):
     # A missing/damaged disk manifest, unexpected relation, or symlink is an
@@ -206,6 +224,8 @@ def verified_auto_state(cur,state,folder):
     if disk!=state:raise RuntimeError("AUTO: disk and database manifests differ; preserve generation")
     if inventory(cur,state["generation"])!=state["inventory"]:
         raise RuntimeError("AUTO: managed SQL inventory differs; preserve generation; inspect database")
+    if state.get("settings",{}).get("import_profile")=="osmium":
+        osmium_thematic.validate_inventory(cur,schemas(state["generation"])[3],state["inventory"])
     if not (folder/"style").is_dir() and (folder/"config.json").exists():
         raise RuntimeError("AUTO: legacy generation layout requires explicit migration; preserve files")
     for kind in ("style","vector","raster"):
@@ -254,7 +274,7 @@ def auto_reconcile(folder,state,settings,manual,snapshot_missing,max_pbf,reserve
             raise RuntimeError("AUTO: legacy source digest mismatch")
         if "source.json" not in missing:
             payload=json.loads((folder/"source.json").read_text())
-            if not isinstance(payload,dict) or any(payload.get(k)!=v for k,v in source_payload(state["snapshot"],state["bbox"]).items()):
+            if not isinstance(payload,dict) or any(payload.get(k)!=v for k,v in source_payload(state["snapshot"],state["bbox"],state.get("settings",{}).get("import_profile","flex")).items()):
                 raise RuntimeError("AUTO: legacy source provenance mismatch")
         if "style/config.json" not in missing:
             config=json.loads((folder/"style/config.json").read_text())
@@ -326,7 +346,7 @@ def auto_reconcile(folder,state,settings,manual,snapshot_missing,max_pbf,reserve
                     if count!=terrain["height_samples"]:raise RuntimeError("AUTO: height regeneration differs from active terrain")
         if any(name in missing for name in ("style/config.json","dem-registry.json","vector/paper-background.geojson")):
             configure_generation(state["generation"],stage,state["bbox"],terrain,available=set(expected))
-        if "source.json" in missing:write_json(stage/"source.json",source_payload(state["snapshot"],state["bbox"]))
+        if "source.json" in missing:write_json(stage/"source.json",source_payload(state["snapshot"],state["bbox"],state.get("settings",{}).get("import_profile","flex")))
         if "source.sha256" in missing:(stage/"source.sha256").write_text(state["snapshot"]["sha256"]+"\n")
         for name in missing:validate_artifact(stage/name,name,expected[name],ledger,deadline)
         for name in missing:
@@ -354,7 +374,7 @@ def ensure_reader(cur,password):
         cur.execute(sql.SQL("CREATE ROLE region_reader LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION PASSWORD {}").format(sql.Literal(password)))
         cur.execute("ALTER ROLE region_reader SET default_transaction_read_only TO on")
 
-def ensure_auto_reader(cur,g,password):
+def ensure_auto_reader(cur,g,password,profile="flex"):
     # Restore only absent access to the three managed physical relations.
     # Existing role/password validation and least-privilege checks are retained.
     ensure_reader(cur,password)
@@ -363,7 +383,11 @@ def ensure_auto_reader(cur,g,password):
     if not cur.fetchone()[0]:
         cur.execute(sql.SQL("GRANT USAGE ON SCHEMA {} TO region_reader").format(sql.Identifier(schema)))
         print("AUTO: restored managed reader schema access",flush=True)
-    for name in ("planet_osm_point","planet_osm_line","planet_osm_polygon"):
+    names=("planet_osm_point","planet_osm_line","planet_osm_polygon")
+    if profile=="osmium":
+        roots,leaves=osmium_thematic.expected_tables()
+        names=sorted(roots|(leaves-{osmium_thematic.QUARANTINE}))
+    for name in names:
         cur.execute("SELECT has_table_privilege('region_reader',%s,'SELECT')",(schema+"."+name,))
         if not cur.fetchone()[0]:
             cur.execute(sql.SQL("GRANT SELECT ON {}.{} TO region_reader").format(sql.Identifier(schema),sql.Identifier(name)))
@@ -407,6 +431,7 @@ def analyze_active_generation(conn,g,deadline,target,missing_only=False):
 
 def main():
     requested_mode,manual,settings=settings_from_env()
+    profile=settings.get("import_profile","flex")
     automatic=requested_mode=='auto'
     mode='append' if automatic else requested_mode
     analyze_target=bounded_int(os.environ.get("REGION_PG_ANALYZE_STATISTICS_TARGET","250"),"REGION_PG_ANALYZE_STATISTICS_TARGET",100,1000)
@@ -435,6 +460,7 @@ def main():
     deadline=time.monotonic()+job_seconds
     node_mode=os.environ.get("OSM_NODE_STORE","auto")
     if node_mode not in ("auto","postgres","flat"):raise ValueError("OSM_NODE_STORE must be auto, postgres or flat")
+    if profile=="osmium" and node_mode=="postgres":raise ValueError("Osmium profile uses auto/flat sparse node index, not PostgreSQL middle tables")
     max_flat=bounded_int(os.environ.get("OSM_MAX_FLAT_NODES_GIB","256"),"OSM_MAX_FLAT_NODES_GIB",1,1024)*GIB
     reserve=bounded_int(os.environ.get("OSM_STORE_RESERVE_GIB","1"),"OSM_STORE_RESERVE_GIB",1,1024)*GIB
     pg_floor=bounded_int(os.environ.get("OSM_PG_MIN_FREE_GIB","4"),"OSM_PG_MIN_FREE_GIB",1,16384)
@@ -473,7 +499,7 @@ def main():
             cur.execute("SELECT pg_try_advisory_lock(726592031)")
             if not cur.fetchone()[0]:raise RuntimeError("Another importer is active")
             old=read_state(cur)
-            print("New generations use the direct three-table vector mode",flush=True)
+            print("New generation import profile:",profile,flush=True)
             if not automatic:conn.commit()
             if automatic:
                 if old:verified_auto_state(cur,old,generation_path(old["generation"]))
@@ -506,12 +532,14 @@ def main():
                 same_extent=known and known_entry["region_bbox"]==source["region_bbox"]
                 if override is not None and known and old.get("bbox")==override:same_extent=True
                 old_selected_store="flat" if node_mode=="flat" or (node_mode=="auto" and old["snapshot"]["pbf_bytes"]>=FLAT_AUTO_THRESHOLD) else "postgres"
-                same_settings=all(settings.get(k)==old["settings"].get(k) for k in settings if k!="render_mode")
+                if profile=="osmium":
+                    old_selected_store=osmium_thematic.node_index_plan(old["snapshot"],0 if node_mode=="flat" else cache,max_flat)[0]
+                same_settings=all(settings.get(k)==old["settings"].get(k,"flex" if k=="import_profile" else None) for k in settings if k!="render_mode")
                 same_bbox=(override is None or old.get("bbox")==override) and (override is not None or old.get("bbox_basis")!="explicit REGION_BBOX")
                 if automatic and old.get("render_mode")=="direct" and same_extent and same_settings and same_bbox:
                     if input_fingerprint!=fingerprint():raise RuntimeError("AUTO: input changed before reconciliation")
                     auto_reconcile(old_path,old,settings,manual,snapshot_missing,max_pbf,reserve,deadline)
-                    ensure_auto_reader(cur,old["generation"],password);conn.commit()
+                    ensure_auto_reader(cur,old["generation"],password,profile);conn.commit()
                     publish_pointer(old["generation"])
                     analyze_active_generation(conn,old["generation"],deadline,analyze_target,missing_only=True)
                     print("AUTO SKIP: verified input and complete stages; no osm2pgsql, no geometry copy",flush=True)
@@ -574,7 +602,10 @@ def main():
                 if mode=="replace" or not old:
                     if snapshot["sha256"]!=source["sha256"]:raise RuntimeError("Input changed during staging")
                 elif sha256(SOURCE,deadline)!=source["sha256"]:raise RuntimeError("Input changed during merge")
-                node_store,flat_estimate=flat_node_plan(snapshot,node_mode,max_flat)
+                if profile=="osmium":
+                    node_store,flat_estimate=osmium_thematic.node_index_plan(snapshot,0 if node_mode=="flat" else cache,max_flat)
+                else:
+                    node_store,flat_estimate=flat_node_plan(snapshot,node_mode,max_flat)
                 require_store_space(ROOT,flat_estimate,reserve)
                 pg_required=required_pg_bytes(snapshot["pbf_bytes"],pg_factor,pg_floor)
                 if pg_available is not None and pg_available<pg_required:
@@ -591,7 +622,7 @@ def main():
                     vector.rename(folder/"vector"/vector.name)
                 configure_generation(g,folder,bbox,terrain)
                 phase("prepare_terrain_and_config")
-                write_json(folder/"source.json",source_payload(snapshot,bbox))
+                write_json(folder/"source.json",source_payload(snapshot,bbox,profile))
                 (folder/"source.sha256").write_text(snapshot["sha256"]+"\n")
                 # Schema names are generated internally. Preserve all old
                 # active data through complete new importer and DEM success.
@@ -599,34 +630,54 @@ def main():
                 for name in schemas(g):
                     cur.execute(sql.SQL("CREATE SCHEMA {}; REVOKE ALL ON SCHEMA {} FROM PUBLIC").format(sql.Identifier(name),sql.Identifier(name)))
                 conn.commit();created=True
-                flex=folder/"flex.lua";flex.write_text(replaced((HERE/"flex.lua").read_text(),g))
-                version=subprocess.check_output(["osm2pgsql","--version"],stderr=subprocess.STDOUT,text=True)
-                if not re.search(r"\b2\.1\.1\b",version):raise RuntimeError("Unexpected osm2pgsql version")
-                command=["osm2pgsql","--create","--slim","--middle-schema="+schemas(g)[1],
-                    "--output=flex","--style="+str(flex),"--cache="+str(cache if node_store=="postgres" else 0),"--number-processes="+str(threads)]
-                flat_file=folder/"flat-nodes.bin"
-                if node_store=="flat":
-                    # Static full-snapshot rebuilds do not depend on replication
-                    # middle tables; --drop retires only this staging location file.
-                    command+=["--flat-nodes="+str(flat_file),"--drop"]
-                if node_store!="flat":command+=["--drop"]
-                print("Starting osm2pgsql (direct three tables)",flush=True)
-                subprocess.run(command+[str(staged)],check=True,timeout=remaining(deadline))
-                if node_store=="flat" and flat_file.exists():
-                    raise RuntimeError("osm2pgsql did not retire temporary flat-node file as expected")
-                phase("osm2pgsql")
-                cur.execute("SELECT set_config('statement_timeout',%s,true)",(str(max(1,int(remaining(deadline)*1000))),))
-                # osm2pgsql keeps its small properties table even with
-                # --slim --drop. This is a new, unique managed staging
-                # schema, never an externally supplied/classic database.
-                # Full snapshots never use replication or the properties
-                # table; retain source/version provenance in manifest.json.
-                cur.execute(sql.SQL("DROP TABLE IF EXISTS {}.osm2pgsql_properties RESTRICT").format(sql.Identifier(schemas(g)[1])))
-                print("Direct mode: no geometry copies or global derivation SQL; temporary import metadata retired",flush=True)
-                phase("render_preparation")
+                osmium_details=None
+                flex=None
+                if profile=="osmium":
+                    index=node_store
+                    index_file=folder/"osmium-nodes.bin"
+                    if node_store=="sparse_file_array":index+=","+str(index_file)
+                    print("Starting native Osmium pg COPY and thematic PostGIS partitions",flush=True)
+                    osmium_details=osmium_thematic.run(cur,schemas(g)[3],staged,folder,snapshot,index,deadline,
+                        strict=settings["osmium_error_policy"]=="fail")
+                    if index_file.exists():index_file.unlink()
+                    print("Osmium rendering/accounting:",json.dumps(osmium_details,ensure_ascii=False),flush=True)
+                    phase("osmium_thematic")
+                    phase("render_preparation")
+                else:
+                    flex=folder/"flex.lua";flex.write_text(replaced((HERE/"flex.lua").read_text(),g))
+                    version=subprocess.check_output(["osm2pgsql","--version"],stderr=subprocess.STDOUT,text=True)
+                    if not re.search(r"\b2\.1\.1\b",version):raise RuntimeError("Unexpected osm2pgsql version")
+                    command=["osm2pgsql","--create","--slim","--middle-schema="+schemas(g)[1],
+                        "--output=flex","--style="+str(flex),"--cache="+str(cache if node_store=="postgres" else 0),"--number-processes="+str(threads)]
+                    flat_file=folder/"flat-nodes.bin"
+                    if node_store=="flat":
+                        # Static full-snapshot rebuilds do not depend on replication
+                        # middle tables; --drop retires only this staging location file.
+                        command+=["--flat-nodes="+str(flat_file),"--drop"]
+                    if node_store!="flat":command+=["--drop"]
+                    print("Starting osm2pgsql (direct three tables)",flush=True)
+                    subprocess.run(command+[str(staged)],check=True,timeout=remaining(deadline))
+                    if node_store=="flat" and flat_file.exists():
+                        raise RuntimeError("osm2pgsql did not retire temporary flat-node file as expected")
+                    phase("osm2pgsql")
+                    cur.execute("SELECT set_config('statement_timeout',%s,true)",(str(max(1,int(remaining(deadline)*1000))),))
+                    # osm2pgsql keeps its small properties table even with
+                    # --slim --drop. This is a new, unique managed staging
+                    # schema, never an externally supplied/classic database.
+                    # Full snapshots never use replication or the properties
+                    # table; retain source/version provenance in manifest.json.
+                    cur.execute(sql.SQL("DROP TABLE IF EXISTS {}.osm2pgsql_properties RESTRICT").format(sql.Identifier(schemas(g)[1])))
+                    print("Direct mode: no geometry copies or global derivation SQL; temporary import metadata retired",flush=True)
+                    phase("render_preparation")
                 remaining(deadline)
                 ensure_reader(cur,password)
-                cur.execute(sql.SQL("GRANT USAGE ON SCHEMA {} TO region_reader; GRANT SELECT ON ALL TABLES IN SCHEMA {} TO region_reader").format(sql.Identifier(schemas(g)[3]),sql.Identifier(schemas(g)[3])))
+                if profile=="osmium":
+                    roots,leaves=osmium_thematic.expected_tables()
+                    cur.execute(sql.SQL("GRANT USAGE ON SCHEMA {} TO region_reader").format(sql.Identifier(schemas(g)[3])))
+                    cur.execute(sql.SQL("GRANT SELECT ON {} TO region_reader").format(sql.SQL(",").join(
+                        osmium_thematic.qualified(schemas(g)[3],name) for name in sorted(roots|(leaves-{osmium_thematic.QUARANTINE})))))
+                else:
+                    cur.execute(sql.SQL("GRANT USAGE ON SCHEMA {} TO region_reader; GRANT SELECT ON ALL TABLES IN SCHEMA {} TO region_reader").format(sql.Identifier(schemas(g)[3]),sql.Identifier(schemas(g)[3])))
                 tables=("planet_osm_point","planet_osm_line","planet_osm_polygon")
                 probes=[sql.SQL("EXISTS (SELECT 1 FROM {}.{} LIMIT 1)").format(sql.Identifier(schemas(g)[3]),sql.Identifier(t)) for t in tables]
                 cur.execute(sql.SQL("SELECT {}").format(sql.SQL(" OR ").join(probes)))
@@ -634,11 +685,17 @@ def main():
                 managed_inventory=inventory(cur,g)
                 expected={(schemas(g)[3],name) for name in tables}
                 physical={(schema,name) for schema,name,kind in managed_inventory["relations"] if kind=="r"}
-                if physical!=expected:raise RuntimeError("Unexpected physical tables in direct staging generation")
+                if profile=="osmium":
+                    osmium_thematic.validate_inventory(cur,schemas(g)[3],managed_inventory)
+                elif physical!=expected:raise RuntimeError("Unexpected physical tables in direct staging generation")
                 phase("reader_and_validation")
                 state={"render_mode":"direct","stage_seconds":timings,"generation":g,"inputs":inputs,"snapshot":snapshot,"bbox":bbox,"selected_input_union_bbox":source_union,"resources":{"pbf_limit_bytes":max_pbf,"node_store":node_store,"flat_nodes_estimate_bytes":flat_estimate,"pg_required_estimate_bytes":pg_required,"pg_measured_free_bytes":pg_available,"job_timeout_secs":job_seconds},"bbox_basis":"explicit REGION_BBOX" if override is not None else "union of input selected extents","settings":settings,"terrain":terrain,"merge":merge_stats,"inventory":managed_inventory}
                 state["artifacts"]=artifact_records(folder,terrain,deadline)
-                write_json(folder/"manifest.json",state);flex.unlink()
+                if osmium_details is not None:
+                    osmium_details["style_routes"]=osmium_thematic.style_routes(json.loads((HERE/"config.json").read_text()))
+                    state["osmium"]=osmium_details
+                write_json(folder/"manifest.json",state)
+                if flex is not None:flex.unlink()
                 cur.execute("INSERT INTO region_control.active VALUES (true,%s,%s) ON CONFLICT(singleton) DO UPDATE SET magic=EXCLUDED.magic,manifest=EXCLUDED.manifest",(MAGIC,Json(state)))
                 cur.execute("DELETE FROM region_control.staged WHERE generation=%s",(g,))
                 conn.commit();active_committed=True
@@ -647,8 +704,8 @@ def main():
                 print("Ready generation",g,"mode","direct","bounds",bbox,"terrain",terrain.get("coverage_fraction"),"stage_seconds",json.dumps(timings),flush=True)
                 # Retire only old managed data. A stale renderer should be
                 # stopped before importing; launcher does so.
-                if old and not automatic:cleanup_generation(conn,old["generation"],old["inventory"])
-                elif old:print("AUTO: previous active generation preserved",old["generation"],flush=True)
+                if old and not automatic and old.get("settings",{}).get("import_profile","flex")==profile:cleanup_generation(conn,old["generation"],old["inventory"])
+                elif old:print("Previous active generation preserved",old["generation"],flush=True)
             except BaseException:
                 conn.rollback()
                 if not active_committed:

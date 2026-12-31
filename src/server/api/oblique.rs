@@ -118,8 +118,8 @@ fn flat_preview_style(style:&mut map_tile_render_gpu::engine::geometry::Style){
 fn disk_binding(app:&Shared)->Option<&disk_tile_cache::Binding>{app.disk_tiles.as_ref().or(app.oblique_disk_tiles.as_ref())}
 async fn cached(app:&Shared,key:&tile_cache::Key)->Option<Arc<Vec<u8>>>{
  if app.disk_write_only||disk_binding(app).is_some_and(|d|d.write_only()){return None}
- if let Some(hit)=app.cache.lock().unwrap().get_fresh(key){return Some(hit)}
- if let Some(disk)=disk_binding(app){if !disk.write_only(){let v=disk.lookup(key).await?;app.cache.lock().unwrap().put(key.clone(),v.clone());return Some(v)}}None
+ if let Some(disk)=disk_binding(app){return disk.lookup_l1(key,&app.cache).await.0}
+ app.cache.lock().unwrap().get_fresh(key)
 }
 fn building_hint(id:&str)->bool{id=="building"||id=="buildings"||id.starts_with("building-")||id.ends_with("-buildings")}
 type PreparedScenes=Vec<(Arc<map_tile_render_gpu::engine::geometry::Scene>,map_tile_render_gpu::engine::geometry::Style,bool,u32)>;
@@ -193,7 +193,8 @@ pub(super) async fn tile(State(app):State<Shared>,AxPath((z,x,y)):AxPath<(u8,u32
  let night=light==r::Lighting::Night;let cache_key=key(t,&ids,camera,night,p.fallback_height,render_stamp,policy.and_then(|v|v.stamp));
  let reduced_key=key(t,&ids,camera,night,p.fallback_height,reduced_stamp(render_stamp),policy.and_then(|v|v.stamp));
  let preview_key=key(t,&ids,camera,night,p.fallback_height,flat_preview_stamp(render_stamp),policy.and_then(|v|v.stamp));
- let current=||composite::final_source_stamp(&app,t,&ids).ok()==policy&&dem.as_ref().is_none_or(|d|d.unchanged())&&(!real_imagery||imagery.current());
+ let source_generation=app.source_cache.final_cache_generation();
+ let current=||app.source_cache.final_cache_generation()==source_generation&&composite::final_source_stamp(&app,t,&ids).ok()==policy&&dem.as_ref().is_none_or(|d|d.unchanged())&&(!real_imagery||imagery.current());
  if policy.is_some(){let hit=if geometry_relief_cm>0{cached(&app,&cache_key).await.map(|h|(h,"full"))}else{cached_with_detail(&app,&cache_key,&reduced_key).await};if let Some((hit,detail))=hit.filter(|_|current()){return Ok(reply(hit,true,start.elapsed(),&backend,sensor,terrain_kind,terrain_surface,terrain_grounding,real_imagery,z,aa_samples,None,Some(detail),requested_geometry_relief,None,&p.cloud_type));}
   if geometry_relief_cm==0&&dem.is_some()&&!real_imagery{if let Some(hit)=cached(&app,&preview_key).await.filter(|_|current()){return Ok(reply(hit,true,start.elapsed(),&backend,sensor,"flat-preview","none","no-measured-facets",false,z,aa_samples,None,Some("flat-vector-preview"),requested_geometry_relief,None,&p.cloud_type));}}
  }
@@ -202,6 +203,9 @@ pub(super) async fn tile(State(app):State<Shared>,AxPath((z,x,y)):AxPath<(u8,u32
  if policy.is_some(){let hit=if geometry_relief_cm>0{cached(&app,&cache_key).await.map(|h|(h,"full"))}else{cached_with_detail(&app,&cache_key,&reduced_key).await};if let Some((hit,detail))=hit.filter(|_|current()){return Ok(reply(hit,true,start.elapsed(),&backend,sensor,terrain_kind,terrain_surface,terrain_grounding,real_imagery,z,aa_samples,None,Some(detail),requested_geometry_relief,None,&p.cloud_type));}
   if geometry_relief_cm==0&&dem.is_some()&&!real_imagery{if let Some(hit)=cached(&app,&preview_key).await.filter(|_|current()){return Ok(reply(hit,true,start.elapsed(),&backend,sensor,"flat-preview","none","no-measured-facets",false,z,aa_samples,None,Some("flat-vector-preview"),requested_geometry_relief,None,&p.cloud_type));}}
  }
+ // Capture the disk invalidation ticket before terrain/source preparation.
+ // A cache clear during a cold render must not readmit older in-flight work.
+ let disk_ticket=disk_binding(&app).map(|d|d.generation());
  let permit=app.permits.clone().acquire_owned().await.map_err(|_|ApiError(StatusCode::SERVICE_UNAVAILABLE,"3D renderer stopped".into()))?;
  let managed=ids.iter().any(|&i|app.layers[i].dsn.is_some()&&tegola_live::required(&app,&app.layers[i]));
  // The ordinary frozen Tegola generation may have exact-XYZ-only schedules;
@@ -223,7 +227,7 @@ pub(super) async fn tile(State(app):State<Shared>,AxPath((z,x,y)):AxPath<(u8,u32
  let (mut scenes,flat_clipped)=prepare_scenes(&app,view,pad,&ids,true,flat_preview).await?;
  if flat_preview{for (_,style,hint,_) in &mut scenes{flat_preview_style(style);*hint=false;}}
  let (terrain_kind,terrain_surface,terrain_grounding)=if flat_preview{("flat-preview","none","no-measured-facets")}else{(terrain_kind,terrain_surface,terrain_grounding)};
- let disk_ticket=disk_binding(&app).map(|d|d.generation());let fallback=p.fallback_height;let roof_imagery=p.imagery_roofs;let ray_relief=p.ray_relief;let worker_backend=backend.clone();
+ let fallback=p.fallback_height;let roof_imagery=p.imagery_roofs;let ray_relief=p.ray_relief;let worker_backend=backend.clone();
  let (outputs,actual_samples,detail_profile,relief_report)=tokio::task::spawn_blocking(move||->anyhow::Result<_>{
     let _permit=permit;
     let build_mesh=|reduced:bool|->anyhow::Result<_>{
@@ -287,7 +291,7 @@ pub(super) async fn tile(State(app):State<Shared>,AxPath((z,x,y)):AxPath<(u8,u32
  let result=outputs.iter().find(|(child,_)|*child==t).map(|(_,png)|png.clone()).ok_or_else(||work_limit("missing 3D tile crop"))?;
  if policy.is_some()&&current(){for(child,png) in outputs{
     let stamp=match detail_profile{"reduced-decoration"=>reduced_stamp(render_stamp),"flat-vector-preview"=>flat_preview_stamp(render_stamp),_=>render_stamp};let k=key(child,&ids,camera,night,fallback,stamp,policy.and_then(|p|p.stamp));
-    app.cache.lock().unwrap().put(k.clone(),png.clone());if let (Some(d),Some(ticket))=(disk_binding(&app),disk_ticket){d.store_with_age(&k,ticket,png,None).await;}
+    if let Some(d)=disk_binding(&app){if let Some(ticket)=disk_ticket{d.store_l1_with_age_diagnostic(&k,ticket,png,None,&app.cache).await;}}else{app.cache.lock().unwrap().put(k,png);}
  }}
  Ok(reply(result,false,start.elapsed(),&backend,sensor,terrain_kind,terrain_surface,terrain_grounding,real_imagery,z,aa_samples,Some(actual_samples),Some(detail_profile),requested_geometry_relief,Some(relief_report),&p.cloud_type))
 }

@@ -29,7 +29,7 @@ def obj(base,path,method="GET",body=None):
     return json.loads(call(base,path,method,body)[1])
 
 @contextlib.contextmanager
-def renderer(root,mode="read-write",epoch="source-v1"):
+def renderer(root,mode="read-write",epoch="source-v1",l1="1"):
     port=free_port()
     base=f"http://127.0.0.1:{port}"
     env={k:v for k,v in os.environ.items() if not k.startswith("MAP_")}
@@ -37,7 +37,7 @@ def renderer(root,mode="read-write",epoch="source-v1"):
         MAP_BIND=f"127.0.0.1:{port}",MAP_CONFIG=str(root/"config.json"),
         MAP_RENDERER="cpu",MAP_AI_ENABLE="0",MAP_PROJECTS_DIR=str(root/"projects"),
         MAP_PATTERNS_DIR=str(root/"patterns"),MAP_WEB_DIST=str(ROOT/"web/dist"),
-        MAP_DISK_TILE_CACHE_MODE=mode,MAP_DISK_TILE_CACHE_EPOCH=epoch,
+        MAP_DISK_TILE_CACHE_MODE=mode,MAP_DISK_TILE_CACHE_EPOCH=epoch,MAP_DISK_TILE_CACHE_L1=l1,
         MAP_DISK_TILE_CACHE_DIR=str(root/"projects"/".tile-cache-v1"),
         MAP_DISK_TILE_CACHE_MAX_MIB="16",MAP_DISK_TILE_CACHE_TTL_SECS="180",
         MAP_DISK_BAD_DSN=f"host=127.0.0.1 port={free_port()} dbname=missing user=reader connect_timeout=1")
@@ -93,6 +93,7 @@ with tempfile.TemporaryDirectory() as d:
         assert warps()==1
         warm,ms_warm=timed(b,tile("cache-a"),"HIT")
         assert warm==cold and warps()==1
+        assert stats(b,"cache-a")["l1_enabled"] and stats(b,"cache-a")["l1_hits"]>=1
         assert stats(b,"cache-a")["project_entries"]==1
         timed(b,tile("cache-b"),"MISS")
         assert warps()==2,"distinct projects must not share entries"
@@ -133,6 +134,9 @@ with tempfile.TemporaryDirectory() as d:
     with renderer(root) as b:
         actual,ms_restart=timed(b,tile("cache-a"),"HIT")
         assert actual==cold and warps()==n,"restart must avoid native GDAL"
+        assert stats(b,"cache-a")["l1_promotions"]>=1
+        assert stats(b,"cache-a")["l1_hits"]==0,"first read after restart must load disk, not RAM"
+        assert timed(b,tile("cache-a"),"HIT")[0]==actual and stats(b,"cache-a")["l1_hits"]>=1
         timed(b,tile("cache-b"),"HIT");assert warps()==n
         result=obj(b,project("cache-a")+"/cache/clear","POST",{})
         assert result=={"removed":1,"failed":0,"complete":True},result
@@ -148,11 +152,16 @@ with tempfile.TemporaryDirectory() as d:
             assert stats(b,"cache-a")["project_entries"]==0
     n=warps()
     with renderer(root,"write") as b:
-        assert stats(b,"cache-a")["mode"]=="write"
+        assert stats(b,"cache-a")["mode"]=="write" and not stats(b,"cache-a")["l1_enabled"]
         timed(b,tile("cache-a"),"MISS");timed(b,tile("cache-a"),"MISS")
         assert warps()==n+2,"write-only must bypass RAM and disk reads, including raster source"
     n=warps()
     with renderer(root,"read-write","source-v2") as b:
         timed(b,tile("cache-a"),"MISS")
         assert warps()==n+1,"operator source epoch must rotate namespace"
+    n=warps()
+    with renderer(root,"read-write","source-v2",l1="0") as b:
+        assert not stats(b,"cache-a")["l1_enabled"]
+        assert timed(b,tile("cache-a"),"HIT")[0]==timed(b,tile("cache-a"),"HIT")[0]
+        assert stats(b,"cache-a")["l1_hits"]==0 and stats(b,"cache-a")["l1_promotions"]==0 and warps()==n
     print(f"DISK TILE CACHE PASS: actual cold {ms_cold}ms, warm {ms_warm}ms, restart {ms_restart}ms; bytes exact; GDAL avoided; partial/strict, revision clear, project isolation, live write-only and epoch")

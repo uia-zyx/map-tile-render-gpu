@@ -107,6 +107,13 @@ def http(base,storage,revision,output):
         if storage!="postgis":
             assert layers[id].get("source_access")=="direct-uncached",(id,"unexpected source access")
             assert layers[id].get("source_revision")==revision,(id,"unexpected source revision")
+    if storage!="postgis":
+        assert not health["disk_tile_cache"]["enabled"] and not health["oblique_disk_tile_cache"]["enabled"],health
+        # Native source-store requests must remain direct and uncached even
+        # when the ordinary example enables persistent completed-PNG cache.
+        comp=f"/composite/{Z}/{X}/{Y}.png?layers=buildings,minor-roads,water&renderer=cpu"
+        first,h1=get(base,comp);second,h2=get(base,comp)
+        assert h1.get("x-map-cache")==h2.get("x-map-cache")=="MISS" and first==second
     output.mkdir(parents=True,exist_ok=True)
     raw,headers=get(base,f"/tiles/buildings/{Z}/{X}/{Y}.png?renderer=cpu")
     assert headers.get_content_type()=="image/png"
@@ -122,6 +129,9 @@ def http(base,storage,revision,output):
     assert headers.get_content_type()=="image/png" and headers["x-map-3d-backend"]=="cpu-reference"
     im=Image.open(io.BytesIO(raw)).convert("RGBA");assert im.size==(256,256)
     assert len(set(im.getdata()))>4,"nonblank rendered 3D geometry required"
+    if storage!="postgis":
+        again,h2=get(base,f"/tiles3d/{Z}/{X}/{Y}.png?"+params)
+        assert headers.get("x-map-3d-cache")==h2.get("x-map-3d-cache")=="rendered" and again==raw
     (output/"scene.png").write_bytes(raw)
     # Live GLB is independent of 3D PNG painter and must contain geometry, not only a JSON header.
     prefix=f"/scene3d/{Z}/{X}/{Y}/"

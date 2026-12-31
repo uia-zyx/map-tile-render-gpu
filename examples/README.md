@@ -2,9 +2,11 @@
 
 > Отдельный пример экспериментальных 3D PNG-тайлов и синтетических спутниковых эффектов на реальных данных Monaco: [scene3d](scene3d/README.md). Он запускается независимо и не требует PostGIS/Tegola.
 
-Пример имеет два независимых Compose: `import/compose.yml` (PostgreSQL/PostGIS + osm2pgsql) и `compose.yml` (тот же PostGIS + Rust renderer). Геоданные не привязаны к конкретному городу. Выберите свой **текущий полный OSM PBF** (не дифф .osc, не история, не векторный тайл MVT).
+Пример имеет два независимых Compose: `import/compose.yml` (PostgreSQL/PostGIS + osm2pgsql или опционально Osmium) и `compose.yml` (тот же PostGIS + Rust renderer). Геоданные не привязаны к конкретному городу. Выберите свой **текущий полный OSM PBF** (не дифф .osc, не история, не векторный тайл MVT).
 
 > Экспериментальный выбор хранилища исходных данных: PostGIS (по умолчанию), [ClickHouse и пространственный GeoParquet + DuckDB](import/storage/README.md). Альтернативы используют отдельное поколение и Compose-профили; существующие проекты не перезаписываются.
+
+> **Отдельный профиль импорта [Osmium Tool → тематические физические таблицы PostGIS](import/OSMIUM.md).** Выбирается через OSM_IMPORT_PROFILE=osmium и явный импорт; Flex остаётся по умолчанию. Неполные relations и отличия парсеров отображаются в отчёте, исходный PBF сохраняется.
 
 ## Быстрый запуск
 
@@ -570,3 +572,41 @@ WGS84 GeoTIFF, который преобразуется GDAL в обзор 4096
 оператор может задать `MAP_ONLINE_DATA_RESERVE_MIB` в окружении renderer
 (128–65536). Извлечение и преобразование растров также учитывает временные
 файлы GDAL. Незавершённые загрузки не публикуются.
+
+### Completed PNG hot RAM tier
+
+The existing bounded renderer memory cache retains validated complete disk PNG
+entries for a short hot residency (30 seconds by default, never beyond the
+original disk/source expiry). Disk-backed keys include the exact project scope,
+source/render key and disk generation; explicit clear or invalidation rotates
+the generation. Limits remain 128 entries/16 MiB per project and 64 MiB total
+across projects; active responses are not counted as resident entries. Disable
+hot promotion with `MAP_DISK_TILE_CACHE_L1=0`; write-only and cache-off/direct SQL
+policies remain unchanged. Direct GeoParquet/ClickHouse source dependencies also bypass the complete-PNG cache, so no native source revision can be implicitly reused by hot RAM. Disk is still the authoritative persistence layer.
+The hot tier contains immutable validated copies: manual changes to managed disk
+files are not observed until residency expires (use the project's clear action
+instead). The tier does not add a second vector cache.
+
+Measured locally with the same already-rendered 323,391-byte PNG, release
+cache code, 150 alternating warm exact-match reads: validated disk lookup
+p50 0.329 ms / p95 1.745 ms; hot RAM lookup p50 0.000671 ms / p95
+0.003405 ms. This isolates cache lookup (not HTTP, style, Tegola, SQL,
+rendering or PNG response transfer). A separate real local HTTP comparison
+using the same linked native dev binary and actual GDAL-generated 262,488-byte
+PNG measured 160 warm requests per mode, in disk/RAM/RAM/disk order: disk
+p50 108.58 ms / p95 680.20 ms, hot RAM p50 23.93 ms / p95 129.77 ms.
+All 320 response payloads were byte-identical. The shared test host was
+heavily loaded and the binary unoptimized, so these are measured warm HTTP
+results on that fixture, not a production-hardware guarantee or a cold render,
+SQL or Tegola speedup. Reproduce from a built native binary:
+`python tests/disk_tile_cache_l1_bench.py <path-to-native-binary>` (GDAL CLI required).
+The actual native disk lifecycle and durable PNG HTTP smoke also verified
+restart, write-only, disabled mode, project/source/revision fencing and a
+gated GDAL render overlapping a cache clear: the obsolete job could not
+readmit PNG bytes and the next request was a MISS. On the existing real
+Monaco GeoParquet and ClickHouse fixtures, both root and project-scoped
+composites remained MISS on consecutive identical requests and 3D tiles
+remained rendered (no completed-PNG cache binding); both stores emitted
+identical 2D and 3D payloads. The optional Monaco probe is
+`tests/native_source_cache_bypass_smoke.py` with a fixture-only read-only
+source config and the ordinary source worker environment.

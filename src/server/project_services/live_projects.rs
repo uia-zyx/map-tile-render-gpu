@@ -1103,6 +1103,7 @@ async fn scoped_disk_cache_clear(State(s):State<Service>,AxPath(k):AxPath<String
     let app=s.get(&k).await?;
     let binding=app.disk_tiles.as_ref().ok_or_else(||ApiError(StatusCode::CONFLICT,"persistent project cache unavailable".into()))?;
     let (removed,failed)=binding.clear().await.ok_or_else(||fail(anyhow::anyhow!("persistent cache clear failed")))?;
+    binding.clear_l1(&app.cache);
     Ok(no_store(Json(json!({"removed":removed,"failed":failed,"complete":failed==0})).into_response()))
 }
 async fn scoped_layers(

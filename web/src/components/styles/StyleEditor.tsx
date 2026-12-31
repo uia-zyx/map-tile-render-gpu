@@ -1,11 +1,10 @@
 import type {ReactNode} from "react";
-import {Scene3DOptions} from "./Scene3DOptions";
 import {StudioButton,StudioCheck,StudioRange} from "../layout/StudioGlassControls";
 import type {ToolHelpId} from "../../domain/ui/toolHelp";
 import {FeatureFilterOptions} from './FeatureFilterOptions';
 import {FieldFormatEditor} from './StyleExpressionOptions';
 import {useTranslation} from '../../i18n';
-import {useEffect,useLayoutEffect,useRef,useState,useReducer} from 'react';
+import {lazy,Suspense,useEffect,useLayoutEffect,useRef,useState,useReducer} from 'react';
 import {Palette,RotateCcw,Check,Save,Type,MapPin,MoveHorizontal,Square,SlidersHorizontal,Undo2,Redo2} from 'lucide-react';
 import type {LabelStyle,Layer,Rgba,Style,Template,MaskSource,SpatialMask,ProjectPalette} from '../../domain/types';
 import {availableFonts,DEFAULT_FONT,fontKey,normalizeFont,clamp,hex,normalizeStyle,validLabelFields,rgba} from '../../domain';
@@ -25,7 +24,9 @@ import {PaletteSwatches} from './ProjectStyleLibrary';
 import {hasExpressions,validExpressionStyle} from '../../domain/style/styleExpressionDomain';
 import {FontCatalogDialog,fontDisplayName} from './FontCatalogDialog';
 import {styleDraftReducer,styleHistory} from '../../domain/style/styleDraftHistory';
-import {StyleTemplateGallery} from './StyleTemplateGallery';
+// These heavy editors mount only when their existing UI entry points open.
+const Scene3DOptions=lazy(()=>import('./Scene3DOptions').then(m=>({default:m.Scene3DOptions})));
+const StyleTemplateGallery=lazy(()=>import('./StyleTemplateGallery').then(m=>({default:m.StyleTemplateGallery})));
 type Props={scene3dSupport?:boolean;templateRequest?:number;onTemplateRequestHandled?:()=>void;rasterProperties?:boolean;sharedEditing?:boolean;palettes?:ProjectPalette[];expressionSupport?:boolean;symbolPassSupport?:boolean;polygonFillSupport?:boolean;spatialMaskSupport?:boolean;layers?:Layer[];lineOptionsSupport?:boolean;lineGradeSupport?:boolean;pointOutlineSupport?:boolean;featureFillSupport?:boolean;layer:Layer;zoom:number;onApply:(s:Style|null)=>void;onDirty?:(dirty:boolean)=>void;templates:Template[];projectTemplates?:Template[];onSaveTemplate:(t:Template)=>boolean;onDeleteTemplate:(name:string)=>boolean;onImportTemplates:(t:Template[])=>boolean;labelSupport:boolean;curvedLabelSupport?:boolean;dashSupport:boolean;casingSupport:boolean;symbolSupport:boolean;hatchSupport:boolean;patternSupport?:boolean;pointAssetSupport?:boolean;civilSymbolSupport?:boolean;patternPrefix?:string;labelFonts?:unknown};
 const countKey=(count:number,language:string,one:string,few:string,many:string)=>{const rule=new Intl.PluralRules(language).select(count);return rule==='one'?one:rule==='few'?few:many;};
 const labelDefault:LabelStyle={field:'name',size:14,color:[.12,.16,.19,1],halo:[1,1,1,1],halo_width:1.5,placement:'auto',suffix:'',repeat_distance:256,min_zoom:0,max_zoom:22};
@@ -78,9 +79,9 @@ export function StyleEditor(p:Props){
  return <div className="style-editor" onKeyDown={e=>{if(e.target instanceof HTMLElement&&['INPUT','TEXTAREA','SELECT'].includes(e.target.tagName)||!(e.ctrlKey||e.metaKey)||e.altKey)return;if(e.key.toLowerCase()==='z'||e.key.toLowerCase()==='y'){e.preventDefault();setMessage('');dispatchDraft({kind:e.shiftKey||e.key.toLowerCase()==='y'?'redo':'undo'});}}}>
   <div className="section-title style-history-toolbar"><Palette size={17}/>{" "+t("Оформление геометрии")+" "}{dirty&&<span className="tag pending">{t("Черновик")}</span>}<div className="style-history-buttons"><StudioButton type="button" className="icon-btn" disabled={!history.past.length} aria-label={t("Отменить правку стиля")} title={t("Отменить правку стиля")} onClick={()=>{setMessage('');dispatchDraft({kind:'undo'});}}><Undo2 size={15}/></StudioButton><StudioButton type="button" className="icon-btn" disabled={!history.future.length} aria-label={t("Повторить правку стиля")} title={t("Повторить правку стиля")} onClick={()=>{setMessage('');dispatchDraft({kind:'redo'});}}><Redo2 size={15}/></StudioButton></div></div>
   <div className="style-quick-actions"><StudioButton type="button" className="secondary wide" data-tool-help="template" onClick={()=>setTemplateGalleryOpen(true)}><Save size={16}/> {t("Галерея шаблонов")}</StudioButton>
-  {templateGalleryOpen&&<StyleTemplateGallery draft={draft} geometryType={p.layer.geometry_type} templates={p.templates} projectTemplates={p.projectTemplates} capabilities={{symbol:p.symbolSupport,dash:p.dashSupport,casing:p.casingSupport,hatch:p.hatchSupport}} validate={clean} onSave={p.onSaveTemplate} onImport={p.onImportTemplates} onDelete={p.onDeleteTemplate} onChoose={replaceDraft} onClose={()=>setTemplateGalleryOpen(false)}/>}
+  {templateGalleryOpen&&<Suspense fallback={<small role="status" className="muted">{t('Загрузка…')}</small>}><StyleTemplateGallery draft={draft} geometryType={p.layer.geometry_type} templates={p.templates} projectTemplates={p.projectTemplates} capabilities={{symbol:p.symbolSupport,dash:p.dashSupport,casing:p.casingSupport,hatch:p.hatchSupport}} validate={clean} onSave={p.onSaveTemplate} onImport={p.onImportTemplates} onDelete={p.onDeleteTemplate} onChoose={replaceDraft} onClose={()=>setTemplateGalleryOpen(false)}/></Suspense>}
   <FeatureFilterOptions style={draft} layer={p.layer} prefix={p.patternPrefix} onChange={edit}/></div>
-  {p.scene3dSupport&&<Scene3DOptions style={draft} onChange={edit} geometryType={p.layer.geometry_type}/>}
+  {p.scene3dSupport&&<Suspense fallback={<small role="status" className="muted">{t('Загрузка…')}</small>}><Scene3DOptions style={draft} onChange={edit} geometryType={p.layer.geometry_type}/></Suspense>}
   <SharedSceneStyle compact={!!p.scene3dSupport} label={t('Общий стиль 2D и подписи')}>
   {!symbolPassActive&&!polygonFillActive&&!!p.palettes?.length&&<PaletteSwatches palettes={p.palettes} style={draft} onChange={edit} point={point} line={line} polygon={polygon}/>}
   {(symbolPassActive||p.symbolPassSupport&&eligiblePass)&&<SymbolPassOptions style={draft} layer={p.layer} prefix={p.patternPrefix} polygon={polygon} eligible={eligiblePass&&!!p.symbolPassSupport} palettes={p.palettes} onChange={edit}/>}

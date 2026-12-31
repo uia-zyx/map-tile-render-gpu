@@ -1,7 +1,7 @@
 //! Opt-in persistent complete composite PNG cache. A private, marked
 //! directory is owned by one renderer process; no arbitrary path cleanup.
 //! Age is insertion time or oldest reused query result (not most recent read).
-use super::{tile_cache::Key, App};
+use super::{tile_cache::{Key,TilePngCache}, App};
 use anyhow::{anyhow, ensure, Context, Result};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -97,7 +97,7 @@ struct Index {
 
 pub(super) struct DiskCache {
     root:PathBuf, _lock:File, namespace:String, mode:Mode, quota:u64, reserve:Option<u64>, ttl:Duration,
-    index:Mutex<Index>, io:Arc<tokio::sync::Semaphore>, generation:AtomicU64, degraded:AtomicBool, flights:Mutex<HashMap<String,Weak<tokio::sync::Mutex<()>>>>,
+    index:Mutex<Index>, io:Arc<tokio::sync::Semaphore>, generation:AtomicU64, degraded:AtomicBool, l1_enabled:bool, l1_hits:AtomicU64, l1_promotions:AtomicU64, flights:Mutex<HashMap<String,Weak<tokio::sync::Mutex<()>>>>,
 }
 #[derive(Clone)]
 pub(super) struct Binding {
@@ -113,6 +113,9 @@ impl DiskCache {
             _=>return Err(anyhow!("MAP_DISK_TILE_CACHE_MODE must be off, write or read-write")),
         };
         if public { return Ok(None); }
+        let l1_enabled=match std::env::var("MAP_DISK_TILE_CACHE_L1").unwrap_or_else(|_|"1".into()).as_str(){
+            "1"=>true,"0"=>false,_=>return Err(anyhow!("MAP_DISK_TILE_CACHE_L1 must be 0 or 1")),
+        };
         let epoch=std::env::var("MAP_DISK_TILE_CACHE_EPOCH").unwrap_or_default();
         ensure!(!epoch.is_empty() && epoch.len()<=128 && !epoch.chars().any(char::is_control),
             "enabled disk tile cache requires MAP_DISK_TILE_CACHE_EPOCH (1..128 characters)");
@@ -138,7 +141,7 @@ impl DiskCache {
             Self::open_policy(path, hex(&identity.finalize()), mode, quota, ttl,reserve)
         })();
         match result {
-            Ok(cache)=>Ok(Some(Arc::new(cache))),
+            Ok(mut cache)=>{cache.l1_enabled=l1_enabled;Ok(Some(Arc::new(cache)))},
             Err(_)=> {
                 tracing::warn!(target: "map_tile_render_gpu::disk_tile_cache", "persistent tile cache unavailable; online rendering retained");
                 Ok(None)
@@ -200,7 +203,7 @@ impl DiskCache {
             if quota==u64::MAX{Self::scope_insert(&mut state,name,meta.len());}
             else{state.entries.insert(name.to_owned(),Entry{size:meta.len(),at});}
         }
-        let cache=Self{root,_lock:lock,namespace,mode,quota,reserve,ttl,index:Mutex::new(state),io:Arc::new(tokio::sync::Semaphore::new(4)),generation:AtomicU64::new(0),degraded:AtomicBool::new(false),flights:Mutex::new(HashMap::new())};
+        let cache=Self{root,_lock:lock,namespace,mode,quota,reserve,ttl,index:Mutex::new(state),io:Arc::new(tokio::sync::Semaphore::new(4)),generation:AtomicU64::new(0),degraded:AtomicBool::new(false),l1_enabled:true,l1_hits:AtomicU64::new(0),l1_promotions:AtomicU64::new(0),flights:Mutex::new(HashMap::new())};
         {
             let mut i=cache.index.lock().unwrap();
             while i.bytes>quota || i.entries.len()>MAX_ENTRIES {
@@ -295,15 +298,18 @@ impl DiskCache {
         let oldest=i.entries.iter().min_by_key(|(_,e)|e.at).map(|(n,_)|n.clone());
         oldest.is_some_and(|n|self.delete(i,&n))
     }
-    fn get(&self, name:&str)->(Option<Arc<Vec<u8>>>,&'static str) {
+    fn get(&self,name:&str)->(Option<Arc<Vec<u8>>>,&'static str){
+        let (data,reason,_)=self.get_timed(name);(data,reason)
+    }
+    fn get_timed(&self, name:&str)->(Option<Arc<Vec<u8>>>,&'static str,Option<(SystemTime,u64)>) {
         let (entry,generation)={
-            let Ok(mut i)=self.index.lock() else{return (None,"lock_error")};
-            if self.degraded.load(Ordering::Relaxed){return (None,"degraded");}
-            let Some(entry)=self.entry(&i,name) else {i.misses+=1; return (None,"missing")};
+            let Ok(mut i)=self.index.lock() else{return (None,"lock_error",None)};
+            if self.degraded.load(Ordering::Relaxed){return (None,"degraded",None);}
+            let Some(entry)=self.entry(&i,name) else {i.misses+=1; return (None,"missing",None)};
             if entry.size<HEADER_BYTES+8||entry.size>MAX_FILE||!fresh(entry.at,self.ttl) {
-                self.delete(&mut i,name); i.misses+=1; return (None,"expired");
+                self.delete(&mut i,name); i.misses+=1; return (None,"expired",None);
             }
-            (entry,self.generation.load(Ordering::Relaxed))
+            (entry,self.generation.load(Ordering::Acquire))
         };
         // Bounded blocking workers read different files concurrently;
         // never serialize all disk reads/checksums under the index mutex.
@@ -321,41 +327,41 @@ impl DiskCache {
             ensure!(&bytes[..HEADER_BYTES as usize]==&check.finalize()[..],"cache checksum mismatch");
             Ok(payload.to_vec())
         })();
-        let Ok(mut i)=self.index.lock()else{return (None,"lock_error")};
-        if generation!=self.generation.load(Ordering::Relaxed)||self.degraded.load(Ordering::Relaxed){
-            i.misses+=1;return (None,"generation_changed");
+        let Ok(mut i)=self.index.lock()else{return (None,"lock_error",None)};
+        if generation!=self.generation.load(Ordering::Acquire)||self.degraded.load(Ordering::Relaxed){
+            i.misses+=1;return (None,"generation_changed",None);
         }
         // If another worker replaced the file during the read, do not
         // remove that new copy or serve an expired/old read.
         if self.entry(&i,name).is_none_or(|current|current.at!=entry.at||current.size!=entry.size){
-            i.misses+=1;return (None,"entry_changed");
+            i.misses+=1;return (None,"entry_changed",None);
         }
-        if !fresh(entry.at,self.ttl){self.delete(&mut i,name);i.misses+=1;return (None,"expired");}
+        if !fresh(entry.at,self.ttl){self.delete(&mut i,name);i.misses+=1;return (None,"expired",None);}
         match result {
-            Ok(data)=>{i.hits+=1; (Some(Arc::new(data)),"hit")},
-            Err(_)=>{i.errors+=1; self.delete(&mut i,name); i.misses+=1; (None,"invalid_or_unreadable")}
+            Ok(data)=>{i.hits+=1; (Some(Arc::new(data)),"hit",Some((entry.at,generation)))},
+            Err(_)=>{i.errors+=1; self.delete(&mut i,name); i.misses+=1; (None,"invalid_or_unreadable",None)}
         }
     }
-    fn put(&self,name:&str,generation:u64,bytes:&[u8],oldest:Option<Instant>)->&'static str {
-        let Ok(mut i)=self.index.lock() else {return "lock_error";};
+    fn put(&self,name:&str,generation:u64,bytes:&[u8],oldest:Option<Instant>)->(&'static str,Option<SystemTime>) {
+        let Ok(mut i)=self.index.lock() else {return ("lock_error",None);};
         let size=bytes.len() as u64 + HEADER_BYTES;
-        if generation!=self.generation.load(Ordering::Relaxed){return "generation_changed";}
-        if size>MAX_FILE || size>self.quota{return "entry_too_large";}
-        if !bytes.starts_with(PNG_MAGIC){return "invalid_png";}
+        if generation!=self.generation.load(Ordering::Acquire){return ("generation_changed",None);}
+        if size>MAX_FILE || size>self.quota{return ("entry_too_large",None);}
+        if !bytes.starts_with(PNG_MAGIC){return ("invalid_png",None);}
         // The reused SQL result may already be too old for disk admission.
         // Never extend a stale image lifetime by storing it as newly rendered.
         let at=if let Some(oldest)=oldest{
-            let age=oldest.elapsed();if age>=self.ttl{return "expired";}
-            let Some(at)=SystemTime::now().checked_sub(age)else{return "clock_error";};Some(at)
+            let age=oldest.elapsed();if age>=self.ttl{return ("expired",None);}
+            let Some(at)=SystemTime::now().checked_sub(age)else{return ("clock_error",None);};Some(at)
         }else{None};
         if self.reserve.is_some_and(|reserve|!free_space_allows(available_bytes(&self.root),reserve,size)){
-            i.space_skips+=1;return "disk_space_reserve";
+            i.space_skips+=1;return ("disk_space_reserve",None);
         }
-        if !self.delete(&mut i,name){return "delete_error";}
+        if !self.delete(&mut i,name){return ("delete_error",None);}
         // Finite mode retains the old bounded eviction policy. Unlimited
         // mode stores directly on disk, without a per-tile RAM index or cap.
         while !self.unlimited()&&(i.entries.len()>=MAX_ENTRIES || i.bytes>self.quota-size) {
-            if !self.evict(&mut i){return "disk_quota";}
+            if !self.evict(&mut i){return ("disk_quota",None);}
         }
         let mut failure="io_error";
         let result=(||->Result<Entry>{
@@ -377,11 +383,11 @@ impl DiskCache {
             Ok(Entry{size,at})
         })();
         match result {
-            Ok(entry)=>{i.bytes=i.bytes.saturating_add(size);i.count+=1;
+            Ok(entry)=>{let stored_at=entry.at;i.bytes=i.bytes.saturating_add(size);i.count+=1;
                 if self.unlimited(){Self::scope_insert(&mut i,name,size);}
                 else{i.entries.insert(name.to_owned(),entry);}
-                i.writes+=1;"stored"},
-            Err(_)=>{i.errors+=1;failure},
+                i.writes+=1;("stored",Some(stored_at))},
+            Err(_)=>{i.errors+=1;(failure,None)},
         }
     }
 }
@@ -400,8 +406,45 @@ impl Binding {
     pub(super) fn diagnostic_scope(&self)->u64{super::observability::opaque_cache_key(&self.scope.as_str())}
     pub(super) fn ttl(&self)->Duration{self.cache.ttl}
     pub(super) fn write_only(&self)->bool { self.cache.mode==Mode::Write }
+    fn l1_usable(&self)->bool{self.cache.l1_enabled&&!self.write_only()&&!self.cache.degraded.load(Ordering::Relaxed)}
+    fn l1_key(&self,key:&Key,generation:u64)->Key{Key::DiskResident{scope:self.scope.clone(),generation,key:Box::new(key.clone())}}
+    fn promote_l1(&self,ram:&Mutex<TilePngCache>,key:&Key,bytes:Arc<Vec<u8>>,at:SystemTime,generation:u64){
+        if !self.l1_usable()||self.generation()!=generation{return}
+        // Take monotonic time first, then compute wall-clock age: the small
+        // conversion delay makes this conservative, never extends expiry.
+        let now=Instant::now();let Some(age)=at.elapsed().ok()else{return};
+        let Some(original)=now.checked_sub(age)else{return};
+        if let Ok(mut l1)=ram.lock(){
+            if self.generation()==generation&&self.l1_usable()&&l1.put_resident_at(self.l1_key(key,generation),bytes,original,self.ttl())=="stored"{
+                self.cache.l1_promotions.fetch_add(1,Ordering::Relaxed);
+            }
+        }
+    }
+    /// RAM hit needs no filesystem I/O. It is already a validated/admitted
+    /// immutable PNG for this exact source/quality key and disk generation;
+    /// its own LRU residency and original source deadline remain bounded.
+    pub(super) async fn lookup_l1(&self,key:&Key,ram:&Mutex<TilePngCache>)->(Option<Arc<Vec<u8>>>,&'static str){
+        if !self.l1_usable(){return self.lookup_diagnostic(key).await}
+        let generation=self.generation();let resident=self.l1_key(key,generation);
+        let hit=ram.lock().ok().and_then(|mut c|c.get_fresh(&resident));
+        if let Some(data)=hit{if self.generation()==generation&&self.l1_usable(){
+            self.cache.l1_hits.fetch_add(1,Ordering::Relaxed);return (Some(data),"ram_disk_hit");
+        }}
+        let name=self.name(key);let cache=self.cache.clone();
+        let Ok(Ok(permit))=tokio::time::timeout(Duration::from_millis(250),cache.io.clone().acquire_owned()).await else{return (None,"io_busy")};
+        let (data,reason,meta)=tokio::task::spawn_blocking(move||{let _permit=permit;cache.get_timed(&name)}).await.unwrap_or((None,"worker_error",None));
+        if let (Some(bytes),Some((at,generation)))=(data.as_ref(),meta){self.promote_l1(ram,key,bytes.clone(),at,generation);}
+        (data,reason)
+    }
+    pub(super) fn clear_l1(&self,ram:&Mutex<TilePngCache>){
+        if let Ok(mut c)=ram.lock(){c.remove_where(|k|matches!(k,Key::DiskResident{scope,..}if scope==&self.scope));}
+    }
+    pub(super) async fn forget_l1(&self,key:&Key,ram:&Mutex<TilePngCache>){
+        self.forget(key).await;
+        if let Ok(mut c)=ram.lock(){c.remove_where(|k|matches!(k,Key::DiskResident{scope,key:inner,..}if scope==&self.scope&&inner.as_ref()==key));}
+    }
     pub(super) fn generation(&self)->u64 {
-        self.cache.generation.load(Ordering::Relaxed)
+        self.cache.generation.load(Ordering::Acquire)
     }
     pub(super) async fn lookup(&self,key:&Key)->Option<Arc<Vec<u8>>> {
         self.lookup_diagnostic(key).await.0
@@ -427,14 +470,24 @@ impl Binding {
         let _=self.store_with_age_diagnostic(key,ticket,bytes,oldest).await;
     }
     pub(super) async fn store_with_age_diagnostic(&self,key:&Key,ticket:u64,bytes:Arc<Vec<u8>>,oldest:Option<Instant>)->&'static str {
+        self.store_timed(key,ticket,bytes,oldest).await.0
+    }
+    async fn store_timed(&self,key:&Key,ticket:u64,bytes:Arc<Vec<u8>>,oldest:Option<Instant>)->(&'static str,Option<SystemTime>){
         let name=self.name(key);let cache=self.cache.clone();
-        let Ok(Ok(permit))=tokio::time::timeout(Duration::from_millis(250),cache.io.clone().acquire_owned()).await else{return "io_busy"};
-        tokio::task::spawn_blocking(move||{let _permit=permit;cache.put(&name,ticket,&bytes,oldest)}).await.unwrap_or("worker_error")
+        let Ok(Ok(permit))=tokio::time::timeout(Duration::from_millis(250),cache.io.clone().acquire_owned()).await else{return ("io_busy",None)};
+        tokio::task::spawn_blocking(move||{let _permit=permit;cache.put(&name,ticket,&bytes,oldest)}).await.unwrap_or(("worker_error",None))
+    }
+    pub(super) async fn store_l1_with_age_diagnostic(&self,key:&Key,ticket:u64,bytes:Arc<Vec<u8>>,oldest:Option<Instant>,ram:&Mutex<TilePngCache>)->&'static str{
+        // A failed replacement must not leave the old resident for this key.
+        if let Ok(mut c)=ram.lock(){c.remove(&self.l1_key(key,ticket));}
+        let (reason,at)=self.store_timed(key,ticket,bytes.clone(),oldest).await;
+        if let Some(at)=at{self.promote_l1(ram,key,bytes,at,ticket);}
+        reason
     }
     pub(super) async fn forget(&self,key:&Key) {
         let name=self.name(key);let cache=self.cache.clone();
         let _=tokio::task::spawn_blocking(move||{
-            if let Ok(mut i)=cache.index.lock(){cache.generation.fetch_add(1,Ordering::Relaxed);cache.delete(&mut i,&name);}
+            if let Ok(mut i)=cache.index.lock(){cache.generation.fetch_add(1,Ordering::AcqRel);cache.delete(&mut i,&name);}
         }).await;
     }
     pub(super) async fn clear(&self)->Option<(usize,usize)> {
@@ -443,7 +496,7 @@ impl Binding {
         tokio::task::spawn_blocking(move||{
             let _permit=permit;
             let mut i=binding.cache.index.lock().ok()?;
-            binding.cache.generation.fetch_add(1,Ordering::Relaxed);
+            binding.cache.generation.fetch_add(1,Ordering::AcqRel);
             if binding.cache.unlimited(){
                 let mut removed=0usize;let mut failed=0usize;
                 for item in fs::read_dir(&binding.cache.root).ok()?{
@@ -472,7 +525,8 @@ impl Binding {
             "quota_bytes":if self.cache.unlimited(){None}else{Some(self.cache.quota)},
             "unlimited":self.cache.unlimited(),"reserve_bytes":self.cache.reserve,
             "space_skips":i.space_skips,"project_entries":totals.map(|v|v.0),"project_bytes":totals.map(|v|v.1),
-            "managed_entries":i.count,"managed_bytes":i.bytes,"degraded":self.cache.degraded.load(Ordering::Relaxed),"hits":i.hits,"misses":i.misses,"writes":i.writes,"errors":i.errors})
+            "managed_entries":i.count,"managed_bytes":i.bytes,"degraded":self.cache.degraded.load(Ordering::Relaxed),"hits":i.hits,"misses":i.misses,"writes":i.writes,"errors":i.errors,
+            "l1_enabled":self.l1_usable(),"l1_hits":self.cache.l1_hits.load(Ordering::Relaxed),"l1_promotions":self.cache.l1_promotions.load(Ordering::Relaxed)})
     }
 }
 #[cfg(test)]
@@ -500,6 +554,84 @@ mod tests{
     }
     fn png()->Arc<Vec<u8>>{
         Arc::new(map_tile_render_gpu::gpu::png(&vec![0;256*256*4]).unwrap())
+    }
+    #[tokio::test]
+    async fn generation_scoped_l1_budget_clear_and_age(){
+        let d=tempfile::tempdir().unwrap();
+        let data=png(); let ttl=Duration::from_secs(2);
+        let c=cache(&d.path().join("cache"),1024*1024,ttl,Mode::ReadWrite);
+        let a=bind(&c,'a'); let b=bind(&c,'b');
+        let budget=super::super::tile_cache::CacheBudget::new(1024*1024);
+        let ram=Mutex::new(TilePngCache::new(4,1024*1024,budget.clone()));
+        a.store(&key(1),a.generation(),data.clone()).await;
+        assert_eq!(a.lookup_l1(&key(1),&ram).await.1,"hit");
+        assert_eq!(a.lookup_l1(&key(1),&ram).await.1,"ram_disk_hit");
+        assert!(b.lookup_l1(&key(1),&ram).await.0.is_none());
+        assert_eq!(budget.used(),data.len());
+        let ticket=a.generation();
+        assert_eq!(a.clear().await,Some((1,0)));
+        a.clear_l1(&ram);
+        assert_eq!(budget.used(),0);
+        assert!(a.lookup_l1(&key(1),&ram).await.0.is_none());
+        assert_eq!(a.store_l1_with_age_diagnostic(&key(1),ticket,data.clone(),None,&ram).await,"generation_changed");
+        assert_eq!(a.store_l1_with_age_diagnostic(&key(1),a.generation(),data.clone(),Some(Instant::now()-Duration::from_millis(1200)),&ram).await,"stored");
+        assert_eq!(a.lookup_l1(&key(1),&ram).await.1,"ram_disk_hit");
+        tokio::time::sleep(Duration::from_millis(1000)).await;
+        assert!(a.lookup_l1(&key(1),&ram).await.0.is_none());
+        assert_eq!(budget.used(),0);
+        assert_eq!(a.store_l1_with_age_diagnostic(&key(2),a.generation(),data.clone(),None,&ram).await,"stored");
+        a.forget_l1(&key(2),&ram).await;
+        assert!(a.lookup_l1(&key(2),&ram).await.0.is_none());
+        let tiny=Mutex::new(TilePngCache::new(1,1,budget.clone()));
+        a.store(&key(3),a.generation(),data.clone()).await;
+        assert_eq!(a.lookup_l1(&key(3),&tiny).await.1,"hit");
+        assert_eq!(a.lookup_l1(&key(3),&tiny).await.1,"hit");
+        assert_eq!(budget.used(),0);
+    }
+    #[tokio::test]
+    async fn l1_old_validated_read_cannot_repopulate_after_clear(){
+        let d=tempfile::tempdir().unwrap();
+        let data=png();
+        let c=cache(&d.path().join("cache"),1024*1024,Duration::from_secs(60),Mode::ReadWrite);
+        let b=bind(&c,'a');
+        let budget=super::super::tile_cache::CacheBudget::new(1024*1024);
+        let ram=Mutex::new(TilePngCache::new(4,1024*1024,budget.clone()));
+        let k=key(1);
+        let ticket=b.generation();
+        b.store(&k,ticket,data.clone()).await;
+        // Simulate a read that completed validation but was suspended before
+        // process residency while a user cleared the persistent generation.
+        let (bytes,reason,meta)=c.get_timed(&b.name(&k));
+        assert_eq!(reason,"hit");
+        let (at,generation)=meta.unwrap();
+        assert_eq!(generation,ticket);
+        assert_eq!(b.clear().await,Some((1,0)));
+        b.clear_l1(&ram);
+        b.promote_l1(&ram,&k,bytes.unwrap(),at,generation);
+        assert_eq!(budget.used(),0);
+        assert!(b.lookup_l1(&k,&ram).await.0.is_none());
+        // A cold render begun before clear cannot readmit completed output.
+        assert_eq!(b.store_l1_with_age_diagnostic(&k,ticket,data.clone(),None,&ram).await,"generation_changed");
+        assert_eq!(budget.used(),0);
+        assert_eq!(b.store_l1_with_age_diagnostic(&k,b.generation(),data,None,&ram).await,"stored");
+        assert_eq!(b.lookup_l1(&k,&ram).await.1,"ram_disk_hit");
+    }
+    #[tokio::test]
+    async fn l1_write_only_and_off_are_disk_only(){
+        let d=tempfile::tempdir().unwrap();let data=png();
+        let budget=super::super::tile_cache::CacheBudget::new(1024*1024);
+        let ram=Mutex::new(TilePngCache::new(4,1024*1024,budget.clone()));
+        let c=cache(&d.path().join("write"),1024*1024,Duration::from_secs(60),Mode::Write);
+        let b=bind(&c,'a');
+        assert_eq!(b.store_l1_with_age_diagnostic(&key(1),b.generation(),data.clone(),None,&ram).await,"stored");
+        assert_eq!(b.lookup_l1(&key(1),&ram).await.1,"write_only");
+        assert_eq!(budget.used(),0);
+        let mut c=DiskCache::open(d.path().join("off"),"test".into(),Mode::ReadWrite,1024*1024,Duration::from_secs(60)).unwrap();
+        c.l1_enabled=false;let c=Arc::new(c);let b=bind(&c,'a');
+        assert_eq!(b.store_l1_with_age_diagnostic(&key(1),b.generation(),data,None,&ram).await,"stored");
+        assert_eq!(b.lookup_l1(&key(1),&ram).await.1,"hit");
+        assert_eq!(b.lookup_l1(&key(1),&ram).await.1,"hit");
+        assert_eq!(budget.used(),0);
     }
     #[tokio::test]
     async fn restart_scope_quota_corruption_and_invalidation(){

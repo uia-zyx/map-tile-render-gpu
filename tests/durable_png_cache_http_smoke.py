@@ -73,10 +73,11 @@ with tempfile.TemporaryDirectory() as work:
         os.replace(new,source)
     imagery(80)
     counter=r/"warps"
+    gate=r/"warp-gate"
     script=r/"bin/gdalwarp"
     # Slow actual warp only in this test so four simultaneous identical requests
     # yield deterministic overlap. The original GDAL executable receives all args.
-    script.write_text(f"#!/usr/bin/env python3\nimport os,sys,time\nfd=os.open({str(counter)!r},os.O_WRONLY|os.O_CREAT|os.O_APPEND,0o600)\nos.write(fd,b'x');os.close(fd);time.sleep(.35);os.execv({WARP!r},[{WARP!r},*sys.argv[1:]])\n")
+    script.write_text(f"#!/usr/bin/env python3\nimport os,sys,time\nfd=os.open({str(counter)!r},os.O_WRONLY|os.O_CREAT|os.O_APPEND,0o600)\nos.write(fd,b'x');os.close(fd);time.sleep(.35)\ndeadline=time.monotonic()+30\nwhile os.path.exists({str(gate)!r}):\n if time.monotonic()>deadline:sys.exit(1)\n time.sleep(.01)\nos.execv({WARP!r},[{WARP!r},*sys.argv[1:]])\n")
     script.chmod(0o700)
     def warps():return counter.stat().st_size if counter.exists() else 0
     (r/"config.json").write_text(json.dumps({"renderer":"cpu","layers":[{"id":"image","title":"Raster","kind":"raster","path":"data/image.tif"}]}))
@@ -127,4 +128,24 @@ with tempfile.TemporaryDirectory() as work:
         assert status=="MISS" and not partial and painted!=changed and rgba(painted)[3] in (127,128),rgba(painted)
         assert tile(b)==("HIT",None,painted)
         assert stats(b)["project_entries"]==1
+        # The slow actual GDAL wrapper makes this cold request overlap a
+        # user clear. Its in-flight output may finish, but old generation
+        # bytes must not be re-admitted to disk OR the hot RAM tier.
+        n=warps()
+        gate.touch()
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+            future=pool.submit(tile,b,4,7,9)
+            try:
+                for _ in range(500):
+                    if warps()>n:break
+                    time.sleep(.01)
+                else:raise AssertionError("cold source did not begin")
+                assert not future.done()
+                cleared=obj(b,PROJECT+"/cache/clear",{},"POST")
+                assert cleared["complete"] and not future.done(),cleared
+            finally:gate.unlink(missing_ok=True)
+            raced=future.result(timeout=60)
+            assert raced[0]=="MISS" and not raced[1]
+        assert stats(b)["project_entries"]==0,"old render must not readmit after clear"
+        assert tile(b,4,7,9)[0]=="MISS","old render must not survive in RAM"
     print("DURABLE PNG PASS: 4 concurrent identical XYZ = 1 native warp / 1 MISS + 3 HIT; neighbor→parent→return, raw TTL elapsed, GET=POST, no-op save and restart exact bytes; source replacement/missing, paint change fenced. Original SHA256",digest(original))
