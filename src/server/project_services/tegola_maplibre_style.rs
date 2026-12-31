@@ -154,10 +154,26 @@ fn paint_layers(l:&Layer,name:&str,geom:&str,member:Option<&str>,s:&Style,previe
    let text=json!(["case",["has",label.field],["concat",["to-string",["get",label.field]],label.suffix],""]);
    x["layout"]=json!({"text-field":text,"text-font":[font],"text-size":label.size,"symbol-placement":if line{if label.repeat_distance>0.{"line"}else{"line-center"}}else{"point"},"text-offset":[label.offset_px[0]/f64::from(label.size),label.offset_px[1]/f64::from(label.size)]});
    if line&&label.repeat_distance>0.{x["layout"]["symbol-spacing"]=json!(label.repeat_distance.max(1.));}
-   x["paint"]=json!({"text-color":color(label.color),"text-opacity":preview_opacity(s,c.visible,min,max,json!(label.color[3]*c.opacity)),"text-halo-color":color(label.halo),"text-halo-width":label.halo_width});out.push(x);
+   if let Some(paint)=label_paint(s,label,c.visible,min,max,c.opacity){x["paint"]=paint;out.push(x);}
   }
  }}
  out
+}
+
+/// MapLibre's text-opacity applies to both ink and halo. Keep the saved
+/// alpha of each color independent, and reserve text-opacity for shared
+/// layer/category visibility. In particular a transparent halo must stay
+/// transparent even when its width is nonzero (native PNG permits this).
+fn label_paint(s:&Style,label:&map_tile_render_gpu::labels::LabelStyle,visible:bool,lo:i32,hi:i32,opacity:f32)->Option<Value>{
+ // The native label activity rule disables the whole label for zero ink
+ // alpha, even if a halo exists. Do not leave an invisible collision slot.
+ if !label.active(label.min_zoom){return None}
+ let rgba=|v:[f32;4]|{
+  let byte=|x:f32|(x.clamp(0.,1.)*255.).round() as u8;
+  format!("rgba({},{},{},{})",byte(v[0]),byte(v[1]),byte(v[2]),v[3].clamp(0.,1.))
+ };
+ Some(json!({"text-color":rgba(label.color),"text-opacity":preview_opacity(s,visible,lo,hi,json!(opacity)),
+  "text-halo-color":rgba(label.halo),"text-halo-width":label.halo_width}))
 }
 
 #[cfg(test)]
@@ -170,6 +186,26 @@ mod tests{
   let p=preview_opacity(&s,true,-1,22,json!(0.7));
   assert_eq!(p,json!(["step",["zoom"],["*",0.7,["match",["get","category"],"forest",0,1]],7,0.7,12,["*",0.7,["match",["get","category"],"forest",0,1]],22,0]));
   assert_eq!(preview_opacity(&s,false,-1,22,json!(0.7)),json!(0));
+ }
+ #[test]
+ fn label_preview_preserves_independent_ink_and_halo_alpha_and_visibility(){
+  let s=style(json!({"label":{"color":[0.25,0.5,0.75,0.5],"halo":[1,1,1,0],"halo_width":1.25},
+                    "feature_zoom":{"field":"category","default_range":[0,22],"categories":{"forest":[8,12]}}}));
+  let label=s.label.as_ref().unwrap();
+  let paint=label_paint(&s,label,true,-1,22,0.8).unwrap();
+  assert_eq!(paint["text-color"],json!("rgba(64,128,191,0.5)"));
+  assert_eq!(paint["text-halo-color"],json!("rgba(255,255,255,0)"));
+  assert_eq!(paint["text-halo-width"],json!(1.25));
+  assert_eq!(paint["text-opacity"],preview_opacity(&s,true,-1,22,json!(0.8f32)));
+  let mut alternate=label.clone();alternate.color[3]=0.25;alternate.halo[3]=0.75;
+  let paint=label_paint(&s,&alternate,true,-1,22,0.8).unwrap();
+  assert_eq!(paint["text-color"],json!("rgba(64,128,191,0.25)"));
+  assert_eq!(paint["text-halo-color"],json!("rgba(255,255,255,0.75)"));
+  assert_eq!(paint["text-opacity"],preview_opacity(&s,true,-1,22,json!(0.8f32)));
+  assert_eq!(label_paint(&s,&alternate,false,-1,22,0.8).unwrap()["text-opacity"],json!(0));
+  alternate.color[3]=0.;
+  assert!(!alternate.active(alternate.min_zoom));
+  assert!(label_paint(&s,&alternate,true,-1,22,0.8).is_none());
  }
  #[test]
  fn portable_maplibre_style_does_not_weaken_private_or_native_effects(){

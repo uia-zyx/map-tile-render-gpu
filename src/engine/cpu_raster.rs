@@ -420,20 +420,90 @@ fn paint_band<const TRACK: bool>(
     work
 }
 
+/// Sample a bounded number of pixels before resolving. Dense bands retain
+/// the original branch-free inner loop; sparse bands can skip zero coverage.
+fn sparse_resolve(image: &[[f32; 4]]) -> bool {
+    let pixels = image.len() / 4;
+    let count = pixels.min(16);
+    if count == 0 {
+        return false;
+    }
+    let stride = pixels / count;
+    let empty = (0..count)
+        // Vary the intra-stratum offset to avoid repeatedly sampling one x.
+        .filter(|&i| {
+            let at = (i * stride + (i * 13 + 7) % stride) * 4;
+            image[at..at + 4] == [[0.; 4]; 4]
+        })
+        .count();
+    empty >= count.div_ceil(4)
+}
+
 fn resolve_band(image: &[[f32; 4]], rgba: &mut [u8]) {
+    if sparse_resolve(image) {
+        resolve_pixels::<true>(image, rgba);
+    } else {
+        resolve_pixels::<false>(image, rgba);
+    }
+    unpremultiply(rgba);
+}
+
+#[inline]
+fn resolve_pixels<const SKIP_EMPTY: bool>(image: &[[f32; 4]], rgba: &mut [u8]) {
     for (samples, pixel) in image.chunks_exact(4).zip(rgba.chunks_exact_mut(4)) {
+        // An unpainted pixel has four exactly zero premultiplied samples.
+        // Skip their four channel sums/rounds when rendering sparse labels,
+        // paths and isolated features. Compare every channel, not only
+        // alpha: nonzero or non-finite RGB values still use the old path.
+        // Clear even an existing output buffer (e.g. serial retry after
+        // partially launched band workers).
+        if SKIP_EMPTY && samples == [[0.; 4]; 4] {
+            pixel.fill(0);
+            continue;
+        }
         for i in 0..4 {
             let x = samples.iter().map(|p| p[i]).sum::<f32>() * 0.25;
             pixel[i] = (x.clamp(0., 1.) * 255.).round() as u8;
         }
     }
-    unpremultiply(rgba);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::{hint::black_box, time::Instant};
+
+    #[test]
+    fn transparent_resolve_shortcut_preserves_every_channel_and_resets_stale_output() {
+        let cases = [
+            [[0.; 4]; 4],
+            [[-0.; 4]; 4],
+            [[0.003, 0.006, 0.009, 0.]; 4], // alpha alone is insufficient
+            [[0.32, 0.12, 0.4, 0.5], [0.; 4], [0.; 4], [0.; 4]],
+            [[0.9, 0.3, 0.15, 1.]; 4],
+            [[f32::NAN, 0.125, 0., 0.]; 4],
+            [[f32::INFINITY, 0., 0., 0.]; 4],
+        ];
+        let image = cases.concat();
+        assert!(sparse_resolve(&image));
+        assert!(!sparse_resolve(&[[0.2, 0.3, 0.4, 1.]; 64]));
+        assert!(!sparse_resolve(&[]));
+        let mut expected = Vec::new();
+        for samples in image.chunks_exact(4) {
+            for i in 0..4 {
+                let x = samples.iter().map(|p| p[i]).sum::<f32>() * 0.25;
+                expected.push((x.clamp(0., 1.) * 255.).round() as u8);
+            }
+        }
+        unpremultiply(&mut expected);
+        // A failed helper launch can leave a partly-resolved old image;
+        // zero coverage must still overwrite that pixel with transparent RGBA.
+        let mut actual = vec![255; cases.len() * 4];
+        resolve_band(&image, &mut actual);
+        assert_eq!(actual, expected);
+        assert_eq!(&actual[..8], &[0; 8]);
+        assert_ne!(&actual[8..12], &[0; 4]);
+    }
 
     #[test]
     fn expanded_cpu_viewport_is_native_scale_and_crop_parity() {

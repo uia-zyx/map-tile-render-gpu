@@ -58,3 +58,45 @@ translucent and seam geometry. The real HTTP smoke compares exact XYZ and
 multi-tile WMS PNG bytes with `MAP_CPU_THREADS=1` and `4` (the latter respects
 detected CPU availability). Whole-map speed also depends on geometry, source
 I/O, styling, PNG encoding and machine load.
+
+## Sparse sample resolve
+
+Before MSAA resolve, each row band samples at most 16 stratified pixels. If
+at least one quarter of those samples have all 16 premultiplied channel
+values exactly zero, that band uses a resolve loop that clears fully empty
+pixels directly. Dense bands keep the original inner loop without an empty
+pixel branch. The heuristic selects work only: it never changes coverage,
+geometry, sample positions, alpha math, mask arithmetic, or rendered bytes.
+Nonzero RGB at zero alpha and non-finite values still follow the old path.
+
+A standalone optimized Rust 1.89.0 engineering comparison used the exact
+old source at `0010d412` and the candidate in the same process, serial
+`MAP_CPU_THREADS=1`, separately pinned CPUs, warmed fixtures, and 16 calls
+per variant ordered ABBA. It measured native `cpu_masked` at 256² and
+`cpu_viewport` at 512² / 1024², including allocation and rendering.
+All 15 generated meshes (opaque, translucent, 250 points, area-scaled
+point density, mixed polygons and native-size masks) had byte-identical
+RGBA. Median thread CPU time for the 250-point fixture:
+
+| Tile | Trial 1 old → new | Trial 2 old → new |
+|---|---:|---:|
+| 256² | 2.301 → 1.324 ms | 1.567 → 1.024 ms |
+| 512² | 7.950 → 4.655 ms | 14.105 → 7.358 ms |
+| 1024² | 34.290 → 23.154 ms | 54.252 → 43.592 ms |
+
+The isolated resolve stage also used preallocated identical premultiplied
+sample buffers and alternating ABBA/BAAB; these are median thread CPU
+times, not end-to-end rendering or whole-map latency.
+
+| Tile | No empty pixels | About 90% empty pixels |
+|---|---:|---:|
+| 256² | 2.158 → 2.065 ms | 1.281 → 0.708 ms |
+| 1024² | 22.568 → 22.650 ms | 29.398 → 16.018 ms |
+
+Full-raster dense and mixed timings varied in both directions on the
+shared host, with extreme p95 outliers. There is no aggregate throughput,
+p95, cold SQL, GPU or physical-hardware performance claim. The sparse
+speedup was repeatable in both serial trials and isolated resolution.
+Correctness is tested by the existing byte oracle, worker/viewport parity,
+and explicit all-zero, negative-zero, nonzero RGB at zero alpha,
+non-finite sample and stale-output checks.
