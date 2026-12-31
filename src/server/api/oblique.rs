@@ -92,7 +92,7 @@ pub(super) async fn tile(State(app):State<Shared>,AxPath((z,x,y)):AxPath<(u8,u32
  if !(1..=300).contains(&p.fallback_height){return Err(bad("estimated building height must be 1..300 m"))}
  let sensor=Sensor{mode:match p.sensor.as_str(){"none"=>0,"optical"=>1,"pan"=>2,"pixel"=>3,_=>return Err(bad("invalid synthetic sensor mode"))},gsd_cm:p.gsd_cm,blur:p.blur,haze:p.haze,noise:p.noise,noise_kind:p.noise_kind}.validate().map_err(bad)?;
  let start=Instant::now();let ids=layer_ids(&app,&p,z)?;let backend=backend().await?;let render_stamp=backend.material_identity(&app,&ids).map_err(fail)?;
- let render_stamp=if sensor.mode==0{render_stamp}else{use sha2::{Digest,Sha256};let mut h=Sha256::new();h.update(b"synthetic-optical-v1");h.update(render_stamp);h.update(sensor.bytes());h.finalize().into()};
+ let render_stamp=if sensor.mode==0{render_stamp}else{use sha2::{Digest,Sha256};let mut h=Sha256::new();h.update(b"synthetic-optical-v2");h.update(render_stamp);h.update(sensor.bytes());h.finalize().into()};
  let policy=composite::final_source_stamp(&app,t,&ids).ok();
  let night=light==r::Lighting::Night;let cache_key=key(t,&ids,camera,night,p.fallback_height,render_stamp,policy.and_then(|v|v.stamp));
  let current=||composite::final_source_stamp(&app,t,&ids).ok()==policy;

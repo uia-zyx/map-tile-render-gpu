@@ -23,8 +23,10 @@ pub fn apply(source:&[u8],rect:TileRect,sensor:Sensor)->Result<Vec<u8>,Error>{
  let sigma=(radius as f32/2.).max(0.5);
  let mut weights:Vec<_>=(0..=radius).map(|d|(-((d*d) as f32)/(2.*sigma*sigma)).exp()).collect();
  let sum=weights[0]+2.*weights.iter().skip(1).sum::<f32>();for w in &mut weights{*w/=sum}
+ let decode:[f32;256]=std::array::from_fn(|i|{let v=i as f32/255.;if v<=0.04045{v/12.92}else{((v+0.055)/1.055).powf(2.4)}});
+ let encode:[f32;4097]=std::array::from_fn(|i|{let v=i as f32/4096.;if v<=0.0031308{12.92*v}else{1.055*v.powf(1./2.4)-0.055}});
  let mut linear=vec![[0f32;3];n*n];for(i,p)in source.chunks_exact(4).enumerate(){
-    let rgb=[p[0],p[1],p[2]].map(|v|{let v=v as f32/255.;if v<=0.04045{v/12.92}else{((v+0.055)/1.055).powf(2.4)}});
+    let rgb=[p[0],p[1],p[2]].map(|v|decode[v as usize]);
     linear[i]=if s.mode==2{[rgb[0]*0.2126+rgb[1]*0.7152+rgb[2]*0.0722;3]}else{rgb};
  }
  let mut tmp=vec![[0f32;3];n*n];
@@ -35,7 +37,7 @@ pub fn apply(source:&[u8],rect:TileRect,sensor:Sensor)->Result<Vec<u8>,Error>{
  for by in (0..core).step_by(g){for bx in (0..core).step_by(g){
   let mut mean=[0.;3];for y in by..by+g{for x in bx..bx+g{for c in 0..3{mean[c]+=blurred[y*core+x][c]}}}
   for c in 0..3{let v=mean[c]/(g*g) as f32;let v=v*(1.-haze)+[0.68,0.73,0.80][if s.mode==2{1}else{c}]*haze;
-   let encoded=if v<=0.0031308{12.92*v}else{1.055*v.powf(1./2.4)-0.055};
+   let encoded=encode[(v.clamp(0.,1.)*4096.).round() as usize];
    let channel=if s.mode==2{0}else{c as u8};let gx=(ox+bx as i64)/g as i64;let gy=(oy+by as i64)/g as i64;
    let rand=random(gx,gy,rect.z,channel);
    let noise=match s.noise_kind{
