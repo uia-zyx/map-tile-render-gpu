@@ -45,3 +45,19 @@ python tests/oblique_terrain_http_smoke.py target/debug/map-tile-render-gpu /pat
 The script compares flat and true DEM rendering, cold/warm bytes, sibling
 cache hits, transparent out-of-coverage, and cache invalidation after changing
 the copied DEM's revision metadata. It never modifies the original fixture.
+
+## Real-fixture optimization
+
+A standalone native CPU render of the real Monaco Copernicus GLO30 subset
+(−1.02..820.05 m) plus 2,738 OSM road features exposed a triangle budget
+failure with eight round-joint triangles per segment. Terrain roads now use
+continuous bounded miter strips, while the flat path is unchanged. With
+the same 101×101 grid at z16 and 45° tilt, complete draped scene geometry
+contained 85,925 triangles. Projected-bound culling (includes 32-pixel sensor
+halo plus a 2-pixel safety margin) reduced this to 19,197 triangles (−77.7%),
+and 20,000 DEM facets to 2,594, Grounded buildings and point-model shadow casters remain in the full query
+buffer; only directly visible terrain/draped surface faces are culled. A future
+terrain self-shadow pass requires its own nonculled caster grid. The culling
+retained all 512×512 RGBA bytes and
+668,858 raster sample tests. This is measured terrain and actual OSM road
+geometry, not a rendered satellite photograph or full HTTP/PBR benchmark.

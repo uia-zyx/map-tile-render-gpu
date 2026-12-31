@@ -1,7 +1,7 @@
 //! Globally aligned physical DEM facets. A missing sample is never assigned a
 //! fabricated elevation. Ground overlays are clipped to the same triangulated
 //! surface so roads and large polygons follow relief rather than floating.
-use super::oblique_raster::{Error,Mesh,Point3,Triangle,mercator_height};
+use super::oblique_raster::{Error,Mesh,Point3,Triangle,TileRect,Camera,WORLD,metres_per_pixel,mercator_height};
 
 #[derive(Clone,Debug)]
 pub struct TerrainGrid {
@@ -9,13 +9,33 @@ pub struct TerrainGrid {
     /// Relative elevation in projected metres; reference is source-wide and
     /// constant across every tile, for stable shared boundaries.
     elevations:Vec<Option<f64>>,
+    visibility:Option<Visibility>,
+}
+#[derive(Clone,Copy,Debug)]
+struct Visibility { bounds:[f64;4], dx:f64,dy:f64 }
+impl Visibility{
+    fn contains(self,face:[Point3;3])->bool{
+        let mut a=[f64::INFINITY;2];let mut b=[f64::NEG_INFINITY;2];
+        for p in face{let q=[p[0]-self.dx*p[2],p[1]-self.dy*p[2]];for i in 0..2{a[i]=a[i].min(q[i]);b[i]=b[i].max(q[i]);}}
+        b[0]>=self.bounds[0]&&b[1]>=self.bounds[1]&&a[0]<=self.bounds[2]&&a[1]<=self.bounds[3]
+    }
 }
 impl TerrainGrid {
     pub fn from_meters(origin:[f64;2],step:f64,width:usize,height:usize,values:Vec<Option<f64>>,reference_m:f64)->Result<Self,Error>{
         if width<2||height<2||width>160||height>160||width.checked_mul(height)!=Some(values.len())||!step.is_finite()||step<=0.||!reference_m.is_finite()||origin.iter().any(|v|!v.is_finite())||values.iter().flatten().any(|v|!(-12_000.0..=10_000.0).contains(v)){return Err(Error("invalid georeferenced DEM grid"))}
         let elevations=values.into_iter().enumerate().map(|(i,v)|v.map(|z|mercator_height(z-reference_m,origin[1]+(i/width)as f64*step))).collect();
-        Ok(Self{origin,step,width,height,elevations})
+        Ok(Self{origin,step,width,height,elevations,visibility:None})
     }
+    /// Keep DEM sampling and feature anchors over the complete query lattice,
+    /// but discard only triangles provably outside the rendered XY rectangle
+    /// after actual orthographic height projection. Halo includes sensor blur.
+    pub fn set_visibility(&mut self,rect:TileRect,camera:Camera,halo_px:f64){
+        let m=metres_per_pixel(rect.z);let halo=(halo_px.max(0.)+2.)*m;let s=f64::from(rect.span)*256.*m;
+        let x=-WORLD+f64::from(rect.x)*256.*m;let y=WORLD-f64::from(rect.y)*256.*m;
+        let t=f64::from(camera.tilt).to_radians().tan();let angle=f64::from(camera.azimuth).to_radians();
+        self.visibility=Some(Visibility{bounds:[x-halo,y-s-halo,x+s+halo,y+halo],dx:angle.sin()*t,dy:angle.cos()*t});
+    }
+    fn visible(&self,face:[Point3;3])->bool{self.visibility.is_none_or(|v|v.contains(face))}
     fn node(&self,x:usize,y:usize)->Option<Point3>{Some([self.origin[0]+x as f64*self.step,self.origin[1]+y as f64*self.step,self.elevations[y*self.width+x]?])}
     /// Split each cell along the same SW–NE diagonal, with CCW winding.
     fn faces(&self,x:usize,y:usize)->[Option<[Point3;3]>;2]{
@@ -37,7 +57,7 @@ impl TerrainGrid {
     }
     pub fn append(&self,mesh:&mut Mesh,color:[u8;3])->Result<usize,Error>{
         let mut count=0;mesh.set_dem_surface(true);
-        for y in 0..self.height-1{for x in 0..self.width-1{for f in self.faces(x,y).into_iter().flatten(){mesh.triangle(f,color,0,true)?;count+=1}}}Ok(count)
+        for y in 0..self.height-1{for x in 0..self.width-1{for f in self.faces(x,y).into_iter().flatten(){if self.visible(f){mesh.triangle(f,color,0,true)?;count+=1}}}}Ok(count)
     }
     /// Rigid placement per source feature. Omit a feature if its footprint
     /// anchor has no measured DEM coverage; suppress flat-plane shadow proxies.
@@ -45,6 +65,7 @@ impl TerrainGrid {
         let Some(z)=self.sample(anchor[0],anchor[1]) else{mesh.truncate(start);return Ok(false)};
         // Terrain-derived cast-shadow geometry is not yet a shadow map. Do
         // not draw the former horizontal ground proxies onto real relief.
+        // Keep potential vertical shadow casters across the query buffer.
         mesh.translate_nonshadow_from(start,z)?;Ok(true)
     }
     /// Ground the full building foundation, using each base vertex's measured
@@ -76,13 +97,14 @@ impl TerrainGrid {
             for y in ys{for x in xs.clone(){
                 *work=work.saturating_add(2);if *work>2_000_000{return Err(Error("DEM overlay clipping budget exceeded; zoom in"))}
                 for face in self.faces(x,y).into_iter().flatten(){
+                    if !self.visible(face){continue}
                     let poly=clip_triangle(xy,face);
                     if poly.len()<3{continue}
                     let vertex=|p:[f64;2]| [p[0],p[1],plane_height(face,p)+0.01];
                     for i in 1..poly.len()-1{
-                        let [a,b,c]=[poly[0],poly[i],poly[i+1]];
-                        if cross(a,b,c).abs()<1e-10{continue}
-                        mesh.add(Triangle{vertices:[vertex(a),vertex(b),vertex(c)],lit:true,..t})?;
+                        let [a,mut b,mut c]=[poly[0],poly[i],poly[i+1]];
+                        let area=cross(a,b,c);if area.abs()<1e-10{continue}if area<0.{std::mem::swap(&mut b,&mut c)}
+                        let vertices=[vertex(a),vertex(b),vertex(c)];if self.visible(vertices){mesh.add(Triangle{vertices,lit:true,..t})?;}
                     }
                 }
             }}
@@ -124,6 +146,16 @@ mod tests{
   for t in m.triangles(){assert!(!t.shadow);for p in t.vertices{
     let base=g.sample(p[0],p[1]).unwrap();assert!((p[2]-base).abs()<1e-7||(p[2]-(max_ground+3.)).abs()<1e-7);
   }}
+ }
+ #[test]fn projection_cull_preserves_measured_sample(){
+  let mut g=TerrainGrid::from_meters([0.,0.],10.,2,2,vec![Some(0.);4],0.).unwrap();
+  let rect=TileRect::new(18,0,0,1).unwrap();
+  g.set_visibility(rect,Camera::new(45,135).unwrap(),32.);
+  assert_eq!(g.sample(5.,5.),Some(0.));let mut mesh=Mesh::default();
+  assert_eq!(g.append(&mut mesh,[100;3]).unwrap(),0);assert!(mesh.dem_surface());
+  let mut mesh=Mesh::default();mesh.set_dem_surface(true);
+  mesh.road(&[[0.,0.],[1.,0.],[1.,0.],[1.,1.]],1.,[100;3],1).unwrap();
+  assert_eq!(mesh.triangles().len(),4);
  }
  #[test]fn no_data_and_exact_facets(){
   let g=TerrainGrid::from_meters([0.,0.],10.,3,2,vec![Some(-5.),Some(0.),None,Some(0.),Some(10.),None],0.).unwrap();

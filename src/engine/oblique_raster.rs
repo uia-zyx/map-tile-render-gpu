@@ -116,6 +116,31 @@ impl Mesh {
     /// consumed, not the pixels of the existing 2D renderer.
     pub fn road(&mut self, points:&[[f64;2]],width:f64,color:[u8;3],order:u32)->Result<(),Error>{
         if !width.is_finite()||width<=0.{return Ok(())}
+        if self.dem_surface(){
+            // Continuous bounded miter strip before clipping to DEM facets.
+            // Avoid8 round-joint triangles for every source segment: the
+            // separately draped strip keeps bends joined with two triangles.
+            let mut line=points.to_vec();line.dedup_by(|a,b|*a==*b);
+            if line.len()<2{return Ok(())}
+            let radius=width*0.5;
+            let normals:Vec<_>=line.windows(2).map(|p|{
+                let d=[p[1][0]-p[0][0],p[1][1]-p[0][1]];
+                let len=d[0].hypot(d[1]);[-d[1]/len,d[0]/len]
+            }).collect();
+            let edges:Vec<_>=line.iter().enumerate().map(|(i,p)|{
+                let n=if i==0{normals[0]}else if i==line.len()-1{normals[i-1]}else{
+                    let a=normals[i-1];let b=normals[i];let sum=[a[0]+b[0],a[1]+b[1]];
+                    let len=sum[0].hypot(sum[1]);
+                    if len<1e-8{b}else{
+                        let m=[sum[0]/len,sum[1]/len];let f=(1./(m[0]*b[0]+m[1]*b[1]).max(0.5)).min(2.);
+                        [m[0]*f,m[1]*f]
+                    }
+                };
+                [[p[0]+radius*n[0],p[1]+radius*n[1],0.],[p[0]-radius*n[0],p[1]-radius*n[1],0.]]
+            }).collect();
+            for p in edges.windows(2){self.quad(p[0][0],p[1][0],p[1][1],p[0][1],color,order,false)?;}
+            return Ok(())
+        }
         for p in points.windows(2){let a=p[0];let b=p[1];let d=[b[0]-a[0],b[1]-a[1]];let l=d[0].hypot(d[1]);if l==0.{continue}
             let n=[-d[1]*width*0.5/l,d[0]*width*0.5/l];
             self.quad([a[0]+n[0],a[1]+n[1],0.],[b[0]+n[0],b[1]+n[1],0.],[b[0]-n[0],b[1]-n[1],0.],[a[0]-n[0],a[1]-n[1],0.],color,order,false)?;
