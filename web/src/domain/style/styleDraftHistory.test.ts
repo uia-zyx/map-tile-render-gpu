@@ -17,3 +17,11 @@ describe('local style draft undo/redo',()=>{
   expect(h.past.length).toBe(32);
  });
 });
+
+
+it('keeps 3D extensions when applying a plain 2D template, but honors an explicit 3D replacement',()=>{
+ const scene3d={role:'building' as const,fixed_height_m:25,fallback_height_m:10,height_field:'height',levels_field:'building:levels',level_height_m:3.2};
+ const state=styleHistory({...base,scene3d});const changed=styleDraftReducer(state,{kind:'replace',style:{...base,width:3}});
+ expect(changed.present?.scene3d).toEqual(scene3d);expect(changed.present?.width).toBe(3);
+ expect(styleDraftReducer(changed,{kind:'replace',style:{...base,scene3d:null}}).present?.scene3d).toBeNull();
+});

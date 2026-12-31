@@ -22,6 +22,14 @@ describe('aggregate PBF Style Spec compiler',()=>{
   expect(compile([{...base,override:{...changed,generalize:true}}]).style).toBeNull();
   expect(compile([{...base,style:{...base.style!,fill:[0,0,0,0]},override:changed}]).style).toBeNull();
  });
+ it('ignores a valid 3D-only extension without changing MapLibre style or data URL',()=>{
+  const scene3d={role:'building' as const,fixed_height_m:28,fallback_height_m:10,height_field:'height',levels_field:'building:levels',level_height_m:3.2,material:{kind:'masonry' as const,roughness:.7,metallic:.1,ao:.8,normal_strength:.4,displacement_m:0,emissive:[.1,.2,.3] as [number,number,number]}};
+  const changed={...base.style!,scene3d};
+  expect(compatiblePaintOverride(base.style!,changed)).toBe(true);
+  expect(compile([{...base,override:changed}])).toEqual(compile([base]));
+  expect(compile([{...base,style:changed}])).toEqual(compile([base]));
+  expect(compatiblePaintOverride(base.style!,{...changed,generalize:true})).toBe(false);
+ });
  it('never silently drops unsupported visible sources or uses raster fallback',()=>{
   const bad={...base,id:'r',kind:'raster',title:'Imagery',style:null,aggregateMvtEligible:false};expect(compile([base,bad]).reason).toContain('Imagery');expect(compile([base,bad]).style).toBeNull();expect(compile([base,{...bad,visible:false}]).style).not.toBeNull();expect(compile([base],false).style).toBeNull();expect(compile([{...base,aggregateMvtEligible:false}]).style).toBeNull();expect(compile([{...base,serverMinZoom:5}]).style).toBeNull();expect(compile(Array.from({length:17},(_,i)=>({...base,id:'a'+i}))).style).toBeNull();
  });

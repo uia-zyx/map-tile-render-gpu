@@ -12,7 +12,9 @@ export const libreToNativeZoom=(z:number)=>z+1;
 export const aggregateSourceLayer=(id:string)=>'l_'+[...new TextEncoder().encode(id)].map(b=>b.toString(16).padStart(2,'0')).join('');
 const rgb=(rgba:Rgba)=>'#'+rgba.slice(0,3).map(v=>Math.round(Math.max(0,Math.min(1,v))*255).toString(16).padStart(2,'0')).join('');
 const visiblePaint=(s:Style)=>[s.fill[3]>0,s.width>0&&s.stroke[3]>0,s.radius>0&&s.point[3]>0];
-const PAINT=new Set(['fill','stroke','point','width','radius']);
+// A single saved style is shared across renderers. The 3D-only extension
+// does not affect geometry eligibility or public MapLibre paint.
+const PAINT=new Set(['fill','stroke','point','width','radius','scene3d']);
 const stable=(value:unknown):unknown=>Array.isArray(value)?value.map(stable):value&&typeof value==='object'?Object.fromEntries(Object.entries(value).sort(([a],[b])=>a.localeCompare(b)).map(([k,v])=>[k,stable(v)])):value;
 /** The native endpoint uses saved visibility/filter/generalization and may omit
  * geometry with no visible saved paint, so only paint-only changes preserving

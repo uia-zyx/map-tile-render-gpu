@@ -42,3 +42,18 @@ fn native_cpu_local_composition_uses_shared_blend_and_validation() -> Result<()>
     assert!(render_composite_rgba(Tile::metatile(1,0,0,2)?,&layers,Backend::Cpu).is_err());
     Ok(())
 }
+
+
+#[test]
+fn universal_style_3d_only_extension_leaves_native_2d_and_mvt_requirements_unchanged() -> Result<()> {
+    use map_tile_render_gpu::engine::{oblique_scene::{SceneStyle,Role},oblique_pbr::{PbrMaterial,MaterialKind}};
+    use map_tile_render_gpu::sdk::mvt_required_fields;
+    let scene=VectorScene::from_geojson(r#"{"type":"FeatureCollection","features":[{"type":"Feature","properties":{"height":28},"geometry":{"type":"Polygon","coordinates":[[[-1.0,-1.0],[1.0,-1.0],[1.0,1.0],[-1.0,1.0],[-1.0,-1.0]]]}}]}"#)?;
+    let tile=Tile::new(0,0,0)?;
+    let base=Style{generalize:false,fill:[0.3,0.5,0.7,1.0],..Default::default()};
+    let expanded=Style{scene3d:Some(SceneStyle{role:Role::Building,fixed_height_m:Some(28.),material:Some(PbrMaterial::preset(MaterialKind::Masonry)),..Default::default()}),..base.clone()};
+    assert_eq!(scene.render_png(tile,&base,Backend::Cpu)?,scene.render_png(tile,&expanded,Backend::Cpu)?);
+    assert_eq!(base.mvt_supported(0),expanded.mvt_supported(0));
+    assert_eq!(mvt_required_fields(&base)?,mvt_required_fields(&expanded)?);
+    Ok(())
+}
