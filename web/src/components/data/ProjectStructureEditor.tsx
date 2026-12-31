@@ -1,5 +1,5 @@
 import {useTranslation,translateIssue} from "../../i18n";
-import {useEffect,useRef,useState} from 'react';
+import {useEffect,useLayoutEffect,useRef,useState} from 'react';
 import {Database,Layers3,Trash2,X,ChevronUp,ChevronDown,Upload,FolderOpen,Plus,File,Search,ChevronLeft,ChevronRight,ChevronDown as Expand} from 'lucide-react';
 import {CogPreparation} from './CogPreparation';
 import {CatalogFieldBrowser} from './CatalogFieldBrowser';
@@ -43,7 +43,7 @@ export function ProjectStructureEditor(p:Props){
  // server normalization as user editing or overwrite actual unsaved changes.
  const initialKey=JSON.stringify(p.initial),baselineKey=JSON.stringify(baseline),dirty=JSON.stringify(draft)!==baselineKey;
  useEffect(()=>{if(!dirty&&initialKey!==baselineKey){setBaseline(p.initial);setDraft(p.initial);}},[dirty,initialKey,baselineKey]);
- useEffect(()=>{p.onDirty?.(dirty);return()=>p.onDirty?.(false);},[dirty,p.onDirty]);
+ useLayoutEffect(()=>{p.onDirty?.(dirty);return()=>p.onDirty?.(false);},[dirty,p.onDirty]);
  useEffect(()=>{const ctrl=new AbortController();Promise.all([getJson<ActiveInputs>(p.prefix+'/available-sources',ctrl.signal),getJson<{assets:AssetRef[]}>(p.prefix+'/assets',ctrl.signal)]).then(([a,b])=>{if(!ctrl.signal.aborted){setInputs(a);setAssets(b.assets.filter(x=>assetKind(x)!==null));}}).catch(e=>{if(!ctrl.signal.aborted)setLoadError("Источники недоступны: "+e.message)});return()=>ctrl.abort();},[p.prefix]);
  useEffect(()=>{const pick=p.connectionPick;if(p.mode!=='data'||!pick||!inputs)return;
  if(pick.kind==='asset'){if(pick.asset&&pick.asset.path===pick.choice&&assetKind(pick.asset)){const item=pick.asset;setAssets(previous=>[...previous.filter(a=>a.path!==item.path),item].sort((a,b)=>a.path.localeCompare(b.path)));chooseAsset(item.path);}p.onPickConsumed?.();return;}

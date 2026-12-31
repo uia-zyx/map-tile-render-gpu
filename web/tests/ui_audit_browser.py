@@ -229,9 +229,9 @@ with sync_playwright() as pw:
   p.screenshot(path=str(out/'390-touch-tool-help.png'));p.locator('[data-help-toggle]').tap();tooltip.wait_for(state='detached');p.locator('[data-tool-help="zoom-in"]').tap();p.wait_for_function("(z)=>document.querySelector('#zoomLabel').textContent!==z",arg=z);c.close()
   # History navigation cannot bypass the unsaved style confirmation.
   state=copy.deepcopy(project);c=browser.new_context(viewport={'width':1440,'height':900});c.route('**/*',route);p=c.new_page();p.goto(f'{base}/studio?project=audit&lang=ru');p.locator('#health[data-status=ok]').wait_for(state='attached');p.locator('.workspace-nav>button').nth(1).click();p.locator('.sources-workspace').wait_for();p.locator('.workspace-nav>button').nth(2).click();p.locator('[data-node-id="places"] .layer-name').click();p.locator('.style-editor').wait_for()
-  p.get_by_text('Подписи объектов',exact=True).click();p.get_by_role('checkbox',name='Показывать подписи').check();p.get_by_text('Черновик',exact=True).wait_for();deny=[]
+  p.get_by_text('Подписи объектов',exact=True).click();p.get_by_role('checkbox',name='Показывать подписи').check();p.get_by_text('Черновик',exact=True).wait_for();p.locator('.studio-project-title').get_by_text('Не сохранено',exact=True).wait_for();deny=[]
   def reject_history(dialog):deny.append(dialog.message);dialog.dismiss()
-  p.once('dialog',reject_history);p.evaluate('history.back()');p.wait_for_function("()=>!new URLSearchParams(location.search).has('workspace')");p.wait_for_timeout(200);assert deny and p.get_by_text('Черновик',exact=True).is_visible() and p.get_by_role('checkbox',name='Показывать подписи').is_checked()
+  p.once('dialog',reject_history);p.evaluate('history.back()');p.wait_for_function("()=>!new URLSearchParams(location.search).has('workspace')");p.wait_for_timeout(300);assert deny and p.get_by_text('Черновик',exact=True).is_visible() and p.get_by_role('checkbox',name='Показывать подписи').is_checked()
   p.once('dialog',lambda msg:msg.accept());p.evaluate('history.back()');p.locator('.sources-workspace').wait_for();c.close()
  browser.close()
 server.shutdown()

@@ -183,7 +183,7 @@ function Studio({scope,onScope}:{scope:string;onScope:(id:string)=>void}){
  const unsaved=!!project&&mapDirty||dataDirty||styleDirty;
  // Browser Back/Forward must use the same discard policy as the workspace
  // buttons, before the parent changes project and unmounts the editor.
- useLayoutEffect(()=>{acceptedLocation.current=location.href;});
+ useLayoutEffect(()=>{acceptedLocation.current=location.href;},[scope,workspace,guide]);
  useLayoutEffect(()=>{const onPop=(event:PopStateEvent)=>{
   const next=readWorkspace(),nextScope=new URL(location.href).searchParams.get('project')??'',changingProject=nextScope!==scope,changingWorkspace=next!==workspace;
   const message=changingProject&&unsaved?t("Переключить проект без сохранения изменений?"):changingWorkspace&&workspace==='data'&&dataDirty?t("Покинуть данные без сохранения изменений привязок?"):changingWorkspace&&(workspace==='map'||workspace==='settings')&&styleDirty?t("Выйти из редактора без применения текущего стиля?"):'';

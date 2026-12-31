@@ -2,7 +2,7 @@ import type {ToolHelpId} from "../../domain/ui/toolHelp";
 import {FeatureFilterOptions} from './FeatureFilterOptions';
 import {FieldFormatEditor} from './StyleExpressionOptions';
 import {useTranslation} from '../../i18n';
-import {useEffect,useRef,useState,useReducer} from 'react';
+import {useEffect,useLayoutEffect,useRef,useState,useReducer} from 'react';
 import {Palette,RotateCcw,Check,Save,Type,MapPin,MoveHorizontal,Square,SlidersHorizontal,Undo2,Redo2} from 'lucide-react';
 import type {LabelStyle,Layer,Rgba,Style,Template,MaskSource,SpatialMask,ProjectPalette} from '../../domain/types';
 import {availableFonts,DEFAULT_FONT,fontKey,normalizeFont,clamp,hex,normalizeStyle,validLabelFields,rgba} from '../../domain';
@@ -50,7 +50,7 @@ export function StyleEditor(p:Props){
  useEffect(()=>{const own=ownAction.current;const preserve=own?.id===p.layer.id&&own.source===p.layer.style&&own.override===p.layer.override;ownAction.current=null;dispatchDraft({kind:'reset',style:p.layer.override??p.layer.style});if(!preserve)setMessage('');setTemplateGalleryOpen(false);},[p.layer.id,p.layer.override,p.layer.style]);
  useEffect(()=>{if(p.templateRequest!==undefined&&draft){setTemplateGalleryOpen(true);p.onTemplateRequestHandled?.();}},[p.templateRequest,draft]);
  const dirty=JSON.stringify(draft)!==JSON.stringify(p.layer.override??source);
- useEffect(()=>{p.onDirty?.(dirty);return()=>p.onDirty?.(false);},[dirty,p.onDirty]);
+ useLayoutEffect(()=>{p.onDirty?.(dirty);return()=>p.onDirty?.(false);},[dirty,p.onDirty]);
  function commitOverride(s:Style|null,notice:string){ownAction.current=s===p.layer.override?null:{id:p.layer.id,source:p.layer.style,override:s};p.onApply(s);setMessage(notice);}
  if(!source||!draft)return <div className="inspector-section"><div className="section-title"><Palette size={17}/>{" "+t("Стиль растра")}</div><p className="muted small">{t(p.rasterProperties?"Параметры снимка или рельефа — в свойствах слоя.":"Для растра доступны настройки композиции.")}</p></div>;
  const edit=(change:Partial<Style>)=>{setMessage('');dispatchDraft({kind:'change',change});};
