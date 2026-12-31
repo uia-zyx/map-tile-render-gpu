@@ -1038,6 +1038,7 @@ pub(super) fn final_source_stamp(s:&Shared,tile:Tile,layers:&[usize])->Result<Fi
 
         }
     }
+    if dependencies.iter().any(|&i|s.layers[i].cfg.source_store.is_some()){return Err("native_source_direct_uncached");}
     let raster=dependencies.iter().any(|&i|matches!(s.layers[i].cfg.kind,Kind::Raster|Kind::Hillshade)&&s.layers[i].cfg.raster_mbtiles.is_none());
     let raster_cached=raster&&map_tile_render_gpu::raster_cache::configured();
     if raster_cached&&s.disk_tiles.is_none(){return Err("raster_source_cache");}

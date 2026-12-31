@@ -312,7 +312,7 @@ fn build(
                     let input = src
                         .get(source_id.as_str())
                         .context("unknown project source")?;
-                    let mut query=None;
+                    let mut query=None;let mut source_store=None;
                     let (kind, path, dsn, table, geometry_column, catalog_leaf, mut scene, vector_mbtiles) = match input
                     {
                         Source::Configured(i) => {
@@ -322,6 +322,10 @@ fn build(
                                 let mut filters=inherited.clone();if let Some(f)=settings.filter.take(){filters.insert(0,f);}
                                 settings.filter=combine(filters)?;settings.validate_filter()?;Some(settings)
                             }else{None};
+                            if let Some(mut store)=l.cfg.source_store.clone(){
+                                let mut filters=inherited.clone();if let Some(f)=store.filter.take(){filters.insert(0,f);}
+                                store.filter=combine(filters)?;source_store=Some(store);
+                            }
                             let binding = if let Some(mut b) = l.catalog_leaf.clone() {
                                 if let Some(f) = b.filter.take() {
                                     inherited.insert(0, f)
@@ -330,8 +334,8 @@ fn build(
                                 Some(b)
                             } else {
                                 anyhow::ensure!(
-                                    inherited.is_empty()||vector_mbtiles.is_some(),
-                                    "filters require a catalog-bound PostGIS or configured vector MBTiles source"
+                                    inherited.is_empty()||vector_mbtiles.is_some()||source_store.is_some(),
+                                    "filters require a catalog-bound PostGIS, configured native source or vector MBTiles source"
                                 );
                                 None
                             };
@@ -449,6 +453,7 @@ fn build(
                             geometry_column,
                             vector_mbtiles,
                             raster_mbtiles:if let Source::Configured(i)=input{base.layers[*i].cfg.raster_mbtiles.clone()}else{None},
+                            source_store,
                             postgis_simplify_m: if let Source::Configured(i) = input {
                                 base.layers[*i].cfg.postgis_simplify_m
                             } else {
@@ -973,7 +978,7 @@ fn source_zoom_editable(layer:&Layer)->bool {
     std::env::var("MAP_PROJECT_EDITABLE_SOURCE_ZOOM").as_deref()==Ok("1")
         && (layer.cfg.vector_mbtiles.as_ref().and_then(|v|v.metadata.as_ref()).is_some()
             || layer.cfg.raster_mbtiles.is_some()
-            || matches!(layer.cfg.kind,Kind::Postgis)
+            || matches!(layer.cfg.kind,Kind::Postgis|Kind::Clickhouse|Kind::Geoparquet)
             || (matches!(layer.cfg.kind,Kind::Geojson|Kind::Vector) && layer.scene.is_some() && layer.cfg.vector_mbtiles.is_none())
             || (matches!(layer.cfg.kind,Kind::Raster|Kind::Hillshade)
                 && layer.cfg.path.as_ref().and_then(|p|p.extension()).and_then(|e|e.to_str())
@@ -1002,6 +1007,7 @@ fn configured_data_identity(configured:&mut [Value],layers:&[Layer]){
     let mut files=std::collections::HashMap::<PathBuf,usize>::new();
     let mut resolved=std::collections::HashMap::<PathBuf,PathBuf>::new();
     for (value,l) in configured.iter_mut().zip(layers){
+        if l.cfg.source_store.is_some(){value["data_source_key"]=json!(format!("source-{}",l.cfg.id));value["data_source_kind"]=json!(if matches!(l.cfg.kind,Kind::Clickhouse){"clickhouse"}else{"geoparquet"});value["data_source_name"]=json!(l.cfg.title);continue;}
         if l.catalog_leaf.is_some(){continue;}
         let Some(path)=l.cfg.path.as_ref() else {continue};
         let identity=resolved.entry(path.clone()).or_insert_with(||std::fs::canonicalize(path).unwrap_or_else(|_|path.clone())).clone();

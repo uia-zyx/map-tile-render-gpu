@@ -1,4 +1,10 @@
 export default {
+ 'Хранилище исходных данных':'Source data storage',
+ 'Тип хранилища':'Storage type',
+ 'Все источники':'All sources',
+ 'Хранилище выбирается при импорте исходного PBF; смена требует нового поколения данных.':'Storage is selected at PBF import; switching requires a new data generation.',
+ 'Смешанные отношения OSM хранятся отдельно и не отрисовываются.':'Mixed OSM relations are stored separately and not rendered.',
+
  'Режим получения данных':'Data retrieval mode',
  'Кеширование карты':'Map caching',
  'Кеш Tegola (по умолчанию)':'Tegola cache (default)',

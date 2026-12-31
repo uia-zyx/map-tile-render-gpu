@@ -1,0 +1,211 @@
+name: Source storage integration
+on:
+  workflow_call:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/source-storage-integration.yml'
+      - 'examples/import/storage/**'
+      - 'examples/.dockerignore'
+      - 'examples/compose.yml'
+      - 'examples/scripts/renderer-entrypoint.sh'
+      - 'Dockerfile'
+      - 'docker/install-duckdb-spatial.sh'
+      - 'src/data/native_store*'
+      - 'src/data/sources.rs'
+      - 'src/server/mod.rs'
+      - 'src/server/api/mvt.rs'
+      - 'src/server/api/oblique.rs'
+      - 'src/server/api/inspector.rs'
+      - 'src/server/project_services/live_projects.rs'
+      - 'src/server/render/**'
+      - 'src/project/mod.rs'
+      - 'src/config.rs'
+  pull_request:
+    paths:
+      - '.github/workflows/source-storage-integration.yml'
+      - 'examples/import/storage/**'
+      - 'examples/.dockerignore'
+      - 'examples/compose.yml'
+      - 'examples/scripts/renderer-entrypoint.sh'
+      - 'Dockerfile'
+      - 'docker/install-duckdb-spatial.sh'
+      - 'src/data/native_store*'
+      - 'src/data/sources.rs'
+      - 'src/server/mod.rs'
+      - 'src/server/api/mvt.rs'
+      - 'src/server/api/oblique.rs'
+      - 'src/server/api/inspector.rs'
+      - 'src/server/project_services/live_projects.rs'
+      - 'src/server/render/**'
+      - 'src/project/mod.rs'
+      - 'src/config.rs'
+permissions:
+  contents: read
+concurrency:
+  group: rustmap-source-storage-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  alternatives:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - name: Install fixture conversion and PNG verifier
+        run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends osmium-tool python3-pil
+      - name: Build exact renderer including pinned offline DuckDB Spatial
+        uses: docker/setup-buildx-action@e468171a9de216ec08956ac3ada2f0791b6bd435
+        with:
+          version: v0.21.3
+          driver-opts: image=moby/buildkit:v0.20.2
+      - name: Build local CPU image (no push)
+        uses: docker/build-push-action@263435318d21b8e681c14492fe198d362a7d2c83
+        with:
+          context: .
+          tags: rms-source-storage-ci:local
+          load: true
+          push: false
+          platforms: linux/amd64
+          cache-from: type=gha,scope=rustmap-default-linux-amd64-v1,version=2
+      - name: Build and verify actual alternate importer
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker build -t rms-source-importer-ci:local -f examples/import/storage/Dockerfile examples
+          docker run --rm --network none \
+            -v "$PWD/examples/import/storage/test_import_storage.py:/test_import_storage.py:ro" \
+            -e PYTHONPATH=/app/storage --entrypoint /opt/storage/bin/python rms-source-importer-ci:local /test_import_storage.py -v
+      - name: Actual GeoParquet and ClickHouse Compose imports and HTTP routes
+        shell: bash
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/rms-storage-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          mkdir -p "$root"/{geoparquet,clickhouse,rows}
+          python3 examples/import/storage/ci_smoke.py fixture "$root/fixture.osm"
+          # Exact authored XML, not a mutable remote OSM download.
+          echo '9e101bd7d0e2cd0d8f150e14523a0c3a2c55ae67a2e7d18228ba72254a976b8c  '"$root/fixture.osm" | sha256sum -c
+          osmium cat "$root/fixture.osm" -o "$root/fixture.osm.pbf"
+          test "$(stat -c %s "$root/fixture.osm.pbf")" -lt 1048576
+          export OSM_PBF="$root/fixture.osm.pbf"
+          export OSM_SHA256="$(sha256sum "$OSM_PBF" | cut -d' ' -f1)"
+          export OSM_PARTITION_ZOOM=12 OSM_MAX_STORAGE_PBF_GIB=1
+          export MAP_UID="$(id -u)" MAP_GID="$(id -g)"
+          export MAP_STORAGE_IMPORTER_IMAGE=rms-source-importer-ci:local MAP_CPU_IMAGE=rms-source-storage-ci:local MAP_WGPU_IMAGE=rms-source-storage-ci:local
+          export MAP_RENDERER=cpu MAP_OBLIQUE_BACKEND=cpu MAP_MVT_ENABLE=1 MAP_EXAMPLE_PORT=18084 MAP_DISK_TILE_CACHE_MODE=off
+          export MAP_TEGOLA_EXAMPLE_BOOTSTRAP=0 MAP_TEGOLA_ACTIVATION=0 MAP_EXAMPLE_SEED_PRESETS=0
+          export POSTGRES_PASSWORD="$(openssl rand -hex 16)" MAP_READER_PASSWORD="$(openssl rand -hex 16)"
+          export MAP_CLICKHOUSE_WRITER_PASSWORD="$(openssl rand -hex 16)" MAP_CLICKHOUSE_READ_PASSWORD="$(openssl rand -hex 16)"
+          for v in "$POSTGRES_PASSWORD" "$MAP_READER_PASSWORD" "$MAP_CLICKHOUSE_WRITER_PASSWORD" "$MAP_CLICKHOUSE_READ_PASSWORD"; do echo "::add-mask::$v"; done
+          cd examples
+          helper="$PWD/import/storage/ci_smoke.py"
+          cleanup() {
+            # Dedicated test project names only. No user/production volumes.
+            for mode in geoparquet clickhouse; do
+              export COMPOSE_PROJECT_NAME="rms-storage-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-$mode"
+              export MAP_GENERATIONS_HOST_DIR="$root/$mode/generations" MAP_PROJECTS_HOST_DIR="$root/$mode/projects" MAP_CACHE_HOST_DIR="$root/$mode/cache"
+              docker compose -f compose.yml -f import/storage/renderer.override.yml --profile cpu --profile clickhouse down -v --remove-orphans >/dev/null 2>&1 || true
+              docker compose --project-directory . -f import/storage/compose.yml --profile "$mode" down -v --remove-orphans >/dev/null 2>&1 || true
+            done
+          }
+          trap cleanup EXIT
+          for mode in geoparquet clickhouse; do
+            export COMPOSE_PROJECT_NAME="rms-storage-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-$mode"
+            export MAP_GENERATIONS_HOST_DIR="$root/$mode/generations" MAP_PROJECTS_HOST_DIR="$root/$mode/projects" MAP_CACHE_HOST_DIR="$root/$mode/cache"
+            mkdir -p "$MAP_GENERATIONS_HOST_DIR" "$MAP_PROJECTS_HOST_DIR" "$MAP_CACHE_HOST_DIR"
+            importer=(docker compose --project-directory . -f import/storage/compose.yml --profile "$mode")
+            renderer=(docker compose -f compose.yml -f import/storage/renderer.override.yml --profile cpu)
+            if [ "$mode" = clickhouse ]; then renderer+=(--profile clickhouse); fi
+            "${importer[@]}" config --quiet
+            for profile in cpu gpu-nvidia gpu-drm gpu-wslg gpu-cuda; do
+              docker compose -f compose.yml -f import/storage/renderer.override.yml --profile "$profile" config --quiet
+            done
+            "${importer[@]}" run --rm -T --no-build "$mode-importer"
+            rev=$(cat "$MAP_GENERATIONS_HOST_DIR/active")
+            [[ "$rev" =~ ^[0-9a-f]{16}$ ]]
+            python3 "$helper" manifest "$MAP_GENERATIONS_HOST_DIR" "$mode" "$OSM_SHA256"
+            test -z "$(docker ps -aq --filter "label=com.docker.compose.project=$COMPOSE_PROJECT_NAME" --filter "label=com.docker.compose.service=db")"
+            mv "$OSM_PBF" "$OSM_PBF.saved"
+            test ! -e "$OSM_PBF"
+            if [ "$mode" = geoparquet ]; then
+              # Network-none actual signed extension + spatial query, not only import statements.
+              docker run --rm --network none --user "$MAP_UID:$MAP_GID" \
+                -v "$helper:/proof.py:ro" -v "$MAP_GENERATIONS_HOST_DIR:/generations:ro" \
+                --entrypoint /opt/rustmap/duckdb/bin/python "$MAP_CPU_IMAGE" -I /proof.py offline /generations "$OSM_SHA256"
+              "${renderer[@]}" up -d --no-build renderer-cpu
+            else
+              "${renderer[@]}" up -d --no-build clickhouse renderer-cpu
+              db="rms_$rev"
+              for family in point line polygon relation; do
+                "${renderer[@]}" exec -T clickhouse sh -c 'clickhouse-client --user storage_reader --password "$MAP_CLICKHOUSE_READ_PASSWORD" --query "$1"' sh "SELECT feature_id, lower(hex(geometry_wkb)) AS geom, properties_json, xmin,ymin,xmax,ymax FROM $db.$family FORMAT JSONEachRow" >"$root/rows/$family.jsonl"
+              done
+              # Non-mutating zero-row INSERT must still be rejected by SQL permissions.
+              if "${renderer[@]}" exec -T clickhouse sh -c 'clickhouse-client --user storage_reader --password "$MAP_CLICKHOUSE_READ_PASSWORD" --query "$1"' sh "INSERT INTO $db.point SELECT * FROM $db.point LIMIT 0" >"$root/reader-denial.txt" 2>&1; then
+                echo 'Restricted ClickHouse role unexpectedly allowed an INSERT' >&2
+                exit 1
+              fi
+              grep -Eq 'ACCESS_DENIED|READONLY|Not enough privileges|readonly' "$root/reader-denial.txt"
+            fi
+            for i in {1..120}; do curl -fsS --max-time 3 "http://127.0.0.1:$MAP_EXAMPLE_PORT/healthz" >/dev/null && break; sleep 2; done
+            curl -fsS --max-time 3 "http://127.0.0.1:$MAP_EXAMPLE_PORT/healthz" >/dev/null
+            /usr/bin/python3 "$helper" http "http://127.0.0.1:$MAP_EXAMPLE_PORT" "$mode" "$rev" "$root/$mode/http"
+            # Serving is independent of the source PBF and the published store is read-only.
+            docker compose -f compose.yml -f import/storage/renderer.override.yml --profile cpu exec -T renderer-cpu sh -c '! touch /generations/ci-write-denied'
+            "${renderer[@]}" stop renderer-cpu
+            test "$(cat "$MAP_GENERATIONS_HOST_DIR/active")" = "$rev"
+            mv "$OSM_PBF.saved" "$OSM_PBF"
+          done
+          # Actual read-only ClickHouse results and both Parquet stores contain identical full geometry+tags+bbox.
+          docker run --rm --network none -v "$helper:/proof.py:ro" -v "$root:/proof:ro" \
+            --entrypoint /opt/storage/bin/python "$MAP_STORAGE_IMPORTER_IMAGE" /proof.py compare /proof/geoparquet/generations /proof/clickhouse/generations /proof/rows "$OSM_SHA256"
+          python3 - "$root" <<'PY'
+          import json,sys,pathlib
+          p=pathlib.Path(sys.argv[1])
+          a,b=(json.loads((p/m/"http/report.json").read_text()) for m in ("geoparquet","clickhouse"))
+          assert a["water_mvt_polygons"]==b["water_mvt_polygons"]>=2
+          assert a["glb_positions"]==b["glb_positions"]>0
+          print("Both actual HTTP backends emitted matching polygon and live-mesh counts")
+          PY
+  postgis-default:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - name: Existing PostGIS configuration/resource tests
+        run: python3 -m unittest discover -s examples/tests -p 'test_resource_profile.py' -v
+      - name: Existing default OSM import and restricted PostGIS reader
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends osmium-tool
+          root="$RUNNER_TEMP/rms-postgis-default-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          mkdir -p "$root/generations"
+          python3 examples/import/storage/ci_smoke.py fixture "$root/fixture.osm"
+          echo '9e101bd7d0e2cd0d8f150e14523a0c3a2c55ae67a2e7d18228ba72254a976b8c  '"$root/fixture.osm" | sha256sum -c
+          osmium cat "$root/fixture.osm" -o "$root/fixture.osm.pbf"
+          export OSM_PBF="$root/fixture.osm.pbf" OSM_SHA256="$(sha256sum "$root/fixture.osm.pbf" | cut -d' ' -f1)"
+          export MAP_GENERATIONS_HOST_DIR="$root/generations" MAP_UID="$(id -u)" MAP_GID="$(id -g)"
+          export COMPOSE_PROJECT_NAME="rms-postgis-default-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          export POSTGRES_PASSWORD="$(openssl rand -hex 16)" MAP_READER_PASSWORD="$(openssl rand -hex 16)"
+          echo "::add-mask::$POSTGRES_PASSWORD"; echo "::add-mask::$MAP_READER_PASSWORD"
+          export DEM_MODE=off IMPORT_MODE=auto OSM_CACHE_MB=128 OSM_THREADS=2 OSM_NODE_STORE=postgres
+          export OSM_MAX_PBF_GIB=1 OSM_PG_MIN_FREE_GIB=1 OSM_STORE_RESERVE_GIB=1
+          cd examples
+          compose=(docker compose --project-directory . -f import/compose.yml)
+          trap '"${compose[@]}" down -v --remove-orphans >/dev/null 2>&1 || true' EXIT
+          "${compose[@]}" config --quiet
+          "${compose[@]}" run --rm --build -T importer
+          "${compose[@]}" run --rm --no-deps -T --entrypoint python3 importer -m unittest -v test_regional_data test_import_auto
+          rev=$(cat "$MAP_GENERATIONS_HOST_DIR/active")
+          [[ "$rev" =~ ^[0-9a-f]{16}$ ]]
+          python3 - "$MAP_GENERATIONS_HOST_DIR/$rev/manifest.json" "$OSM_SHA256" <<'PY'
+          import json,sys
+          m=json.load(open(sys.argv[1]));assert m["snapshot"]["sha256"]==sys.argv[2];assert m.get("storage","postgis")=="postgis"
+          PY
+          for table in planet_osm_point planet_osm_line planet_osm_polygon; do
+            count=$("${compose[@]}" exec -T -e PGPASSWORD="$MAP_READER_PASSWORD" db psql -XAt -h 127.0.0.1 -U region_reader -d regional -v ON_ERROR_STOP=1 -c "SELECT count(*) FROM map_region_$rev.$table")
+            test "$count" -gt 0
+          done
+          if "${compose[@]}" exec -T -e PGPASSWORD="$MAP_READER_PASSWORD" db psql -XAt -h 127.0.0.1 -U region_reader -d regional -v ON_ERROR_STOP=1 -c "DELETE FROM map_region_$rev.planet_osm_polygon WHERE false" >/dev/null 2>&1; then
+            echo 'Restricted PostGIS role unexpectedly allowed DELETE' >&2; exit 1
+          fi
+          echo 'Default managed PostGIS import, original tables and restricted reader verified separately'

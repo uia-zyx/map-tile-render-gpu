@@ -15,3 +15,11 @@ import/*
 tests/*
 !tests/test_regional_data.py
 !tests/test_import_auto.py
+
+# Alternate source importer; exact reviewed inputs only.
+!import/storage/
+import/storage/*
+!import/storage/Dockerfile
+!import/storage/import_storage.py
+!import/storage/pbf_rows.py
+!import/storage/osmconf.ini

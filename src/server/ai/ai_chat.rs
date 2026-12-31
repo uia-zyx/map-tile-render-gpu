@@ -507,6 +507,8 @@ fn payload(s: &Shared, req: ChatRequest) -> ApiResult<(Value, Vec<SelectedLayer>
             Kind::Geojson => "geojson_vector",
             Kind::Vector => "vector",
             Kind::Postgis => "postgis_vector",
+            Kind::Clickhouse => "clickhouse_vector",
+            Kind::Geoparquet => "geoparquet_vector",
             Kind::Raster => "raster",
             Kind::Hillshade => "hillshade",
         };

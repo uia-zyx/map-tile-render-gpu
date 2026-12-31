@@ -241,7 +241,7 @@ export function normalizeLayers(raw:unknown,previous:Layer[]):Layer[]{
  });
  const index=new Map(previous.map((l,i)=>[l.id,i]));return next.sort((a,b)=>(index.get(a.id)??1e9)-(index.get(b.id)??1e9));
 }
-export const kindLabel:Record<string,string>={geojson:'GeoJSON',vector:'Вектор GDAL',postgis:'PostGIS',raster:'Растр GDAL',hillshade:'Рельеф / DEM',unknown:'Неизвестный источник'};
+export const kindLabel:Record<string,string>={geojson:'GeoJSON',vector:'Вектор GDAL',postgis:'PostGIS',clickhouse:'ClickHouse',geoparquet:'GeoParquet · DuckDB',raster:'Растр GDAL',hillshade:'Рельеф / DEM',unknown:'Неизвестный источник'};
 export const hex=(v:Rgba)=>'#'+v.slice(0,3).map(n=>Math.round(n*255).toString(16).padStart(2,'0')).join('');
 export const rgba=(v:string,a:number):Rgba=>[parseInt(v.slice(1,3),16)/255,parseInt(v.slice(3,5),16)/255,parseInt(v.slice(5,7),16)/255,a];
 export function topoStyle(l:Layer):Style{

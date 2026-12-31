@@ -1,0 +1,26 @@
+services:
+  clickhouse:
+    image: clickhouse/clickhouse-server:25.8
+    profiles: [clickhouse]
+    environment:
+      CLICKHOUSE_USER: storage_writer
+      CLICKHOUSE_PASSWORD: "${MAP_CLICKHOUSE_WRITER_PASSWORD:-}"
+      CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: "1"
+      MAP_CLICKHOUSE_READ_PASSWORD: "${MAP_CLICKHOUSE_READ_PASSWORD:-}"
+    volumes:
+      - clickhouse_storage:/var/lib/clickhouse
+      - type: bind
+        source: ./init-reader.sh
+        target: /docker-entrypoint-initdb.d/init-reader.sh
+        read_only: true
+        bind:
+          create_host_path: false
+    healthcheck:
+      test: ["CMD-SHELL", "clickhouse-client --user \"$$CLICKHOUSE_USER\" --password \"$$CLICKHOUSE_PASSWORD\" --query 'SELECT 1' && clickhouse-client --user storage_reader --password \"$$MAP_CLICKHOUSE_READ_PASSWORD\" --query 'SELECT 1'"]
+      interval: 5s
+      timeout: 5s
+      retries: 60
+    restart: unless-stopped
+    security_opt: [no-new-privileges:true]
+volumes:
+  clickhouse_storage:

@@ -38,6 +38,17 @@ WORKDIR /app
 # Hash-pinned pure Python NOAA WMM2025 legacy-C port; no runtime network calls.
 RUN printf '%s\n' 'pygeomag==1.1.0 --hash=sha256:b08fc5de7ca545721e511f62a342d415a4d76e695fec28ef9ef255e994e6727b' > /tmp/map-wmm-requirements.txt && /usr/bin/python3 -m pip install --no-deps --only-binary=:all: --require-hashes --no-cache-dir --target /opt/map-python -r /tmp/map-wmm-requirements.txt && rm /tmp/map-wmm-requirements.txt
 ENV PYTHONPATH=/opt/map-python
+# Offline alternate GeoParquet source. Optional minimal image via MAP_DUCKDB_SUPPORT=0.
+# Install once at build, with its own interpreter for isolated (-I) workers.
+ARG MAP_DUCKDB_SUPPORT=1
+COPY docker/install-duckdb-spatial.sh /tmp/install-duckdb-spatial.sh
+RUN case "$MAP_DUCKDB_SUPPORT" in \
+      1) apt-get update && apt-get install -y --no-install-recommends python3-venv \
+         && sh /tmp/install-duckdb-spatial.sh && rm -rf /var/lib/apt/lists/* ;; \
+      0) ;; \
+      *) echo "MAP_DUCKDB_SUPPORT must be 0 or 1" >&2; exit 1 ;; \
+    esac && rm /tmp/install-duckdb-spatial.sh
+ENV MAP_DUCKDB_PYTHON=/opt/rustmap/duckdb/bin/python MAP_DUCKDB_SPATIAL_EXTENSION=/opt/rustmap/duckdb/spatial.duckdb_extension
 RUN install -d -o renderer -g renderer /app/projects
 COPY --from=build /out/map-tile-render-gpu /usr/local/bin/map-tile-render-gpu
 COPY --from=tegola-build /rms-tegola-ipc /usr/local/bin/rms-tegola-ipc

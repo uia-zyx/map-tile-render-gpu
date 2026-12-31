@@ -1,0 +1,549 @@
+{
+  "point": {
+    "exact_rows": 4301,
+    "digest": "fd32297ac3a46373fe6deb885b060cdcaaf6cad061d0e5ac90d221f81c9ebb82",
+    "classes": {
+      "aeroway": 1,
+      "amenity": 1142,
+      "barrier": 245,
+      "emergency": 37,
+      "entrance": 106,
+      "healthcare": 3,
+      "highway": 763,
+      "historic": 37,
+      "leisure": 32,
+      "man_made": 102,
+      "natural": 671,
+      "office": 71,
+      "other": 265,
+      "place": 11,
+      "power": 2,
+      "public_transport": 130,
+      "railway": 16,
+      "shop": 257,
+      "sport": 2,
+      "tourism": 199,
+      "transport": 209
+    },
+    "imposm_id_coverage": {
+      "flex_ids": 4301,
+      "imposm_ids": 4298,
+      "common": 4298,
+      "flex_only": 3,
+      "imposm_only": 0,
+      "flex_only_examples": [
+        "n25242940",
+        "n257159250",
+        "n257159255"
+      ],
+      "imposm_only_examples": []
+    },
+    "imposm_tag_keys": 602,
+    "imposm_tag_top": [
+      [
+        "amenity",
+        1142
+      ],
+      [
+        "name",
+        1102
+      ],
+      [
+        "highway",
+        973
+      ],
+      [
+        "natural",
+        671
+      ],
+      [
+        "crossing",
+        603
+      ],
+      [
+        "crossing:markings",
+        473
+      ],
+      [
+        "addr:country",
+        387
+      ],
+      [
+        "addr:street",
+        324
+      ]
+    ]
+  },
+  "line": {
+    "exact_rows": 4142,
+    "digest": "b050cbc9ba46114e9e1bea36cecefd87ecdec97e4b894ccd2a2bba407d9fe8a8",
+    "classes": {
+      "barrier": 114,
+      "boundary": 89,
+      "coastline": 24,
+      "leisure": 1,
+      "man_made": 14,
+      "natural": 12,
+      "other": 42,
+      "power": 30,
+      "public_transport": 51,
+      "rail": 18,
+      "road": 3671,
+      "route": 72,
+      "waterway": 4
+    },
+    "imposm_id_coverage": {
+      "flex_ids": 4142,
+      "imposm_ids": 6144,
+      "common": 4021,
+      "flex_only": 121,
+      "imposm_only": 2123,
+      "flex_only_examples": [
+        "r10561404",
+        "r10561408",
+        "r10561413",
+        "r10691624",
+        "r10696345"
+      ],
+      "imposm_only_examples": [
+        "w1000930352",
+        "w1000930353",
+        "w1001561429",
+        "w1001561430",
+        "w1001561431"
+      ]
+    },
+    "imposm_tag_keys": 464,
+    "imposm_tag_top": [
+      [
+        "highway",
+        3671
+      ],
+      [
+        "name",
+        1704
+      ],
+      [
+        "building",
+        1589
+      ],
+      [
+        "surface",
+        1559
+      ],
+      [
+        "lit",
+        1089
+      ],
+      [
+        "addr:country",
+        1059
+      ],
+      [
+        "footway",
+        694
+      ],
+      [
+        "oneway",
+        684
+      ]
+    ]
+  },
+  "polygon": {
+    "exact_rows": 2275,
+    "digest": "156a1708dfcb58f83b848275b4a5d37c5d67a6ca976c1345d49a2f761fd7c7d7",
+    "classes": {
+      "aeroway": 13,
+      "amenity": 95,
+      "boundary": 12,
+      "building": 1622,
+      "building_part": 62,
+      "green": 163,
+      "landuse": 43,
+      "leisure": 56,
+      "man_made": 46,
+      "natural": 10,
+      "other": 23,
+      "place": 11,
+      "public_transport": 12,
+      "sport": 3,
+      "tourism": 3,
+      "water": 101
+    },
+    "imposm_id_coverage": {
+      "flex_ids": 2275,
+      "imposm_ids": 2375,
+      "common": 2274,
+      "flex_only": 1,
+      "imposm_only": 101,
+      "flex_only_examples": [
+        "r5197022"
+      ],
+      "imposm_only_examples": [
+        "r36990",
+        "w1029383901",
+        "w104865334",
+        "w1082281162",
+        "w1082281175"
+      ]
+    },
+    "imposm_tag_keys": 479,
+    "imposm_tag_top": [
+      [
+        "building",
+        1621
+      ],
+      [
+        "addr:country",
+        1055
+      ],
+      [
+        "name",
+        777
+      ],
+      [
+        "building:levels",
+        531
+      ],
+      [
+        "source",
+        447
+      ],
+      [
+        "addr:city",
+        273
+      ],
+      [
+        "addr:street",
+        243
+      ],
+      [
+        "addr:housenumber",
+        217
+      ]
+    ]
+  },
+  "layout_comparison": {
+    "wkb": {
+      "map_region": {
+        "arbitrary-levels": {
+          "p50_ms": 3.6305955,
+          "p95_ms": 12.342581,
+          "mean_ms": 6.33147040625
+        },
+        "roads": {
+          "p50_ms": 4.962022,
+          "p95_ms": 22.233746,
+          "mean_ms": 6.31702296875
+        },
+        "water": {
+          "p50_ms": 1.2556284999999998,
+          "p95_ms": 6.603831,
+          "mean_ms": 1.96362878125
+        },
+        "poi": {
+          "p50_ms": 3.965148,
+          "p95_ms": 9.815891,
+          "mean_ms": 5.34844259375
+        },
+        "all-lines": {
+          "p50_ms": 15.786836000000001,
+          "p95_ms": 43.000075,
+          "mean_ms": 17.780501125
+        },
+        "all-polygons": {
+          "p50_ms": 5.4702765,
+          "p95_ms": 19.945325,
+          "mean_ms": 7.22945484375
+        },
+        "places": {
+          "p50_ms": 0.862567,
+          "p95_ms": 6.277671,
+          "mean_ms": 1.76106053125
+        },
+        "waterways": {
+          "p50_ms": 1.300386,
+          "p95_ms": 11.167389,
+          "mean_ms": 3.117806625
+        },
+        "buildings": {
+          "p50_ms": 3.2328115000000004,
+          "p95_ms": 12.073797,
+          "mean_ms": 5.05538621875
+        },
+        "landcover": {
+          "p50_ms": 1.9640185,
+          "p95_ms": 11.100994,
+          "mean_ms": 4.57990084375
+        },
+        "overview": {
+          "p50_ms": 0.8746105,
+          "p95_ms": 2.844448,
+          "mean_ms": 1.4479193125
+        },
+        "arbitrary-surface": {
+          "p50_ms": 4.0267805,
+          "p95_ms": 13.956448,
+          "mean_ms": 6.0558128125
+        },
+        "ALL": {
+          "p50_ms": 2.1486264999999998,
+          "p95_ms": 20.294369,
+          "mean_ms": 5.582367255208333
+        }
+      },
+      "direct_layout": {
+        "arbitrary-levels": {
+          "p50_ms": 3.794897,
+          "p95_ms": 9.480397,
+          "mean_ms": 4.29336653125
+        },
+        "roads": {
+          "p50_ms": 4.850955,
+          "p95_ms": 11.622629,
+          "mean_ms": 5.20908246875
+        },
+        "water": {
+          "p50_ms": 1.1467589999999999,
+          "p95_ms": 4.038364,
+          "mean_ms": 1.67817365625
+        },
+        "poi": {
+          "p50_ms": 3.021839,
+          "p95_ms": 11.22464,
+          "mean_ms": 3.9427880625
+        },
+        "all-lines": {
+          "p50_ms": 17.373337,
+          "p95_ms": 41.87317,
+          "mean_ms": 19.05736921875
+        },
+        "all-polygons": {
+          "p50_ms": 6.082843,
+          "p95_ms": 20.357064,
+          "mean_ms": 7.48218478125
+        },
+        "places": {
+          "p50_ms": 1.0520575,
+          "p95_ms": 5.415785,
+          "mean_ms": 1.65068459375
+        },
+        "waterways": {
+          "p50_ms": 1.0609700000000002,
+          "p95_ms": 5.012639,
+          "mean_ms": 1.825691125
+        },
+        "buildings": {
+          "p50_ms": 3.1555204999999997,
+          "p95_ms": 13.409766,
+          "mean_ms": 5.022708875
+        },
+        "landcover": {
+          "p50_ms": 1.8685045,
+          "p95_ms": 8.268474,
+          "mean_ms": 4.03631396875
+        },
+        "overview": {
+          "p50_ms": 0.803714,
+          "p95_ms": 4.22303,
+          "mean_ms": 1.2609293125
+        },
+        "arbitrary-surface": {
+          "p50_ms": 5.2708265,
+          "p95_ms": 15.516174,
+          "mean_ms": 6.20839971875
+        },
+        "ALL": {
+          "p50_ms": 2.2963199999999997,
+          "p95_ms": 17.298474,
+          "mean_ms": 5.138974359375
+        }
+      }
+    },
+    "mvt": {
+      "map_region": {
+        "buildings": {
+          "p50_ms": 6.038877,
+          "p95_ms": 28.067899,
+          "mean_ms": 11.1344915625
+        },
+        "waterways": {
+          "p50_ms": 1.161842,
+          "p95_ms": 3.140723,
+          "mean_ms": 1.41537975
+        },
+        "all-lines": {
+          "p50_ms": 17.001387,
+          "p95_ms": 43.010171,
+          "mean_ms": 23.942832499999998
+        },
+        "places": {
+          "p50_ms": 0.9714054999999999,
+          "p95_ms": 4.018058,
+          "mean_ms": 1.615791
+        },
+        "water": {
+          "p50_ms": 1.5807965,
+          "p95_ms": 3.973946,
+          "mean_ms": 1.74465496875
+        },
+        "overview": {
+          "p50_ms": 0.919573,
+          "p95_ms": 2.888184,
+          "mean_ms": 1.259024625
+        },
+        "poi": {
+          "p50_ms": 4.752567,
+          "p95_ms": 17.482561,
+          "mean_ms": 5.36807196875
+        },
+        "roads": {
+          "p50_ms": 4.3809825,
+          "p95_ms": 13.699803,
+          "mean_ms": 5.00654046875
+        },
+        "all-polygons": {
+          "p50_ms": 11.750043000000002,
+          "p95_ms": 112.03305,
+          "mean_ms": 21.5116654375
+        },
+        "landcover": {
+          "p50_ms": 2.6229395,
+          "p95_ms": 10.009713,
+          "mean_ms": 3.45603315625
+        },
+        "arbitrary-surface": {
+          "p50_ms": 5.445313499999999,
+          "p95_ms": 16.049771,
+          "mean_ms": 5.84284975
+        },
+        "arbitrary-levels": {
+          "p50_ms": 4.936268500000001,
+          "p95_ms": 12.29517,
+          "mean_ms": 5.06021565625
+        },
+        "ALL": {
+          "p50_ms": 2.0961524999999996,
+          "p95_ms": 26.450977,
+          "mean_ms": 7.279795903645834
+        }
+      },
+      "direct_layout": {
+        "buildings": {
+          "p50_ms": 5.354232,
+          "p95_ms": 37.292521,
+          "mean_ms": 9.8337696875
+        },
+        "waterways": {
+          "p50_ms": 0.863333,
+          "p95_ms": 4.031814,
+          "mean_ms": 1.26597771875
+        },
+        "all-lines": {
+          "p50_ms": 15.676054,
+          "p95_ms": 50.58386,
+          "mean_ms": 19.479123625
+        },
+        "places": {
+          "p50_ms": 0.816824,
+          "p95_ms": 3.797771,
+          "mean_ms": 1.245045125
+        },
+        "water": {
+          "p50_ms": 1.4411575,
+          "p95_ms": 4.770705,
+          "mean_ms": 1.7751914687500001
+        },
+        "overview": {
+          "p50_ms": 0.988086,
+          "p95_ms": 3.392231,
+          "mean_ms": 1.26859740625
+        },
+        "poi": {
+          "p50_ms": 3.862378,
+          "p95_ms": 15.026007,
+          "mean_ms": 4.7664903125
+        },
+        "roads": {
+          "p50_ms": 4.48911,
+          "p95_ms": 17.515251,
+          "mean_ms": 5.30212990625
+        },
+        "all-polygons": {
+          "p50_ms": 10.008795,
+          "p95_ms": 48.557352,
+          "mean_ms": 16.32013596875
+        },
+        "landcover": {
+          "p50_ms": 2.8829554999999996,
+          "p95_ms": 8.116616,
+          "mean_ms": 3.058887
+        },
+        "arbitrary-surface": {
+          "p50_ms": 6.170083,
+          "p95_ms": 24.079787,
+          "mean_ms": 7.094243375
+        },
+        "arbitrary-levels": {
+          "p50_ms": 5.2301905,
+          "p95_ms": 13.07986,
+          "mean_ms": 5.214587875
+        },
+        "ALL": {
+          "p50_ms": 2.4107000000000003,
+          "p95_ms": 28.31402,
+          "mean_ms": 6.3853482890625
+        }
+      }
+    }
+  },
+  "exact_query_pairs": 768,
+  "sizes_bytes": {
+    "imposm": 8978432,
+    "direct_layout": 5881856,
+    "map_region": 4636672
+  },
+  "imposm_tables": {
+    "osm_admin": 11,
+    "osm_aeroways": 0,
+    "osm_all_lines": 6144,
+    "osm_all_points": 4298,
+    "osm_all_polygons": 2375,
+    "osm_amenities": 25,
+    "osm_barrierpoints": 204,
+    "osm_barrierways": 101,
+    "osm_buildings": 1621,
+    "osm_housenumbers": 262,
+    "osm_housenumbers_interpolated": 0,
+    "osm_landusages": 355,
+    "osm_places": 11,
+    "osm_roads": 3667,
+    "osm_transport_areas": 15,
+    "osm_transport_points": 120,
+    "osm_waterareas": 97,
+    "osm_waterways": 4
+  },
+  "road_plan": [
+    [
+      "Sort"
+    ],
+    [
+      "  Sort Key: planet_osm_line.id, (st_asewkb(planet_osm_line.way))"
+    ],
+    [
+      "  ->  Bitmap Heap Scan on planet_osm_line_roads planet_osm_line"
+    ],
+    [
+      "        Recheck Cond: ((kind = 'road'::text) AND (category = ANY ('{primary,secondary,tertiary,residential,service}'::text[])))"
+    ],
+    [
+      "        Filter: (way && '0103000020110F000001000000050000001CC3217C2D9C28417582FC73869D54411CC3217C2D9C2841977A8764BEC3544126847900EDCD2941977A8764BEC3544126847900EDCD29417582FC73869D54411CC3217C2D9C28417582FC73869D5441'::geometry)"
+    ],
+    [
+      "        ->  Bitmap Index Scan on planet_osm_line_roads_kind_category_idx"
+    ],
+    [
+      "              Index Cond: ((kind = 'road'::text) AND (category = ANY ('{primary,secondary,tertiary,residential,service}'::text[])))"
+    ]
+  ]
+}

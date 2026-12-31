@@ -1,0 +1,43 @@
+# Run from examples with --project-directory . and explicit profile.
+name: "${COMPOSE_PROJECT_NAME:-map-regional-storage}"
+services:
+  geoparquet-importer: &importer
+    profiles: [geoparquet]
+    image: "${MAP_STORAGE_IMPORTER_IMAGE:-map-storage-importer:local}"
+    build:
+      context: .
+      dockerfile: import/storage/Dockerfile
+    user: "${MAP_UID:-1000}:${MAP_GID:-1000}"
+    command: ["--storage","geoparquet","--pbf","/data/source.osm.pbf","--root","/generations","--partition-zoom","${OSM_PARTITION_ZOOM:-8}","--max-gib","${OSM_MAX_STORAGE_PBF_GIB:-1024}","--sha256","${OSM_SHA256:-}"]
+    volumes:
+      - type: bind
+        source: "${OSM_PBF:-./store/vector/region.osm.pbf}"
+        target: /data/source.osm.pbf
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: "${MAP_GENERATIONS_HOST_DIR:-./store/storage-generations}"
+        target: /generations
+        bind:
+          create_host_path: false
+    restart: "no"
+    security_opt: [no-new-privileges:true]
+  clickhouse-importer:
+    <<: *importer
+    profiles: [clickhouse]
+    depends_on:
+      clickhouse:
+        condition: service_healthy
+    command: ["--storage","clickhouse","--pbf","/data/source.osm.pbf","--root","/generations","--partition-zoom","${OSM_PARTITION_ZOOM:-8}","--max-gib","${OSM_MAX_STORAGE_PBF_GIB:-1024}","--sha256","${OSM_SHA256:-}"]
+    environment:
+      MAP_CLICKHOUSE_URL: http://clickhouse:8123/
+      MAP_CLICKHOUSE_WRITER_USER: storage_writer
+      MAP_CLICKHOUSE_WRITER_PASSWORD: "${MAP_CLICKHOUSE_WRITER_PASSWORD:-}"
+      MAP_CLICKHOUSE_READ_USER: storage_reader
+  clickhouse:
+    extends:
+      file: ./import/storage/compose.clickhouse.yml
+      service: clickhouse
+volumes:
+  clickhouse_storage:

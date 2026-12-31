@@ -1,0 +1,180 @@
+{
+  "point": {
+    "rows": 4301,
+    "old_tags_subset": true,
+    "additional_distinct_keys": 553,
+    "new_tag_query": {
+      "crossing:markings": 473
+    },
+    "top_added": [
+      [
+        "crossing:markings",
+        473
+      ],
+      [
+        "addr:country",
+        387
+      ],
+      [
+        "addr:street",
+        324
+      ],
+      [
+        "source",
+        317
+      ],
+      [
+        "addr:housenumber",
+        262
+      ],
+      [
+        "bus",
+        247
+      ],
+      [
+        "crossing_ref",
+        247
+      ],
+      [
+        "addr:postcode",
+        229
+      ],
+      [
+        "phone",
+        227
+      ],
+      [
+        "website",
+        225
+      ],
+      [
+        "opening_hours",
+        222
+      ],
+      [
+        "backrest",
+        205
+      ]
+    ]
+  },
+  "line": {
+    "rows": 4142,
+    "old_tags_subset": true,
+    "additional_distinct_keys": 655,
+    "new_tag_query": {
+      "wikidata": 579
+    },
+    "top_added": [
+      [
+        "wikidata",
+        579
+      ],
+      [
+        "crossing:markings",
+        310
+      ],
+      [
+        "name:etymology:wikidata",
+        280
+      ],
+      [
+        "handrail",
+        248
+      ],
+      [
+        "source",
+        243
+      ],
+      [
+        "name:etymology",
+        152
+      ],
+      [
+        "type",
+        121
+      ],
+      [
+        "ramp",
+        103
+      ],
+      [
+        "level",
+        103
+      ],
+      [
+        "operator",
+        95
+      ],
+      [
+        "step_count",
+        87
+      ],
+      [
+        "cycleway:both",
+        82
+      ]
+    ]
+  },
+  "polygon": {
+    "rows": 2275,
+    "old_tags_subset": true,
+    "additional_distinct_keys": 403,
+    "new_tag_query": {
+      "addr:country": 1045
+    },
+    "top_added": [
+      [
+        "addr:country",
+        1045
+      ],
+      [
+        "source",
+        440
+      ],
+      [
+        "addr:city",
+        271
+      ],
+      [
+        "addr:street",
+        242
+      ],
+      [
+        "addr:housenumber",
+        216
+      ],
+      [
+        "addr:postcode",
+        140
+      ],
+      [
+        "area",
+        92
+      ],
+      [
+        "wikidata",
+        89
+      ],
+      [
+        "type",
+        63
+      ],
+      [
+        "wall",
+        59
+      ],
+      [
+        "wikipedia",
+        43
+      ],
+      [
+        "parking",
+        38
+      ]
+    ]
+  },
+  "sizes": {
+    "alltags": 5193728,
+    "map_region": 4636672
+  }
+}

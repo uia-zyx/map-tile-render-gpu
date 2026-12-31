@@ -243,7 +243,7 @@ impl DiskCache {
         for layer in &app.layers {
             // Vector MBTiles is a configured immutable-at-runtime source.
             // Persisted namespaces need a dedicated source revision contract.
-            if layer.cfg.vector_mbtiles.is_some()||layer.cfg.raster_mbtiles.is_some(){return None;}
+            if layer.cfg.vector_mbtiles.is_some()||layer.cfg.raster_mbtiles.is_some()||layer.cfg.source_store.is_some(){return None;}
             if let Some(dsn)=layer.dsn.as_deref() {
                 let db:tokio_postgres::Config=dsn.parse().ok()?;
                 db.get_user()?; // implicit OS roles are not a stable persistent namespace

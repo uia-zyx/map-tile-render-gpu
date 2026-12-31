@@ -188,6 +188,9 @@ fn digest(bytes: impl AsRef<[u8]>) -> [u8;32] { let value=Sha256::digest(bytes.a
 /// and effective inherited predicate WITHOUT retaining credentials in keys.
 pub(super) fn source_identities(layers:&[Layer])->anyhow::Result<Vec<Option<SourceIdentity>>> {
     layers.iter().map(|l| {
+        if let Some(store)=&l.cfg.source_store{
+            return Ok(Some(SourceIdentity{source:store.identity()?,filter:digest(serde_json::to_vec(&store.filter)?)}));
+        }
         let Some(dsn)=l.dsn.as_deref() else{return Ok(None)};
         let (source,filter)=if let Some(q)=&l.query{(serde_json::to_vec(&("query",&l.cache_source_alias,dsn,q.source_id(),&q.fingerprint,&q.data_revision))?,serde_json::to_vec(&q.filter)?)}else{match &l.catalog_leaf{
             Some(b)=>(serde_json::to_vec(&("catalog",&l.cache_source_alias,dsn,b.source_id(),&b.table))?,
@@ -390,6 +393,15 @@ pub(super) fn saved_composite_bbox(style:&map_tile_render_gpu::geometry::Style,t
 pub(super) async fn fetch_vector_diagnostic_with_tile(app:&Shared,idx:usize,bbox:[f64;4],zoom:Option<(&FeatureZoom,u8)>,mask_filter:Option<&MaskFilter>,fresh:bool,memo:Option<&FailureMemo>,tile:Option<map_tile_render_gpu::tile::Tile>,group:Option<&GroupBatch>,style:Option<&map_tile_render_gpu::geometry::Style>)->Result<FetchedVector,SourceRenderFailure>{
     let l = &app.layers[idx];
     let source_started = std::time::Instant::now();
+    if let Some(store)=&l.cfg.source_store{
+        let cache=&app.source_cache;
+        cache.queries.fetch_add(1,Ordering::Relaxed);
+        let result=store.fetch(bbox,zoom).await;
+        return match result{
+            Ok(data)=>{cache.completed.fetch_add(1,Ordering::Relaxed);super::observability::layer_stage("native_source_store",&l.cfg.id,idx,source_started.elapsed(),"direct_uncached");Ok(FetchedVector::plain(data))},
+            Err(e)=>{cache.failures.fetch_add(1,Ordering::Relaxed);let kind=e.downcast_ref::<SourceFailure>().map(|v|v.0);let strict=if let Some(detail)=e.downcast_ref::<map_tile_render_gpu::data::native_store::NativeStoreError>(){super::ApiErrorData::typed(if detail.code=="duckdb_spatial_unavailable"{axum::http::StatusCode::SERVICE_UNAVAILABLE}else{axum::http::StatusCode::UNPROCESSABLE_ENTITY},detail.message,detail.code,detail.code=="duckdb_spatial_unavailable")}else{fail(e)}.at("native_source_store",Some(&l.cfg.id));match kind{Some(kind)=>Err(SourceRenderFailure::Recoverable{kind,source_idx:idx,strict}),None=>Err(SourceRenderFailure::Fatal(strict))}}
+        };
+    }
     let dsn = l
         .dsn
         .as_deref()

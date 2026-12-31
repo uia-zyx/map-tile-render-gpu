@@ -128,7 +128,7 @@ pub(crate) const LEGACY_ORIGINAL_FEATURE_WKB:usize=65536;
 /// Caucasus 1.46 MiB page without truncating or simplifying its polygons.
 pub(crate) const PREVIOUS_ORIGINAL_FEATURE_WKB:usize=1024*1024;
 pub(crate) const MAX_ORIGINAL_FEATURE_WKB:usize=MAX_PROJECT_DECODED_BYTES/16;
-fn decode_exact(bytes:&[u8])->Result<(Geometry,usize,usize)>{
+pub(crate) fn decode_exact(bytes:&[u8])->Result<(Geometry,usize,usize)>{
     let mut d=Decoder{bytes,at:0,vertices:0,components:0,preserve_precision:true};
     let geometry=Geometry::new(d.shape(1)?);ensure!(d.at==bytes.len(),"WKB trailing bytes");Ok((geometry,d.vertices,d.components))
 }

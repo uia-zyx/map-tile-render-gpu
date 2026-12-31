@@ -202,6 +202,8 @@ pub async fn generate(
             Kind::Geojson => "geojson_vector",
             Kind::Vector => "vector",
             Kind::Postgis => "postgis_vector",
+            Kind::Clickhouse => "clickhouse_vector",
+            Kind::Geoparquet => "geoparquet_vector",
             _ => unreachable!(),
         };
         let provider = s.ai.selected_provider().ok_or_else(|| {

@@ -131,7 +131,7 @@ async fn prepare_scenes(app:&Shared,view:Tile,pad:f64,ids:&[usize],has_measured_
  for (rank,&idx) in ids.iter().enumerate().filter(|_|has_measured_coverage){
   let layer=&app.layers[idx];let mut style=layer.cfg.style.clone();
   let mut hint=building_hint(&layer.cfg.id);
-  let scene=if let Some(scene)=layer.scene.clone(){scene}else if layer.dsn.is_some(){
+  let scene=if let Some(scene)=layer.scene.clone(){scene}else if layer.dsn.is_some()||layer.cfg.source_store.is_some(){
     if tegola_live::required(&app,layer){let rt=tegola_live::active(&app)?;
       if !rt.oblique_complete_geometry(idx)&&style.scene3d.as_ref().is_none_or(|v|v.role==Role::Auto||v.role==Role::Building){
         // A clipped MVT polygon has artificial tile-edge rings, not actual

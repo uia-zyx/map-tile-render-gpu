@@ -1,0 +1,36 @@
+# Merge with examples/compose.yml; only selected renderer and optional ClickHouse are started.
+# Requires Compose 2.24.4+ (!reset tag).
+x-alt-env: &alt-env
+  MAP_TEGOLA_EXAMPLE_BOOTSTRAP: "0"
+  MAP_TEGOLA_ACTIVATION: "0"
+  MAP_EXAMPLE_SEED_PRESETS: "0"
+  MAP_CLICKHOUSE_URL: http://clickhouse:8123/
+  MAP_CLICKHOUSE_READ_USER: storage_reader
+  MAP_CLICKHOUSE_READ_PASSWORD: "${MAP_CLICKHOUSE_READ_PASSWORD:-}"
+services:
+  db:
+    profiles: [postgis]
+  renderer:
+    depends_on: !reset {}
+    environment: *alt-env
+  renderer-cpu:
+    depends_on: !reset {}
+    environment: *alt-env
+  renderer-nvidia:
+    depends_on: !reset {}
+    environment: *alt-env
+  renderer-drm:
+    depends_on: !reset {}
+    environment: *alt-env
+  renderer-wslg:
+    depends_on: !reset {}
+    environment: *alt-env
+  renderer-cuda:
+    depends_on: !reset {}
+    environment: *alt-env
+  clickhouse:
+    extends:
+      file: ./import/storage/compose.clickhouse.yml
+      service: clickhouse
+volumes:
+  clickhouse_storage:

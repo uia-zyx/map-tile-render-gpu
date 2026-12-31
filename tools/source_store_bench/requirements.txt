@@ -1,0 +1,5 @@
+duckdb==1.4.3
+chdb==3.7.2
+pyarrow==20.0.0
+psycopg[binary]==3.2.9
+shapely==2.1.2

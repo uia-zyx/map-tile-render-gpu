@@ -121,6 +121,8 @@ enum Kind {
     Geojson,
     Vector,
     Postgis,
+    Clickhouse,
+    Geoparquet,
     Raster,
     Hillshade,
 }
@@ -142,6 +144,8 @@ struct LayerConfig {
     /// The indexed source geometry and filter stay unchanged.
     #[serde(default)]
     postgis_simplify_m: Option<f64>,
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    source_store: Option<map_tile_render_gpu::data::native_store::SourceStoreConfig>,
     #[serde(default,skip_serializing_if="Option::is_none")]
     vector_mbtiles:Option<vector_mbtiles::Settings>,
     #[serde(skip)]
@@ -510,6 +514,7 @@ impl App {
                 );
             }
             if c.vector_mbtiles.is_some() && (!matches!(c.kind,Kind::Vector)||c.dsn_env.is_some()||c.table.is_some()||c.geometry_column.is_some()) {bail!("vector_mbtiles requires kind vector and a configured local path");}
+            anyhow::ensure!(c.source_store.is_some()==matches!(c.kind,Kind::Clickhouse|Kind::Geoparquet),"source_store is required only for ClickHouse/GeoParquet sources");
             match c.kind {
                 Kind::Geojson | Kind::Vector => {
                     let p = c.path.as_deref().context("vector path required")?;
@@ -559,6 +564,12 @@ impl App {
                             bail!("PostGIS table/geometry_column required")
                         }
                     }
+                }
+                Kind::Clickhouse | Kind::Geoparquet => {
+                    use map_tile_render_gpu::data::native_store::StoreKind;
+                    anyhow::ensure!(c.geometry_column.is_none()&&c.vector_mbtiles.is_none()&&c.raster_mbtiles.is_none(),"native source geometry schema is fixed");
+                    let kind=if matches!(c.kind,Kind::Clickhouse){StoreKind::Clickhouse}else{StoreKind::Geoparquet};
+                    c.source_store.as_mut().context("missing native source store")?.prepare(kind,c.path.as_deref(),c.table.as_deref(),c.dsn_env.as_deref())?;
                 }
                 Kind::Raster | Kind::Hillshade => {
                     if let Some(meta)=&c.raster_mbtiles{anyhow::ensure!(matches!(c.kind,Kind::Raster),"mounted raster MBTiles requires raster kind");vector_mbtiles::verify_raster_revision(c.path.as_deref().context("raster MBTiles path required")?,meta)?;}
@@ -691,7 +702,7 @@ impl App {
             if let Some(mask)=&s.spatial_mask{
                 for source in mask.sources.iter().filter(|source|source.active(tile.z)){
                     if let Some(dependency)=self.ids.get(&source.layer_id).map(|&i|&self.layers[i]){
-                        if dependency.dsn.is_some(){
+                        if dependency.dsn.is_some()||dependency.cfg.source_store.is_some(){
                             dynamic_mask=true;
                             tegola_mask|=tegola_live::required(self,dependency);
                         }
@@ -705,7 +716,7 @@ impl App {
         let cache_started=std::time::Instant::now();
         // Each independent raw-source cache must bypass the older unversioned
         // layer PNG. A pure-vector project with neither cache still uses it.
-        let source_cached=dynamic_mask||l.dsn.is_some()
+        let source_cached=dynamic_mask||l.dsn.is_some()||l.cfg.source_store.is_some()
             || (matches!(l.cfg.kind,Kind::Raster|Kind::Hillshade)&&l.cfg.raster_mbtiles.is_none()&&map_tile_render_gpu::raster_cache::configured());
         if !self.direct_sql && style.is_none() && !source_cached {
             let mut cache=self.cache.lock().unwrap();
@@ -978,6 +989,7 @@ async fn layers(State(s): State<Shared>) -> Json<Vec<serde_json::Value>> {
     Json(s.layers.iter().map(|l|{
         let c=&l.cfg;
         let mut val=serde_json::json!({"id":c.id,"title":c.title,"kind":c.kind,"visible":c.visible,"opacity":c.opacity,"blend_mode":c.blend_mode,"min_zoom":c.min_zoom,"max_zoom":c.max_zoom,"min_scale_denominator":c.min_scale_denominator,"max_scale_denominator":c.max_scale_denominator,"mvt_eligible":mvt::supported(l),"aggregate_mvt_eligible":mvt::aggregate_supported(l),"queryable":inspector::queryable(l),"attributes_queryable":inspector::attributes_queryable(l)});
+        if let Some(store)=&c.source_store{val["source_revision"]=serde_json::json!(store.revision);val["source_access"]=serde_json::json!("direct-uncached");val["source_filter_profile"]=serde_json::json!("typed-json-properties");}
         if matches!(c.kind,Kind::Raster){val["raster_display"]=serde_json::to_value(c.raster_display.clone().unwrap_or_default()).unwrap();}
         if let Some(meta)=&c.raster_mbtiles{val["external_mbtiles"]=serde_json::json!(external_mbtiles::registered(&c.id));val["raster_tile_format"]=serde_json::json!(meta.format);val["raster_tile_native_size"]=serde_json::json!(meta.tile_size);val["raster_tile_native_zoom"]=serde_json::json!([meta.min_zoom,meta.max_zoom]);val["raster_tile_bounds"]=serde_json::json!(meta.bounds);}
         if matches!(c.kind,Kind::Hillshade){val["hillshade"]=serde_json::to_value(c.hillshade.clone().unwrap_or_default()).unwrap();}
@@ -1126,7 +1138,7 @@ pub(crate) async fn run() -> Result<()> {
     // already prepares configured label faces; other outlines are lazy.
     let font_count = labels::available_fonts().len();
     tracing::info!(target: "map_tile_render_gpu", font_count, backend=%app.backend,adapter=?app.adapter,software=app.software,layers=app.layers.len(),"map renderer ready");
-    tracing::info!(target:"map_tile_render_gpu", "Tegola is the only generated vector cache; direct external sources are uncached");
+    tracing::info!(target:"map_tile_render_gpu", "Tegola is the only generated vector cache; direct external source stores are uncached");
     let catalog_router = catalog::router(app.catalog.clone());
     let pattern_router = pattern::router(app.patterns.clone());
     let project_store = map_tile_render_gpu::project::ProjectStore::from_env()?;

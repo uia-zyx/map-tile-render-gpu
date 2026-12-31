@@ -19,7 +19,7 @@ fn base_queryable(l:&Layer)->bool{
 pub(super) fn attributes_queryable(l:&Layer)->bool{base_queryable(l)&&(l.scene.is_some()||l.catalog_leaf.is_some()&&l.overlay.is_none())}
 fn possible(l:&Layer,z:u8,shared:bool)->bool{l.scene.as_ref().map_or_else(||l.cfg.style.inspection_possible(z,None,shared),|s|s.inspection_possible(&l.cfg.style,z,shared))}
 pub(super) fn queryable(l:&Layer)->bool{
-    base_queryable(l) && (l.scene.is_some()||l.dsn.is_some()) && (l.cfg.min_zoom..=l.cfg.max_zoom).any(|z|possible(l,z,false))
+    base_queryable(l) && (l.scene.is_some()||l.dsn.is_some()||l.cfg.source_store.is_some()) && (l.cfg.min_zoom..=l.cfg.max_zoom).any(|z|possible(l,z,false))
 }
 fn available(l:&Layer,z:u8,scale:f64,shared:bool)->bool{queryable(l)&&(l.cfg.min_zoom..=l.cfg.max_zoom).contains(&z)&&l.cfg.scale_range().includes(scale)&&possible(l,z,shared)}
 fn feature(l:&Layer,mut item:Feature)->Value{

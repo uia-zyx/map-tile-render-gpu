@@ -51,8 +51,19 @@ fi
 export MAP_CONFIG
 # Validated full snapshots are immutable under the read-only region_reader;
 # the active pointer is rechecked before final PNG cache lookup/admission.
-export MAP_POSTGIS_FINAL_STATIC_GENERATION="$g"
-export MAP_POSTGIS_FINAL_STATIC_POINTER=/generations/active
+source_storage=$(/usr/bin/python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("storage","postgis"))' "/generations/$g/manifest.json")
+case "$source_storage" in
+  postgis)
+    export MAP_POSTGIS_FINAL_STATIC_GENERATION="$g"
+    export MAP_POSTGIS_FINAL_STATIC_POINTER=/generations/active
+    ;;
+  geoparquet|clickhouse)
+    # Alternative generation is not a PostGIS/Tegola generation.
+    unset MAP_POSTGIS_FINAL_STATIC_GENERATION MAP_POSTGIS_FINAL_STATIC_POINTER
+    export MAP_TEGOLA_EXAMPLE_BOOTSTRAP=0 MAP_TEGOLA_ACTIVATION=0 MAP_EXAMPLE_SEED_PRESETS=0
+    ;;
+  *) invalid "unsupported source storage" ;;
+esac
 # Source generation is independent of paint revisions; rotate with validated import.
 export MAP_SOURCE_REVISION="regional-$g${MAP_SOURCE_REVISION:+-$MAP_SOURCE_REVISION}"
 export MAP_DISK_TILE_CACHE_EPOCH="regional-$g${MAP_DISK_TILE_CACHE_EPOCH:+-$MAP_DISK_TILE_CACHE_EPOCH}"
