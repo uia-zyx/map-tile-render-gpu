@@ -385,15 +385,27 @@ fn plan(req: &MapRequest) -> Plan {
 fn composite(dst: &mut Rgba<u8>, src: Rgba<u8>, opacity: f32) {
     BlendMode::Normal.pixel(&mut dst.0, &src.0, opacity);
 }
+#[derive(Clone, Copy)]
+struct AxisSample {
+    lo: u32,
+    hi: u32,
+    fraction: f32,
+}
+impl AxisSample {
+    fn new(coordinate: f64, size: u32) -> Self {
+        let v = coordinate.clamp(0., (size - 1) as f64);
+        let lo = v.floor() as u32;
+        Self { lo, hi: (lo + 1).min(size - 1), fraction: (v - lo as f64) as f32 }
+    }
+}
+#[cfg(test)]
 fn sample(img: &RgbaImage, x: f64, y: f64) -> Rgba<u8> {
-    let x = x.clamp(0., (img.width() - 1) as f64);
-    let y = y.clamp(0., (img.height() - 1) as f64);
-    let ix = x.floor() as u32;
-    let iy = y.floor() as u32;
-    let jx = (ix + 1).min(img.width() - 1);
-    let jy = (iy + 1).min(img.height() - 1);
-    let dx = (x - ix as f64) as f32;
-    let dy = (y - iy as f64) as f32;
+    sample_axes(img, AxisSample::new(x, img.width()), AxisSample::new(y, img.height()))
+}
+#[inline]
+fn sample_axes(img: &RgbaImage, x: AxisSample, y: AxisSample) -> Rgba<u8> {
+    let (ix, jx, dx) = (x.lo, x.hi, x.fraction);
+    let (iy, jy, dy) = (y.lo, y.hi, y.fraction);
     let mut p = [0f32; 4];
     for (px, w) in [
         (img.get_pixel(ix, iy), (1. - dx) * (1. - dy)),
@@ -418,26 +430,37 @@ fn sample(img: &RgbaImage, x: f64, y: f64) -> Rgba<u8> {
         alpha,
     ])
 }
-fn map_image(mosaic: RgbaImage, req: MapRequest, p: Plan) -> Result<Vec<u8>, image::ImageError> {
+fn map_rgba(mosaic: &RgbaImage, req: &MapRequest, p: Plan) -> RgbaImage {
     let mut dest = RgbaImage::new(req.width, req.height);
     let [left, _, _, top] = p.bounds();
     let meters_per_pixel = p.span() / SIZE as f64;
     let [minx, miny, maxx, maxy] = req.bbox;
-    for (x, y, out) in dest.enumerate_pixels_mut() {
+    // The WMS coordinate transform is separable. Compute each column and
+    // row once, with exactly the former f64 arithmetic, clamp, and f32
+    // fraction. No change to sampling positions or bilinear alpha math.
+    let xs = (0..req.width).map(|x| {
         let merc_x = minx + (x as f64 + 0.5) * (maxx - minx) / req.width as f64;
+        AxisSample::new((merc_x - left) / meters_per_pixel - 0.5, mosaic.width())
+    }).collect::<Vec<_>>();
+    let ys = (0..req.height).map(|y| {
         let merc_y = maxy - (y as f64 + 0.5) * (maxy - miny) / req.height as f64;
-        let rgba = sample(
-            &mosaic,
-            (merc_x - left) / meters_per_pixel - 0.5,
-            (top - merc_y) / meters_per_pixel - 0.5,
-        );
-        if req.transparent {
-            *out = rgba
-        } else {
-            *out = Rgba([req.background[0], req.background[1], req.background[2], 255]);
-            composite(out, rgba, 1.)
+        AxisSample::new((top - merc_y) / meters_per_pixel - 0.5, mosaic.height())
+    }).collect::<Vec<_>>();
+    for (row, y) in dest.rows_mut().zip(ys) {
+        for (out, x) in row.zip(xs.iter().copied()) {
+            let rgba = sample_axes(mosaic, x, y);
+            if req.transparent {
+                *out = rgba
+            } else {
+                *out = Rgba([req.background[0], req.background[1], req.background[2], 255]);
+                composite(out, rgba, 1.)
+            }
         }
     }
+    dest
+}
+fn map_image(mosaic: RgbaImage, req: MapRequest, p: Plan) -> Result<Vec<u8>, image::ImageError> {
+    let dest = map_rgba(&mosaic, &req, p);
     let mut data = Vec::new();
     PngEncoder::new(&mut data).write_image(
         dest.as_raw(),
@@ -1144,6 +1167,106 @@ mod tests {
         req.bbox=[-ORIGIN,-ORIGIN,ORIGIN,ORIGIN];req.height=1;
         assert!(plan_large(&req).is_ok());
     }
+    fn old_wms_sample(img: &RgbaImage, x: f64, y: f64) -> Rgba<u8> {
+        let x = x.clamp(0., (img.width() - 1) as f64);
+        let y = y.clamp(0., (img.height() - 1) as f64);
+        let ix = x.floor() as u32;
+        let iy = y.floor() as u32;
+        let jx = (ix + 1).min(img.width() - 1);
+        let jy = (iy + 1).min(img.height() - 1);
+        let dx = (x - ix as f64) as f32;
+        let dy = (y - iy as f64) as f32;
+        let mut p = [0f32; 4];
+        for (px, w) in [
+            (img.get_pixel(ix, iy), (1. - dx) * (1. - dy)),
+            (img.get_pixel(jx, iy), dx * (1. - dy)),
+            (img.get_pixel(ix, jy), (1. - dx) * dy),
+            (img.get_pixel(jx, jy), dx * dy),
+        ] {
+            let a = px[3] as f32 / 255.;
+            for c in 0..3 {
+                p[c] += px[c] as f32 * a * w
+            }
+            p[3] += a * w;
+        }
+        let alpha = (p[3] * 255.).round() as u8;
+        if alpha == 0 {
+            return Rgba([0; 4]);
+        }
+        Rgba([
+            (p[0] / p[3]).round() as u8,
+            (p[1] / p[3]).round() as u8,
+            (p[2] / p[3]).round() as u8,
+            alpha,
+        ])
+    }
+
+    fn old_wms_map_image(mosaic: &RgbaImage, req: &MapRequest, p: Plan) -> Result<Vec<u8>, image::ImageError> {
+        let mut dest = RgbaImage::new(req.width, req.height);
+        let [left, _, _, top] = p.bounds();
+        let meters_per_pixel = p.span() / SIZE as f64;
+        let [minx, miny, maxx, maxy] = req.bbox;
+        for (x, y, out) in dest.enumerate_pixels_mut() {
+            let merc_x = minx + (x as f64 + 0.5) * (maxx - minx) / req.width as f64;
+            let merc_y = maxy - (y as f64 + 0.5) * (maxy - miny) / req.height as f64;
+            let rgba = old_wms_sample(
+                mosaic,
+                (merc_x - left) / meters_per_pixel - 0.5,
+                (top - merc_y) / meters_per_pixel - 0.5,
+            );
+            if req.transparent {
+                *out = rgba
+            } else {
+                *out = Rgba([req.background[0], req.background[1], req.background[2], 255]);
+                composite(out, rgba, 1.)
+            }
+        }
+        let mut data = Vec::new();
+        PngEncoder::new(&mut data).write_image(
+            dest.as_raw(),
+            req.width,
+            req.height,
+            ColorType::Rgba8.into(),
+        )?;
+        Ok(data)
+    }
+
+    #[test]
+    fn precomputed_axes_keep_wms_sampling_and_png_bytes_exact() {
+        let p=Plan{z:14,x0:9903,x1:9904,y0:5122,y1:5123};
+        let [left,bottom,right,top]=p.bounds();
+        let span=p.span();
+        let img=RgbaImage::from_fn(512,512,|x,y|{
+            let alpha=if (x+y)%5==0{0}else if (x+y)%3==0{255}else{((x*43+y*19)&255)as u8};
+            Rgba([((x*31+y*11)&255)as u8,((x*13+y*7)&255)as u8,((x*29+y*47)&255)as u8,alpha])
+        });
+        for (bbox,width,height) in [
+            (p.bounds(),512,512),
+            ([left+span*0.23,bottom+span*0.09,right-span*0.14,top-span*0.28],137,205),
+            ([left-span*0.1,bottom-span*0.1,right+span*0.1,top+span*0.1],97,51),
+            ([left,bottom,right,top],1,1),
+        ] {
+            for transparent in [true,false]{
+                let req=MapRequest{crs:3857,bbox,width,height,layers:vec!["fixture".into()],transparent,background:[245,233,220],shared:None};
+                let expected=old_wms_map_image(&img,&req,p).unwrap();
+                let actual=map_image(img.clone(),req,p).unwrap();
+                assert_eq!(actual,expected,"WMS PNG changed for {width}x{height}, transparent={transparent}");
+            }
+        }
+        // Every possible u8 channel/alpha pair, including hidden RGB in
+        // transparent pixels, exact corners and near-corner f64 fractions.
+        let all=RgbaImage::from_fn(256,256,|x,y|Rgba([x as u8,255-x as u8,(x^0xa5)as u8,y as u8]));
+        for y in 0..256{for x in 0..256{
+            for (dx,dy) in [(0.,0.),(0.999999999,0.25),(0.125,0.999999999)]{
+                let (xx,yy)=(x as f64+dx,y as f64+dy);
+                assert_eq!(sample(&all,xx,yy),old_wms_sample(&all,xx,yy));
+            }
+        }}
+        for (x,y) in [(-0.1,900.),(512.,-1.),(400.3,1e-10),(f64::NAN,0.),(511.99999999,0.5)]{
+            assert_eq!(sample(&img,x,y),old_wms_sample(&img,x,y));
+        }
+    }
+
     #[test]
     fn alpha_and_crop() {
         let tiny = RgbaImage::from_fn(2, 1, |x, _| {

@@ -146,17 +146,46 @@ fn paint_layers(l:&Layer,name:&str,geom:&str,member:Option<&str>,s:&Style,previe
  if preview{if let Some(label)=&s.label{
   use map_tile_render_gpu::labels::Placement;
   let min=lo.max(i32::from(label.min_zoom)-1);let max=hi.min(i32::from(label.max_zoom));
-  if c.visible&&min<max{
+  if c.visible&&c.opacity>0.&&min<max{
    let mut x=common("label","symbol");
-   x["minzoom"]=json!(min.max(0));x["maxzoom"]=json!(max.max(0));
+   // The vector worker lays out symbols at the actual/overscaled native
+   // tile zoom, whereas the painter uses camera zoom XYZ−1. Preserve the
+   // coarse layer gate but allow the last native XYZ bucket (including
+   // singleton ranges). The text layout and camera opacity below enforce
+   // the exact effective interval, so this extra worker bucket cannot
+   // display or reserve a collision outside the saved label range.
+   x["minzoom"]=json!(min.max(0));x["maxzoom"]=json!(max+1);
    let line=geom=="LineString"&&matches!(label.placement,Placement::Auto|Placement::Line);
    let text=json!(["case",["has",label.field],["concat",["to-string",["get",label.field]],label.suffix],""]);
-   x["layout"]=json!({"text-field":text,"text-font":label_font_stack(label),"text-size":label.size,"symbol-placement":if line{if label.repeat_distance>0.{"line"}else{"line-center"}}else{"point"},"text-offset":[label.offset_px[0]/f64::from(label.size),label.offset_px[1]/f64::from(label.size)]});
+   x["layout"]=json!({"text-field":label_text_at_tile_zoom(s,min,max,text),"text-font":label_font_stack(label),"text-size":label.size,"symbol-placement":if line{if label.repeat_distance>0.{"line"}else{"line-center"}}else{"point"},"text-offset":[label.offset_px[0]/f64::from(label.size),label.offset_px[1]/f64::from(label.size)]});
    if line&&label.repeat_distance>0.{x["layout"]["symbol-spacing"]=json!(label.repeat_distance.max(1.));}
-   if let Some(paint)=label_paint(s,label,c.visible,min,max,c.opacity){x["paint"]=paint;out.push(x);}
+   if let Some(paint)=label_paint(label,c.visible,min,max,c.opacity){x["paint"]=paint;out.push(x);}
   }
  }}
  out
+}
+
+/// Suppress inactive labels before MapLibre's symbol layout, not merely
+/// after placement with zero paint opacity. Invisible labels otherwise
+/// occupy collision boxes and suppress valid labels at scale transitions.
+/// The 256px TileJSON uses native XYZ worker overscaled zoom, NOT the
+/// camera XYZ−1 used by preview_opacity. Keep both gates.
+fn label_text_at_tile_zoom(s:&Style,lo:i32,hi:i32,text:Value)->Value{
+ let at=|z:i32|{
+  if z<0||z>22||z-1<lo||z-1>=hi{return json!("")}
+  let Some(f)=&s.feature_zoom else{return text.clone()};
+  let active=|r:[u8;2]| (i32::from(r[0])..=i32::from(r[1])).contains(&z);
+  let base=active(f.default_range);
+  let keys=f.categories.iter().filter(|(_,r)|active(**r)!=base).map(|(k,_)|k).collect::<Vec<_>>();
+  let shown=if base{text.clone()}else{json!("")};
+  if keys.is_empty(){return shown}
+  let switched=if base{json!("")}else{text.clone()};
+  json!(["match",["get",f.field],keys,switched,shown])
+ };
+ let mut prev=at(0);
+ let mut out=vec![json!("step"),json!(["zoom"]),prev.clone()];
+ for z in 1..=23{let next=at(z);if next!=prev{out.push(json!(z));out.push(next.clone());prev=next;}}
+ if out.len()==3{out.pop().unwrap()}else{Value::Array(out)}
 }
 
 /// The operator preview emits no glyph URL/font-faces. MapLibre's local
@@ -189,10 +218,13 @@ fn label_font_stack(label:&map_tile_render_gpu::labels::LabelStyle)->Vec<String>
 }
 
 /// MapLibre's text-opacity applies to both ink and halo. Keep the saved
-/// alpha of each color independent, and reserve text-opacity for shared
-/// layer/category visibility. In particular a transparent halo must stay
+/// alpha of each color independent, and reserve text-opacity for camera
+/// layer visibility. Category selection is already exact at layout time;
+/// a feature-dependent composite opacity can evaluate at the tile zoom
+/// and wrongly hide the final native scale even after it was laid out.
+/// In particular a transparent halo must stay
 /// transparent even when its width is nonzero (native PNG permits this).
-fn label_paint(s:&Style,label:&map_tile_render_gpu::labels::LabelStyle,visible:bool,lo:i32,hi:i32,opacity:f32)->Option<Value>{
+fn label_paint(label:&map_tile_render_gpu::labels::LabelStyle,visible:bool,lo:i32,hi:i32,opacity:f32)->Option<Value>{
  // The native label activity rule disables the whole label for zero ink
  // alpha, even if a halo exists. Do not leave an invisible collision slot.
  if !label.active(label.min_zoom){return None}
@@ -200,7 +232,7 @@ fn label_paint(s:&Style,label:&map_tile_render_gpu::labels::LabelStyle,visible:b
   let byte=|x:f32|(x.clamp(0.,1.)*255.).round() as u8;
   format!("rgba({},{},{},{})",byte(v[0]),byte(v[1]),byte(v[2]),v[3].clamp(0.,1.))
  };
- Some(json!({"text-color":rgba(label.color),"text-opacity":preview_opacity(s,visible,lo,hi,json!(opacity)),
+ Some(json!({"text-color":rgba(label.color),"text-opacity":paint_at_zoom(visible,lo,hi,json!(opacity)),
   "text-halo-color":rgba(label.halo),"text-halo-width":label.halo_width}))
 }
 
@@ -220,20 +252,36 @@ mod tests{
   let s=style(json!({"label":{"color":[0.25,0.5,0.75,0.5],"halo":[1,1,1,0],"halo_width":1.25},
                     "feature_zoom":{"field":"category","default_range":[0,22],"categories":{"forest":[8,12]}}}));
   let label=s.label.as_ref().unwrap();
-  let paint=label_paint(&s,label,true,-1,22,0.8).unwrap();
+  let paint=label_paint(label,true,-1,22,0.8).unwrap();
   assert_eq!(paint["text-color"],json!("rgba(64,128,191,0.5)"));
   assert_eq!(paint["text-halo-color"],json!("rgba(255,255,255,0)"));
   assert_eq!(paint["text-halo-width"],json!(1.25));
-  assert_eq!(paint["text-opacity"],preview_opacity(&s,true,-1,22,json!(0.8f32)));
+  assert_eq!(paint["text-opacity"],paint_at_zoom(true,-1,22,json!(0.8f32)));
   let mut alternate=label.clone();alternate.color[3]=0.25;alternate.halo[3]=0.75;
-  let paint=label_paint(&s,&alternate,true,-1,22,0.8).unwrap();
+  let paint=label_paint(&alternate,true,-1,22,0.8).unwrap();
   assert_eq!(paint["text-color"],json!("rgba(64,128,191,0.25)"));
   assert_eq!(paint["text-halo-color"],json!("rgba(255,255,255,0.75)"));
-  assert_eq!(paint["text-opacity"],preview_opacity(&s,true,-1,22,json!(0.8f32)));
-  assert_eq!(label_paint(&s,&alternate,false,-1,22,0.8).unwrap()["text-opacity"],json!(0));
+  assert_eq!(paint["text-opacity"],paint_at_zoom(true,-1,22,json!(0.8f32)));
+  assert_eq!(label_paint(&alternate,false,-1,22,0.8).unwrap()["text-opacity"],json!(0));
+  assert_eq!(label_paint(&alternate,true,9,10,0.8).unwrap()["text-opacity"],json!(["step",["zoom"],0,9,0.8f32,10,0]));
   alternate.color[3]=0.;
   assert!(!alternate.active(alternate.min_zoom));
-  assert!(label_paint(&s,&alternate,true,-1,22,0.8).is_none());
+  assert!(label_paint(&alternate,true,-1,22,0.8).is_none());
+ }
+ #[test]
+ fn label_layout_scale_gate_uses_native_xyz_and_exact_category_fallback(){
+  let s=style(json!({"feature_zoom":{"field":"category","default_range":[0,22],
+                 "categories":{"country":[1,9],"village":[10,22]}}}));
+  let text=json!(["get","name"]);
+  assert_eq!(label_text_at_tile_zoom(&s,0,22,text.clone()),json!(["step",["zoom"],"",1,
+    ["match",["get","category"],["village"],"",text],10,
+    ["match",["get","category"],["country"],"",text],23,""]));
+  // A label whose native min and max are both XYZ10 must be laid out at
+  // worker zoom 10 (camera 9), not silently cut off by a maxzoom layer gate.
+  let unfiltered=Style::default();
+  assert_eq!(label_text_at_tile_zoom(&unfiltered,9,10,text.clone()),json!(["step",["zoom"],"",10,text,11,""]));
+  assert_eq!(label_text_at_tile_zoom(&unfiltered,-1,0,text.clone()),json!(["step",["zoom"],text,1,""]));
+  assert_eq!(label_text_at_tile_zoom(&unfiltered,-1,22,text.clone()),json!(["step",["zoom"],text,23,""]));
  }
  #[test]
  fn label_preview_keeps_native_weight_slant_and_family_hierarchy(){
