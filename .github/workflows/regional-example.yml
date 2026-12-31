@@ -178,7 +178,7 @@ jobs:
             export OSM_PBF="$dir/second.osm.pbf"
             docker compose --project-directory . -f import/compose.yml run --rm -T importer | tee "$dir/auto-new.log"
             grep -q 'Starting native Osmium' "$dir/auto-new.log"
-            grep -q 'previous active generation preserved' "$dir/auto-new.log"
+            grep -q 'Previous active generation preserved' "$dir/auto-new.log"
             auto_second=$(docker compose --project-directory . -f import/compose.yml exec -T db psql -XAt -U postgres -d regional -c "SELECT manifest->>'generation' FROM region_control.active")
             test "$auto_second" != "$auto_first"
             test -s "$MAP_GENERATIONS_HOST_DIR/$auto_first/manifest.json"

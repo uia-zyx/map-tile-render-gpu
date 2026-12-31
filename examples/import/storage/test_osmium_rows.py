@@ -6,6 +6,13 @@ from pathlib import Path
 import struct
 import unittest
 from pbf_rows import *
+import pbf_rows as decoder
+
+def managed_class_source(test_path, override):
+    # The independent CI test is mounted at /test_osmium_rows.py. Do not
+    # evaluate a checkout-relative fallback for that root-level file when
+    # the explicit mounted managed source path is supplied.
+    return Path(override) if override is not None else Path(test_path).resolve().parent.parent/"osmium_thematic.py"
 
 class OsmiumRowsTest(unittest.TestCase):
     def test_copy_json_and_original_tag_bytes(self):
@@ -36,13 +43,18 @@ class OsmiumRowsTest(unittest.TestCase):
         self.assertEqual(identity("a65"),("polygon","r32",None))
 
     def test_managed_class_key_order_contract(self):
-        path=Path(os.environ.get("RMS_MANAGED_OSMIUM_SOURCE",Path(__file__).resolve().parents[1]/"osmium_thematic.py"))
+        path=managed_class_source(__file__,os.environ.get("RMS_MANAGED_OSMIUM_SOURCE"))
         managed=ast.parse(path.read_text())
         keys=next(ast.literal_eval(n.value) for n in managed.body if isinstance(n,ast.Assign) and any(isinstance(t,ast.Name) and t.id=="CLASS_KEYS" for t in n.targets))
-        ours=ast.parse(Path(__file__).with_name("pbf_rows.py").read_text()) if Path(__file__).with_name("pbf_rows.py").exists() else ast.parse(Path("/app/storage/pbf_rows.py").read_text())
+        # Compare exactly the decoder module that Python imported in this runtime.
+        ours=ast.parse(Path(decoder.__file__).resolve().read_text())
         fn=next(n for n in ours.body if isinstance(n,ast.FunctionDef) and n.name=="classify")
         order=[tuple(ast.literal_eval(n.value).split()) for n in ast.walk(fn) if isinstance(n,ast.Assign) and any(isinstance(t,ast.Name) and t.id=="keys" for t in n.targets)]
         self.assertEqual(order,[keys["point"],keys["line"],keys["polygon"]])
+
+    def test_managed_class_source_packaged_root_mount(self):
+        self.assertEqual(managed_class_source("/test_osmium_rows.py","/managed_osmium_thematic.py"),Path("/managed_osmium_thematic.py"))
+        self.assertEqual(managed_class_source("/repo/examples/import/storage/test_osmium_rows.py",None),Path("/repo/examples/import/osmium_thematic.py"))
 
     def test_area_quarter_and_special_classification(self):
         self.assertTrue(area_like({"building:part":"yes"}))

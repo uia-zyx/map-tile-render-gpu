@@ -689,6 +689,8 @@ try{
  await click('[data-node-id="'+leaf.id+'"] .layer-name');
  await until('!!document.querySelector(".style-editor")','template layer selected after reload');
  await clickText('.style-editor button','Style templates');
+ // A reload starts with a cold lazy gallery: wait for the real modal before clicking its tabs.
+ await until('!!document.querySelector("dialog.style-template-modal[open]")','English template gallery ready after reload');
  await clickText('.style-template-tabs button','My templates');
  await until('Array.from(document.querySelectorAll(".style-template-card")).some(e=>e.textContent.includes("ML · imported-green"))','browser template persists after reload');
  assert.ok(await evaluate(noOverflow+' && document.querySelector(".style-template-modal").scrollWidth<=document.querySelector(".style-template-modal").clientWidth+1'));

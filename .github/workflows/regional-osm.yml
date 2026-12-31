@@ -83,7 +83,7 @@ jobs:
             echo "MAP_UID=$(id -u)"
             echo "MAP_GID=$(id -g)"
           } > .env.local
-      - name: Full generic PostGIS import, source proof and data checks
+      - name: Full Osmium thematic PostGIS import, source proof and data checks
         run: |
           set -euo pipefail
           dir="$RUNNER_TEMP/full-region"
@@ -102,6 +102,9 @@ jobs:
           docker compose --project-directory . -f import/compose.yml --env-file .env --env-file .env.local run --rm --no-deps --entrypoint cat importer "/generations/$generation/source.json" | cmp - "$evidence/source-provenance.json"
           # Independently verify the exact downloaded file, without sourcing secrets.
           sha="$(sha256sum "$dir/tula.osm.pbf" | cut -d' ' -f1)"
+          # The imported PBF is the source of truth for unsupported relation
+          # topology and all tags; compare the retained snapshot byte-for-byte.
+          docker compose --project-directory . -f import/compose.yml --env-file .env --env-file .env.local run --rm --no-deps --entrypoint cat importer "/generations/$generation/vector/source.osm.pbf" | cmp - "$dir/tula.osm.pbf"
           header="$(osmium fileinfo -g header.option.osmosis_replication_timestamp "$dir/tula.osm.pbf" || true)"
           python3 -c 'import json,sys; p=json.load(open(sys.argv[1])); assert p["source_id"]=="regional" and p["sha256"]==sys.argv[2] and p["replication_timestamp"]==(sys.argv[3] or None); print("Verified PBF source provenance",p)' "$evidence/source-provenance.json" "$sha" "$header"
           managed_sql() {
