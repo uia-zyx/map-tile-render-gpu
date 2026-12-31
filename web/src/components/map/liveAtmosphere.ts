@@ -1,13 +1,14 @@
 import * as THREE from 'three';
 import type {LiveQuality} from './liveQuality';
 import {LiveClouds} from './liveClouds';
+import {normalizeSolar,solarDirection,solarProfiles,type SolarPreset} from './solarProfile';
 
 export type LiveWeather='clear'|'cloudy'|'fog'|'rain'|'snow';
 export type LiveSeason='summer'|'spring'|'autumn'|'winter';
 /** The shared controls use these exact optional fields. AO is deliberately
  * not implemented: GLB carries neither object AO nor a usable AO texture. */
 export type LiveAtmosphereOptions={
- lighting:'day'|'night';lightQuality?:number;ambient?:number;ao?:number;shadow?:number;shadowSoftness?:number;
+ lighting:SolarPreset;lightQuality?:number;ambient?:number;ao?:number;shadow?:number;shadowSoftness?:number;
  weather?:LiveWeather;weatherIntensity?:number;season?:LiveSeason;weatherSeed?:number;
 };
 const bounded=(v:number|undefined,fallback:number,min:number,max:number)=>Number.isFinite(v)?Math.max(min,Math.min(max,v!)):fallback;
@@ -19,7 +20,7 @@ export function shadowResolution(lightQuality:number|undefined,quality:LiveQuali
 export function normalizeAtmosphere(s:LiveAtmosphereOptions){
  const weather=['clear','cloudy','fog','rain','snow'].includes(s.weather??'')?s.weather!:'clear';
  const season=['summer','spring','autumn','winter'].includes(s.season??'')?s.season!:'summer';
- return{night:s.lighting==='night',weather,season,strength:weather==='clear'?0:bounded(s.weatherIntensity,50,0,100)/100,seed:Math.round(bounded(s.weatherSeed,1,0,0xffffffff)),ambient:bounded(s.ambient,50,0,100)/100,ao:bounded(s.ao,0,0,100)/100,shadow:bounded(s.shadow,70,0,100)/100,softness:bounded(s.shadowSoftness,2,0,8),lightQuality:Math.round(bounded(s.lightQuality,2,0,3))};
+ const lighting=normalizeSolar(s.lighting);return{lighting,night:lighting==='night',weather,season,strength:weather==='clear'?0:bounded(s.weatherIntensity,50,0,100)/100,seed:Math.round(bounded(s.weatherSeed,1,0,0xffffffff)),ambient:bounded(s.ambient,50,0,100)/100,ao:bounded(s.ao,0,0,100)/100,shadow:bounded(s.shadow,70,0,100)/100,softness:bounded(s.shadowSoftness,2,0,8),lightQuality:Math.round(bounded(s.lightQuality,2,0,3))};
 }
 export function seasonColor(r:number,g:number,b:number,season:LiveSeason):[number,number,number]{
  // Vertex colors are linear. Restrict tint to green-dominant source colors,
@@ -109,9 +110,9 @@ export class LiveAtmosphere{
   this.snow=new THREE.Points(geo(snow),new THREE.PointsMaterial({color:0xf2f9ff,size:Math.max(.08,radius*.004),sizeAttenuation:true,transparent:true,opacity:.65,depthWrite:false}));this.snow.visible=false;this.scene.add(this.snow);
  }
  private updateShadows(o:ReturnType<typeof normalizeAtmosphere>,quality:LiveQuality){
-  const radius=Math.max(1,this.size.length()*.55),key=o.night?'night':'day';
+  const radius=Math.max(1,this.size.length()*.55),key=o.lighting;
   if(this.lightAngle!==key){
-   this.lightAngle=key;const direction=new THREE.Vector3(o.night?.46:-.48,o.night?.64:.794,o.night?.62:.37).normalize();
+   this.lightAngle=key;const direction=new THREE.Vector3(...solarDirection(o.lighting));
    this.sun.position.copy(this.center).addScaledVector(direction,radius*2.5);this.sun.target.position.copy(this.center);this.sun.target.updateMatrixWorld(true);
    const sc=this.sun.shadow.camera;sc.left=-radius;sc.right=radius;sc.top=radius;sc.bottom=-radius;sc.near=Math.max(.01,radius*.01);sc.far=radius*5;sc.updateProjectionMatrix();
    this.sun.shadow.needsUpdate=true;this.renderer.shadowMap.needsUpdate=true;
@@ -128,16 +129,16 @@ export class LiveAtmosphere{
  }
  update(input:LiveAtmosphereOptions,quality:LiveQuality){
   const o=normalizeAtmosphere(input);const overcast=o.weather==='cloudy'||o.weather==='rain'||o.weather==='snow'?o.strength:0;
-  this.renderer.toneMappingExposure=o.night?.75:1.15;let sky=o.night?0x0b1626:0xbfcfdb;
-  const skyColor=new THREE.Color(sky).lerp(new THREE.Color(o.night?0x273342:0xc2c9cd),Math.max(overcast*.65,o.weather==='fog'?o.strength*.55:0));this.scene.background=skyColor;
-  this.hemi.color.set(o.night?0x89b7ff:0xf2f9ff);this.hemi.groundColor.set(o.night?0x293f25:0x968878);
-  this.hemi.intensity=(o.night?.45:2.)*(o.ambient/.50)*(1.+overcast*.15);this.sun.color.set(o.night?0x97baff:0xffe6c6);this.sun.intensity=(o.night?.55:2.4)*(1.-overcast*.26);
+  const solar=solarProfiles[o.lighting];this.renderer.toneMappingExposure=solar.exposure;
+  const skyColor=new THREE.Color(solar.sky).lerp(new THREE.Color(solar.overcast),Math.max(overcast*.65,o.weather==='fog'?o.strength*.55:0));this.scene.background=skyColor;
+  this.hemi.color.set(solar.skyLight);this.hemi.groundColor.set(solar.ground);
+  this.hemi.intensity=solar.ambient*(o.ambient/.50);this.sun.color.setRGB(...solar.direct);this.sun.intensity=solar.intensity;
   const radius=Math.max(1,this.size.x,this.size.z);
-  const fog=o.weather==='fog'?o.strength:o.weather==='rain'||o.weather==='snow'?o.strength*.26:o.weather==='cloudy'?o.strength*.06:0;
+  const fog=o.weather==='fog'?o.strength:o.weather==='rain'||o.weather==='snow'?o.strength*.26:0;
   this.scene.fog=fog>0?new THREE.FogExp2(skyColor,fog/(radius*1.2)):null;
   this.updateShadows(o,quality);this.applySeason(o.season);
-  if(this.bounds&&o.weather!=='clear'&&o.strength>0&&o.seed!==this.seed)this.createWeather(o.seed);
-  if(this.cloud)this.cloud.update(o.seed,o.night,overcast,o.shadow,quality);
+  if(this.bounds&&overcast>0&&o.seed!==this.seed)this.createWeather(o.seed);
+  if(this.cloud)this.cloud.update(o.seed,o.lighting,overcast,o.shadow,quality);
   const particleCount=Math.floor(MAX_PARTICLES*o.strength*(quality==='performance'?.5:quality==='auto'?.75:1));
   if(this.rain){this.rain.visible=o.weather==='rain'&&particleCount>0;this.rain.geometry.setDrawRange(0,particleCount*2);this.rain.material.opacity=.16+o.strength*.23;}
   if(this.snow){this.snow.visible=o.weather==='snow'&&particleCount>0;this.snow.geometry.setDrawRange(0,particleCount);this.snow.material.opacity=.38+o.strength*.4;}

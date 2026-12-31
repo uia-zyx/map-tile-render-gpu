@@ -5,8 +5,12 @@ Usage: python gallery.py http://127.0.0.1:8082 /tmp/monaco-gallery [--span 2]
 import argparse, io, json, math, time, urllib.parse, urllib.request, urllib.error, hashlib, re
 from pathlib import Path
 from regional_sources import atomic_json,sha,checked_bbox
+from scene_catalog import catalog as scene_catalog,profiles
 from PIL import Image,ImageDraw,ImageFont
-p=argparse.ArgumentParser();p.add_argument('base');p.add_argument('out');p.add_argument('--span',type=int,choices=[2,4],default=2);p.add_argument('--prefix',default='');p.add_argument('--zoom',type=int);p.add_argument('--lon',type=float);p.add_argument('--lat',type=float);p.add_argument('--dem',default='registry:region-copdem');p.add_argument('--manifest',type=Path);p.add_argument('--imagery-layer',help='Optional saved GeoTIFF layer id or auto for manifest-owned hybrid comparisons');p.add_argument('--allow-partial-imagery',action='store_true',help='Permit hybrid mosaic window extending outside the declared imagery footprint; record limitation');p.add_argument('--variants',help='Comma-separated variant IDs, default: all');args=p.parse_args()
+p=argparse.ArgumentParser();p.add_argument('base');p.add_argument('out');p.add_argument('--span',type=int,choices=[2,4],default=2);p.add_argument('--prefix',default='');p.add_argument('--project-style',choices=[x['id'] for x in profiles()]);p.add_argument('--include-raytrace',action='store_true',help='Opt in to additional experimental CPU-BVH PNG presets');p.add_argument('--zoom',type=int);p.add_argument('--lon',type=float);p.add_argument('--lat',type=float);p.add_argument('--dem',default='registry:region-copdem');p.add_argument('--manifest',type=Path);p.add_argument('--imagery-layer',help='Optional saved GeoTIFF layer id or auto for manifest-owned hybrid comparisons');p.add_argument('--allow-partial-imagery',action='store_true',help='Permit hybrid mosaic window extending outside the declared imagery footprint; record limitation');p.add_argument('--variants',help='Comma-separated variant IDs, default: all');args=p.parse_args()
+if args.project_style and args.prefix:p.error('--project-style and --prefix are mutually exclusive')
+if args.project_style:args.prefix='/api/projects/'+args.project_style
+if args.prefix and not re.fullmatch(r'/api/projects/[A-Za-z0-9_-]{1,80}',args.prefix):p.error('Invalid project API prefix')
 out=Path(args.out).resolve();out.mkdir(parents=True,exist_ok=True)
 if any(x.is_symlink() for x in out.iterdir()):raise SystemExit('Refusing symlinked gallery output')
 candidates=[args.manifest] if args.manifest else [out.parent/'manifest.json',Path(__file__).resolve().parent/'work'/'manifest.json']
@@ -34,56 +38,39 @@ def lat_at(yy):return math.degrees(math.atan(math.sinh(math.pi*(1-2*yy/(2**args.
 window_bbox=[lon_at(x),lat_at(y+args.span),lon_at(x+args.span),lat_at(y)]
 # The examples intentionally share camera/geography within each comparison.
 common=dict(gsd_latitude=args.lat,azimuth=135,fallback_height=10,dem=args.dem,lighting='day',sensor='none',gsd_cm=100,blur=0,haze=0,noise=0,noise_kind=0,motion=0,motion_angle=0)
-variants=[
- ('01-3d-day','3D render - day',dict(tilt=45)),
- ('02-3d-night','3D render - night',dict(tilt=45,lighting='night')),
- ('03-orthogonal','Nadir - no optical effects',dict(tilt=0)),
- ('04-optical-fine','Color optics - 0.1 m/px',dict(tilt=0,sensor='optical',gsd_cm=10,blur=1,haze=5,noise=2,noise_kind=2)),
- ('05-optical-07','Color optics - 0.7 m/px',dict(tilt=0,sensor='optical',gsd_cm=70,blur=2,haze=8,noise=3,noise_kind=2)),
- ('06-optical-143','Color optics - 0.7 px/m',dict(tilt=0,sensor='optical',gsd_cm=143,blur=2,haze=10,noise=4,noise_kind=1,contrast=110)),
- ('07-pan','Panchromatic - clean 1 m/px',dict(tilt=0,sensor='pan',gsd_cm=100)),
- ('08-pan-coarse','Panchromatic - 0.1 px/m',dict(tilt=0,sensor='pan',gsd_cm=1000,blur=4,haze=10,noise=10,noise_kind=3)),
- ('09-haze','Color optics - haze and shot noise',dict(tilt=0,sensor='optical',gsd_cm=143,blur=3,haze=35,noise=8,noise_kind=2)),
- ('10-pixel','Pixel art - 2 m/px',dict(tilt=30,sensor='pixel',gsd_cm=200,blur=0,haze=0,noise=0,noise_kind=0)),
- ('11-relief','Terrain - 60 degrees',dict(tilt=60)),
- ('12-night-optical','Night optics - grain',dict(tilt=30,sensor='optical',lighting='night',gsd_cm=100,blur=2,haze=5,noise=7,noise_kind=1)),
- ('13-mono','Clean monochrome - unfiltered',dict(tilt=0,sensor='mono')),
- ('14-pan-070','Panchromatic - 0.7 m/px clean',dict(tilt=0,sensor='pan',gsd_cm=70)),
- ('15-pan-143','Panchromatic - 0.7 px/m clean',dict(tilt=0,sensor='pan',gsd_cm=143)),
- ('16-pan-blur','Panchromatic - 0.7 m/px blur',dict(tilt=0,sensor='pan',gsd_cm=70,blur=4)),
- ('17-pan-motion','Panchromatic - 0.7 m/px motion',dict(tilt=0,sensor='pan',gsd_cm=70,motion=6,motion_angle=35)),
- ('18-pan-vibration','Panchromatic - sensor vibration',dict(tilt=0,sensor='pan',gsd_cm=70,motion=3,motion_angle=90,blur=1)),
- ('19-pan-noise','Panchromatic - 0.7 m/px grain',dict(tilt=0,sensor='pan',gsd_cm=70,noise=8,noise_kind=2)),
- ('20-pan-combined','Panchromatic - motion and noise',dict(tilt=0,sensor='pan',gsd_cm=143,motion=4,motion_angle=135,blur=2,haze=5,noise=7,noise_kind=1)),
- ('21-aa-performance','3D - performance sampling',dict(tilt=45,quality='performance')),
- ('22-aa-high','3D - high antialiasing',dict(tilt=45,quality='high')),
- ('23-light-hard','3D - hard geometry shadows',dict(tilt=30,light_quality=1,ambient=50,ao=0,shadow=80,shadow_softness=0)),
- ('24-light-soft','3D - soft shadows and AO',dict(tilt=30,light_quality=2,ambient=50,ao=60,shadow=70,shadow_softness=4)),
- ('25-cloudy','Color optics - clouds and shadows',dict(tilt=0,sensor='optical',gsd_cm=70,weather='cloudy',weather_intensity=75)),
- ('26-fog','Color optics - fog',dict(tilt=0,sensor='optical',gsd_cm=70,weather='fog',weather_intensity=80)),
- ('27-rain','Color optics - rain',dict(tilt=30,sensor='optical',gsd_cm=70,weather='rain',weather_intensity=78)),
- ('28-snow','Panchromatic - winter snow',dict(tilt=30,sensor='pan',gsd_cm=70,season='winter',weather='snow',weather_intensity=85)),
- ('29-autumn','Autumn - 3D PNG',dict(tilt=30,season='autumn')),
- ('30-spring','Spring - 3D PNG',dict(tilt=30,season='spring')),
- ('35-optical-contrast','Color optics - contrast / exposure',dict(tilt=0,sensor='optical',gsd_cm=70,blur=1,contrast=120,exposure=-10,saturation=85)),
- ('37-optical-calibrated','Color simulation - 0.7 m/px, mild optics',dict(tilt=0,sensor='optical',gsd_cm=70,blur=1,haze=2,noise=2,noise_kind=2,contrast=128,exposure=-10,saturation=95)),
- ('41-pan-calibrated','Pan simulation - 0.7 m/px, mild optics',dict(tilt=0,sensor='pan',gsd_cm=70,blur=1,haze=2,noise=2,noise_kind=2,contrast=128,exposure=-10))]
-if args.imagery_layer:
- if not re.fullmatch(r'[A-Za-z0-9_-]{1,80}',args.imagery_layer):p.error('Invalid imagery layer id')
- variants.extend([
-  ('31-hybrid-rgb','Hybrid: actual imagery + generated 3D, RGB',dict(tilt=0,imagery=args.imagery_layer,sensor='optical',gsd_cm=70,blur=2,haze=8,noise=3,noise_kind=2)),
-  ('32-hybrid-mono','Hybrid: actual imagery + generated 3D, monochrome 0.7 m/px',dict(tilt=0,imagery=args.imagery_layer,sensor='pan',gsd_cm=70)),
-  ('33-hybrid-weather','Hybrid: actual imagery + clouds and generated 3D',dict(tilt=0,imagery=args.imagery_layer,sensor='optical',gsd_cm=70,weather='cloudy',weather_intensity=75)),
-  ('34-hybrid-oblique','Hybrid: real imagery under oblique 3D',dict(tilt=45,imagery=args.imagery_layer)),
-  ('36-hybrid-contrast','Hybrid: contrast / exposure, same sensor',dict(tilt=0,imagery=args.imagery_layer,sensor='optical',gsd_cm=70,blur=1,contrast=120,exposure=-10,saturation=85)),
-  ('38-hybrid-calibrated','Hybrid: 0.7 m/px, same mild optics',dict(tilt=0,imagery=args.imagery_layer,sensor='optical',gsd_cm=70,blur=1,haze=2,noise=2,noise_kind=2,contrast=128,exposure=-10,saturation=95)),
-  ('39-hybrid-roof-rgb','Hybrid roof projection, RGB 0.7 m/px',dict(tilt=0,imagery=args.imagery_layer,imagery_roofs='true',sensor='optical',gsd_cm=70,blur=1,haze=2,noise=2,noise_kind=2,contrast=128,exposure=-10,saturation=95)),
-  ('40-hybrid-roof-mono','Hybrid roof projection, pan 0.7 m/px',dict(tilt=0,imagery=args.imagery_layer,imagery_roofs='true',sensor='pan',gsd_cm=70,blur=1,haze=2,noise=2,noise_kind=2,contrast=128,exposure=-10)),
-  ('42-hybrid-roof-paired','Hybrid roof projection, same V10 RGB filter',dict(tilt=0,imagery=args.imagery_layer,imagery_roofs='true',sensor='optical',gsd_cm=70,blur=2,haze=8,noise=3,noise_kind=2))])
-if args.variants:
- selected=set(args.variants.split(','));unknown=selected-{v[0] for v in variants}
- if unknown: p.error('Unknown variants '+', '.join(sorted(unknown)))
- variants=[v for v in variants if v[0] in selected]
+rows=scene_catalog(args.imagery_layer)['items'];by_id={row['id']:row for row in rows}
+explicit=set(args.variants.split(',')) if args.variants else None
+if explicit:
+ unknown=explicit-set(by_id)
+ if unknown:p.error('Unknown variants '+', '.join(sorted(unknown)))
+ for id in explicit:
+  row=by_id[id]
+  if row['mode']=='live':p.error(f'{id} is a Live 3D camera preset, not a native PNG variant')
+  if not row['available']:p.error(f'{id} requires prepared local imagery and --imagery-layer auto')
+selected=[row for row in rows if row['mode']!='live' and row['available'] and (row['id'] in explicit if explicit else not row['experimental'] or args.include_raytrace)]
+with urllib.request.urlopen(args.base.rstrip('/')+'/tiles3d/capabilities',timeout=30) as resp:caps=json.load(resp)
+if not caps.get('enabled') or not caps.get('sensor',{}).get('synthetic'):raise SystemExit('Current runtime does not expose experimental 3D/synthetic sensor capability.')
+project_revision=None
+if args.prefix:
+ with urllib.request.urlopen(args.base.rstrip('/')+args.prefix,timeout=30) as resp:project=json.load(resp)
+ project_revision=project.get('revision')
+ if not project_revision or project.get('applied') is not True:raise SystemExit('Saved project revision unavailable; cannot label this gallery as a project style')
+def unsupported(row):
+ params=row['params'];light=params.get('lighting','day');sensor=params.get('sensor','none')
+ if light not in caps.get('lighting',['day','night']):return 'lighting '+light+' not advertised'
+ if sensor not in caps.get('sensor',{}).get('modes',[]):return 'sensor '+sensor+' not advertised'
+ if params.get('renderer')=='raytrace' and not caps.get('raytrace',{}).get('available'):return 'experimental CPU raytrace unavailable (strict GPU or older runtime)'
+ if 'ray_relief' in params and not caps.get('raytrace',{}).get('height_parallax'):return 'PBR ray microrelief unavailable'
+ if row['requires_imagery'] and not caps.get('imagery',{}).get('georeferenced'):return 'georeferenced drape not advertised'
+ return None
+variants=[];skipped=[]
+for row in selected:
+ issue=unsupported(row)
+ if issue:
+  if explicit or (row['experimental'] and args.include_raytrace):p.error(row['id']+': '+issue)
+  skipped.append({'id':row['id'],'reason':issue});print('SKIP',row['id'],issue,flush=True);continue
+ variants.append((row['id'],row['title'],row['params']))
+if not variants:p.error('No supported native PNG variants selected')
 uses_imagery=any(v[2].get('imagery') for v in variants)
 partial_imagery=False
 if uses_imagery:
@@ -93,16 +80,11 @@ if uses_imagery:
  if max(iw,mw)>=min(ie,me) or max(isouth,ms)>=min(inorth,mn):p.error('Hybrid mosaic is outside the actual georeferenced imagery footprint')
  partial_imagery=(mw<iw-1e-8 or ms<isouth-1e-8 or me>ie+1e-8 or mn>inorth+1e-8)
  if partial_imagery and not args.allow_partial_imagery:p.error('Hybrid mosaic extends outside imagery footprint; choose covered camera/span or --allow-partial-imagery')
-with urllib.request.urlopen(args.base.rstrip('/')+'/tiles3d/capabilities',timeout=30) as resp:
- caps=json.load(resp)
-if not caps.get('enabled') or not caps.get('sensor',{}).get('synthetic'):
- raise SystemExit('Current runtime does not expose experimental 3D/synthetic sensor capability.')
-if any(v[2].get('sensor')=='mono' for v in variants) and 'mono' not in caps.get('sensor',{}).get('modes',[]):raise SystemExit('Native runtime does not advertise pure monochrome mode; use integrated current build.')
 NOTICE='© OpenStreetMap contributors (ODbL 1.0), https://www.openstreetmap.org/copyright. Produced using Copernicus WorldDEM-30 © DLR e.V. 2010-2014 and © Airbus Defence and Space GmbH 2014-2018 provided under COPERNICUS by the European Union and ESA; all rights reserved. The organisations in charge of the Copernicus programme by law or by delegation do not incur any liability for any use of the Copernicus WorldDEM-30.'
 BASE_NOTICE=NOTICE
 if image_record:NOTICE+=' | '+image_record['attribution']
 scene_sha=manifest.get('files',{}).get('config.json',{}).get('sha256');dem_sha=manifest.get('files',{}).get('data/dem-native.tif',{}).get('sha256');img_sha=image_record.get('sha256') if image_record else None
-identity={'scene':scene_sha,'dem':dem_sha,'imagery':img_sha,'asset_registry':manifest.get('asset_registry'),'source':source_sha,'bbox':bounds,'zoom':args.zoom,'start_xy':[x,y],'span':args.span,'camera':[args.lon,args.lat],'dem_selector':args.dem,'backend':caps.get('renderer'),'renderer_version':caps.get('version')}
+identity={'scene':scene_sha,'dem':dem_sha,'imagery':img_sha,'asset_registry':manifest.get('asset_registry'),'source':source_sha,'bbox':bounds,'zoom':args.zoom,'start_xy':[x,y],'span':args.span,'camera':[args.lon,args.lat],'dem_selector':args.dem,'backend':caps.get('renderer'),'renderer_version':caps.get('version'),'project':args.prefix or 'configured-root','project_revision':project_revision}
 def digest(value):return hashlib.sha256(json.dumps(value,sort_keys=True,separators=(',',':'),ensure_ascii=False).encode()).hexdigest()[:12]
 run_key=digest(identity)
 (out/'ATTRIBUTION.txt').write_text('Synthetic and optional georeferenced-input hybrid scene renders; not original satellite observations.\n'+NOTICE+'\n',encoding='utf-8')
@@ -118,13 +100,16 @@ def request(xx,yy,params):
   grounding=manifest.get('terrain_grounding',{})
   if grounding and (header.get('x-map-3d-terrain-surface')!=grounding.get('surface_kind') or header.get('x-map-3d-terrain-grounding')!=grounding.get('grounding_mode')):raise RuntimeError('Native DEM/DSM grounding does not match prepared fixture declaration')
   if not header.get('x-map-3d-backend'):raise RuntimeError('3D backend not confirmed by server')
+  if params.get('renderer')=='raytrace':
+   if header.get('x-map-3d-backend')!='cpu-bvh-raytrace' or header.get('x-map-3d-raytrace') not in ('cpu-bvh-primary-and-sun-shadows','cpu-bvh-pbr-primary-shadow-rough-reflection-volume'):raise RuntimeError('Experimental native CPU BVH ray tracing not confirmed by server')
+  elif header.get('x-map-3d-backend')=='cpu-bvh-raytrace':raise RuntimeError('Raster preset unexpectedly returned ray tracing')
   if params.get('imagery'):
    wanted='georeferenced-raster-drape-with-simulated-sensor' if params['sensor']!='none' else 'georeferenced-raster-drape'
    if header.get('x-map-imagery')!=wanted:raise RuntimeError('real imagery drape not confirmed')
   elif params['sensor']!='none' and header.get('x-map-imagery')!='synthetic-scene-not-satellite':raise RuntimeError('synthetic camera mode not confirmed')
  im=Image.open(io.BytesIO(data)).convert('RGBA')
  if im.size!=(256,256):raise RuntimeError(('invalid tile dimensions',im.size))
- return im,{'x':xx,'y':yy,'ms':(time.perf_counter()-start)*1000,'backend':header.get('x-map-3d-backend'),'cache':header.get('x-map-3d-cache'),'terrain':header.get('x-map-3d-terrain'),'terrain_surface':header.get('x-map-3d-terrain-surface'),'terrain_grounding':header.get('x-map-3d-terrain-grounding'),'sensor':header.get('x-map-imagery'),'aa_samples':header.get('x-map-3d-aa-samples'),'detail_profile':header.get('x-map-3d-detail-profile'),'effective_projected_gsd_m':header.get('x-map-3d-gsd-effective-projected-m'),'effective_ground_gsd_m':header.get('x-map-3d-gsd-effective-ground-m'),'source_ground_gsd_m':header.get('x-map-3d-gsd-source-ground-m'),'gsd_limit':header.get('x-map-3d-gsd-limit'),'sha256':hashlib.sha256(data).hexdigest()}
+ return im,{'x':xx,'y':yy,'ms':(time.perf_counter()-start)*1000,'backend':header.get('x-map-3d-backend'),'raytrace':header.get('x-map-3d-raytrace'),'cache':header.get('x-map-3d-cache'),'terrain':header.get('x-map-3d-terrain'),'terrain_surface':header.get('x-map-3d-terrain-surface'),'terrain_grounding':header.get('x-map-3d-terrain-grounding'),'sensor':header.get('x-map-imagery'),'aa_samples':header.get('x-map-3d-aa-samples'),'detail_profile':header.get('x-map-3d-detail-profile'),'effective_projected_gsd_m':header.get('x-map-3d-gsd-effective-projected-m'),'effective_ground_gsd_m':header.get('x-map-3d-gsd-effective-ground-m'),'source_ground_gsd_m':header.get('x-map-3d-gsd-source-ground-m'),'gsd_limit':header.get('x-map-3d-gsd-limit'),'sha256':hashlib.sha256(data).hexdigest()}
 results=[]
 catalog_path=out/'catalog.json';entries={}
 if catalog_path.exists():
@@ -157,13 +142,13 @@ for name,title,variant in variants:
   if mosaic.getchannel('A').getextrema()[1]==0:raise RuntimeError('empty mosaic')
   target=out/filename;tmp=out/(filename+'.tmp');mosaic.save(tmp,format='PNG');tmp.replace(target)
   result={'name':name,'title':title,'params':params,'tiles':metrics,'success':True,'file':filename};results.append(result)
-  entries[entry_id]={'id':entry_id,'title':title,'file':filename,'width':mosaic.width,'height':mosaic.height,'sha256':sha(target),'backend':metrics[0]['backend'],'terrain':metrics[0]['terrain'],'terrain_surface':metrics[0].get('terrain_surface'),'terrain_grounding':metrics[0].get('terrain_grounding'),'params':dict(params,zoom=args.zoom,lon=args.lon,lat=args.lat),'available':True,'scene_sha256':scene_sha,'renderer_version':caps.get('version'),'source_attribution':NOTICE if params.get('imagery') else BASE_NOTICE,'variant':name,'run_key':run_key,'input_imagery_kind':image_record.get('operator_declared_kind','unknown') if params.get('imagery') else None,'imagery_footprint_partial':partial_imagery if params.get('imagery') else None,'window_bbox':window_bbox}
+  entries[entry_id]={'id':entry_id,'title':title,'file':filename,'width':mosaic.width,'height':mosaic.height,'sha256':sha(target),'backend':metrics[0]['backend'],'terrain':metrics[0]['terrain'],'terrain_surface':metrics[0].get('terrain_surface'),'terrain_grounding':metrics[0].get('terrain_grounding'),'params':dict(params,zoom=args.zoom,lon=args.lon,lat=args.lat),'available':True,'scene_sha256':scene_sha,'renderer_version':caps.get('version'),'project_style':args.project_style,'project_revision':project_revision,'source_attribution':NOTICE if params.get('imagery') else BASE_NOTICE,'variant':name,'run_key':run_key,'input_imagery_kind':image_record.get('operator_declared_kind','unknown') if params.get('imagery') else None,'imagery_footprint_partial':partial_imagery if params.get('imagery') else None,'window_bbox':window_bbox}
   publish_catalog()
   print('PASS',name,round(sum(m['ms'] for m in metrics),1),metrics[0]['backend'],flush=True)
  except Exception as e:
   results.append({'name':name,'title':title,'params':params,'tiles':metrics,'success':False,'error':str(e)})
   print('FAIL',name,e,flush=True)
- metrics_document={'source':'Generated 3D scene, real OSM and Copernicus GLO-30 DSM; optional operator georeferenced imagery; never an original satellite observation','source_sha256':source_sha,'bbox':bounds,'attribution':NOTICE,'capabilities':caps,'z':args.zoom,'start_xy':[x,y],'span':args.span,'window_bbox':window_bbox,'run_key':run_key,'scene_sha256':scene_sha,'dem_sha256':dem_sha,'imagery_sha256':img_sha,'imagery_footprint_partial':partial_imagery if uses_imagery else None,'variants':results}
+ metrics_document={'source':'Generated 3D scene, real OSM and Copernicus GLO-30 DSM; optional operator georeferenced imagery; never an original satellite observation','source_sha256':source_sha,'bbox':bounds,'attribution':NOTICE,'capabilities':caps,'z':args.zoom,'start_xy':[x,y],'span':args.span,'window_bbox':window_bbox,'run_key':run_key,'scene_sha256':scene_sha,'dem_sha256':dem_sha,'imagery_sha256':img_sha,'imagery_footprint_partial':partial_imagery if uses_imagery else None,'project_style':args.project_style,'project_revision':project_revision,'skipped_unsupported':skipped,'variants':results}
  atomic_json(out/f'gallery-metrics-{run_key}.json',metrics_document);atomic_json(out/'gallery-metrics.json',metrics_document)
 # Contact sheets do not alter any individual rendered PNG. Include clear source attribution.
 fontpath='/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf'

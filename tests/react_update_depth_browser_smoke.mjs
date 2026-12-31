@@ -28,7 +28,8 @@ try{
  const port=await waitFor(async()=>{
   if(child.exitCode!==null)throw Error('Chromium exited '+child.exitCode);
   return Number((await readFile(join(profile,'DevToolsActivePort'),'utf8')).split('\n')[0]);
- },'Chromium CDP port');
+ // Cold hosted CI workers can spend more than 27 seconds launching Chromium.
+ },'Chromium CDP port',400);
  const pages=await (await fetch('http://127.0.0.1:'+port+'/json/list')).json();
  const page=pages.find(item=>item.type==='page');
  assert.ok(page?.webSocketDebuggerUrl,'Chromium page target');

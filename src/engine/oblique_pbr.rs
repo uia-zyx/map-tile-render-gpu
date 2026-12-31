@@ -69,7 +69,7 @@ struct Vertex{clip:[f32;3],pos:[f32;3],normal:[f32;3],color:[f32;3],pbr:[f32;4],
 struct LightVertex{pos:[f32;3],uv:[f32;2],leaf:f32}
 #[repr(C)]
 #[derive(Clone,Copy,Pod,Zeroable)]
-struct Globals{light:[f32;4],view_dir:[f32;4],ambient:[f32;4],settings:[f32;4],world_cells:[i32;4],shadow_pos:[f32;4],shadow_depth:[f32;4],imagery_rect:[f32;4],imagery_settings:[f32;4]}
+struct Globals{light:[f32;4],view_dir:[f32;4],ambient:[f32;4],settings:[f32;4],world_cells:[i32;4],shadow_pos:[f32;4],shadow_depth:[f32;4],imagery_rect:[f32;4],imagery_settings:[f32;4],solar_color:[f32;4]}
 struct Targets{size:u32,samples:u32,color:wgpu::Texture,msaa_color:Option<wgpu::Texture>,depth:wgpu::Texture,readback:wgpu::Buffer}
 struct PipelineSet{ground:wgpu::RenderPipeline,solid:wgpu::RenderPipeline,terrain:wgpu::RenderPipeline,shadow:wgpu::RenderPipeline}
 pub struct GpuPbrRenderer{
@@ -193,10 +193,13 @@ impl Targets{
 /// on the same sunlight ray share q. Highest z wins. Global-grid snapping
 /// keeps neighboring metatiles' samples aligned at equal shadow GSD.
 #[derive(Clone,Copy,Debug)]
-struct LightProjection{origin:[f64;2],step:f64,size:u32,z_min:f64,z_range:f64}
+struct LightProjection{origin:[f64;2],step:f64,size:u32,z_min:f64,z_range:f64,slope:[f64;2]}
 impl LightProjection{
     fn new(p:Projection,z_min:f64,z_max:f64,size:u32)->Self{
-        let slope=[SUN[0] as f64/SUN[2] as f64,SUN[1] as f64/SUN[2] as f64];
+        Self::with_sun(p,z_min,z_max,size,SUN)
+    }
+    fn with_sun(p:Projection,z_min:f64,z_max:f64,size:u32,sun:[f32;3])->Self{
+        let slope=[sun[0] as f64/sun[2] as f64,sun[1] as f64/sun[2] as f64];
         let offset=[p.u[0]*p.tan-slope[0],p.u[1]*p.tan-slope[1]];
         let (lo_x,hi_x)=((offset[0]*z_min).min(offset[0]*z_max),(offset[0]*z_min).max(offset[0]*z_max));
         let (lo_y,hi_y)=((offset[1]*z_min).min(offset[1]*z_max),(offset[1]*z_min).max(offset[1]*z_max));
@@ -204,10 +207,10 @@ impl LightProjection{
         let hi=[p.origin[0]+p.size*p.m+hi_x,p.origin[1]+hi_y];
         let mut step=p.m*0.5;
         while (hi[0]-lo[0]).max(hi[1]-lo[1])>(size as f64-8.)*step{step*=2.;}
-        Self{origin:lo.map(|v|(v/step).floor()*step-3.*step),step,size,z_min:z_min-2.,z_range:(z_max-z_min+4.).max(4.)}
+        Self{origin:lo.map(|v|(v/step).floor()*step-3.*step),step,size,z_min:z_min-2.,z_range:(z_max-z_min+4.).max(4.),slope}
     }
     fn uv(self,v:[f64;3])->[f64;2]{
-        let q=[v[0]-SUN[0] as f64/SUN[2] as f64*v[2],v[1]-SUN[1] as f64/SUN[2] as f64*v[2]];
+        let q=[v[0]-self.slope[0]*v[2],v[1]-self.slope[1]*v[2]];
         [(q[0]-self.origin[0])/self.step,(q[1]-self.origin[1])/self.step]
     }
     fn uniforms(self,p:Projection)->([f32;4],[f32;4]){
@@ -368,7 +371,7 @@ impl GpuPbrRenderer{
         ensure!(drape_ranks.len()<=4096,"3D GPU ordered drape layer limit");
         for (i,t) in triangles{
             let mat=palette.get(&t.order).copied().unwrap_or_else(||PbrMaterial::preset(if t.lit{MaterialKind::Neutral}else{MaterialKind::Unlit}));
-            if t.shadow&&(matches!(light,Lighting::Night)||mesh.dem_surface()){continue}
+            if t.shadow&&(light!=Lighting::Day||mesh.dem_surface()){continue}
             if let Some(mut v)=prepare(t,mat,p){if let Some(uv)=mesh.foliage_uv(i){for (j,a) in v.iter_mut().enumerate(){a.leaf_uv=uv[j];a.leaf=1.;}}if let Some(surface)=mesh.material_surface(i){for (j,a) in v.iter_mut().enumerate(){a.material_uv=surface.uv[j];a.material_surface=[surface.kind as u32 as f32,surface.repeat_m,surface.strength,1.];}}if mesh.uses_imagery(i){for a in &mut v{a.imagery=1.;}}if mesh.is_draped(i){let rank=drape_ranks.get(&t.order).copied().unwrap_or(0);let bias=rank as f32*(8.0/16_777_216.0);for a in &mut v{a.depth_plane[2]+=bias;}}pixel_work=pixel_work.saturating_add(estimated_pixel_work(&v,size));ensure!(pixel_work<=work_limit,"3D GPU raster work budget exceeded; zoom in");if t.shadow{shadows.extend(v)}else if !mesh.dem_surface()&&mat.displacement_m==0.&&t.vertices.iter().all(|v|v[2].abs()<1e-8){ground.extend(v)}else if mesh.dem_surface()&&(mesh.is_draped(i)||t.order==0){terrain.extend(v)}else{solid.extend(v)}}
         }
         if pixel_work.saturating_mul(samples as u64)>work_limit{samples=1;}
@@ -378,15 +381,15 @@ impl GpuPbrRenderer{
         if bytes.len() as u64>self.capacity{self.capacity=(bytes.len() as u64).next_power_of_two().min(self.device.limits().max_buffer_size);self.vertex=vertex_buffer(&self.device,self.capacity);}
         if size!=self.targets.size||samples!=self.targets.samples{self.targets=Targets::new(&self.device,size,samples);}
         if !bytes.is_empty(){self.queue.write_buffer(&self.vertex,0,bytes);}
-        let night=matches!(light,Lighting::Night);
+        let night=matches!(light,Lighting::Night);let solar=light.solar();let sun=solar.direction.map(|d|d as f32);
         let (mut shadow_pos,mut shadow_depth)=([0.;4],[0.;4]);
         let mut light_data=Vec::new();let mut actual_size=0u32;let mut light_opaque=0u32;
-        if terrain_shadows&&mesh.dem_surface()&&!night{
+        if terrain_shadows&&(mesh.dem_surface()||!light.is_legacy())&&!night{
             if let Some((lo,hi))=light_bounds(mesh,palette){
                 let hw=is_hardware(&self.adapter);let mut resolution=if hw{2048}else{1024};
                 let budget=if hw{64_000_000}else{16_000_000};
                 while resolution>=128{
-                    let lp=LightProjection::new(p,lo,hi,resolution);
+                    let lp=LightProjection::with_sun(p,lo,hi,resolution,sun);
                     if let Some((v,opaque))=light_geometry(mesh,palette,p,lp,budget){
                         if !v.is_empty(){(shadow_pos,shadow_depth)=lp.uniforms(p);light_data=v;actual_size=resolution;light_opaque=opaque;}
                         break;
@@ -410,7 +413,7 @@ impl GpuPbrRenderer{
             self.imagery=GpuImagery::new(&self.device,&self.queue,mesh.imagery(),self.anisotropy);
             self.bind=Self::main_bind(&self.device,&self.shadow_layout,&self.uniform,&self._material_textures,&self.light_target,&self.shadow_sampler,&self.imagery,&self.foliage);
         }
-        let settings=Globals{light:[SUN[0],SUN[1],SUN[2],if night{0.20}else{2.25}],view_dir:[(p.u[0]*p.sin) as f32,(p.u[1]*p.sin) as f32,p.cos as f32,0.],ambient:if night{[0.045,0.075,0.16,0.]}else{[0.43,0.48,0.56,0.]},settings:[if night{1.}else{0.},p.m as f32,if textures_enabled{1.}else{0.},0.],world_cells:[(p.origin[0]/1024.).floor() as i32,(p.origin[1]/1024.).floor() as i32,0,0],shadow_pos,shadow_depth,imagery_rect,imagery_settings};
+        let settings=Globals{light:[sun[0],sun[1],sun[2],solar.intensity],view_dir:[(p.u[0]*p.sin) as f32,(p.u[1]*p.sin) as f32,p.cos as f32,0.],ambient:[solar.ambient_rgb[0],solar.ambient_rgb[1],solar.ambient_rgb[2],0.],settings:[if night{1.}else{0.},p.m as f32,if textures_enabled{1.}else{0.},0.],world_cells:[(p.origin[0]/1024.).floor() as i32,(p.origin[1]/1024.).floor() as i32,0,0],shadow_pos,shadow_depth,imagery_rect,imagery_settings,solar_color:if light.is_legacy(){[0.,0.,0.,0.]}else{[solar.direct_rgb[0],solar.direct_rgb[1],solar.direct_rgb[2],1.]}};
         self.queue.write_buffer(&self.uniform,0,bytemuck::bytes_of(&settings));
         let color=self.targets.color.create_view(&Default::default());
         let msaa_color=self.targets.msaa_color.as_ref().map(|t|t.create_view(&Default::default()));

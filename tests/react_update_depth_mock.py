@@ -64,7 +64,7 @@ if __name__=='__main__':
   try:
    base=f'http://127.0.0.1:{server.server_port}'
    out=pathlib.Path(sys.argv[1]).resolve();out.mkdir(parents=True,exist_ok=True)
-   subprocess.run(['node',str(ROOT/'tests/react_update_depth_browser_smoke.mjs'),base,str(out)],check=True,timeout=140)
+   subprocess.run(['node',str(ROOT/'tests/react_update_depth_browser_smoke.mjs'),base,str(out)],check=True,timeout=190)
    assert partial_count>0 and error_count>0 and fresh_count>0,(partial_count,error_count,fresh_count)
    print('UI stress: partial',partial_count,'HTTP500',error_count,'fresh retry',fresh_count)
   finally:

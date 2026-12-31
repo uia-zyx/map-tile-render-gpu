@@ -33,6 +33,8 @@ def parse_args():
     dem=p.add_mutually_exclusive_group();dem.add_argument('--dem',type=Path);dem.add_argument('--dem-dir',type=Path)
     p.add_argument('--sea-seed',nargs=2,type=float);p.add_argument('--vehicles-per-km',type=float,default=5);p.add_argument('--vehicle-seed',type=int,default=1)
     p.add_argument('--imagery',type=Path);p.add_argument('--imagery-attribution');p.add_argument('--imagery-kind',choices=['aerial','satellite','other','unknown'])
+    p.add_argument('--project-style',choices=['scene-natural','scene-aerial','scene-cartographic','scene-night','scene-terrain'],default='scene-natural',help='Suggested saved project and optional gallery render style')
+    p.add_argument('--gallery-include-raytrace',action='store_true',help='Opt in to slow experimental CPU BVH variants')
     p.add_argument('--gallery',action='store_true',help='After readiness, generate native gallery in the prepared fixture')
     p.add_argument('--gallery-allow-partial-imagery',action='store_true');p.add_argument('--gallery-zoom',type=int,choices=range(1,23));p.add_argument('--gallery-span',type=int,choices=[2,4],default=2);p.add_argument('--gallery-variants')
     a=p.parse_args()
@@ -72,21 +74,26 @@ def native(a,p):
     args.extend(['--vehicles-per-km',str(a.vehicles_per_km),'--vehicle-seed',str(a.vehicle_seed)])
     subprocess.run(args,check=True)
     (work/'gallery').mkdir(exist_ok=True)
+    (work/'projects').mkdir(exist_ok=True)
     # Do not inherit MAP_* project, DB, cache, source or credential overrides.
     env={k:v for k,v in os.environ.items() if not k.startswith('MAP_')}
-    env.update(MAP_CONFIG=str(work/'config.json'),MAP_DEM_CONFIG=str(work/'dem-registry.json'),MAP_BIND=f'127.0.0.1:{a.port}',MAP_RENDERER='cpu',MAP_OBLIQUE_BACKEND='wgpu' if a.backend=='gpu' else a.backend,MAP_DISK_TILE_CACHE_MODE=a.cache,MAP_DISK_TILE_CACHE_EPOCH='regional-scene3d-v2',MAP_SCENE_GALLERY_DIR=str(work/'gallery'),MAP_DISK_TILE_CACHE_DIR=str(work/'cache'),MAP_DISK_TILE_CACHE_MAX_MIB='1024',MAP_DISK_TILE_CACHE_TTL_SECS='86400')
+    env.update(MAP_CONFIG=str(work/'config.json'),MAP_PROJECTS_DIR=str(work/'projects'),MAP_DEM_CONFIG=str(work/'dem-registry.json'),MAP_BIND=f'127.0.0.1:{a.port}',MAP_RENDERER='cpu',MAP_OBLIQUE_BACKEND='wgpu' if a.backend=='gpu' else a.backend,MAP_DISK_TILE_CACHE_MODE=a.cache,MAP_DISK_TILE_CACHE_EPOCH='regional-scene3d-v2',MAP_SCENE_GALLERY_DIR=str(work/'gallery'),MAP_DISK_TILE_CACHE_DIR=str(work/'cache'),MAP_DISK_TILE_CACHE_MAX_MIB='1024',MAP_DISK_TILE_CACHE_TTL_SECS='86400')
     if a.backend=='gpu':env.update(MAP_RENDERER='gpu',MAP_GPU_BACKEND='vulkan',MAP_GPU_VENDOR=a.gpu_vendor,MAP_REQUIRE_HARDWARE_GPU='1')
     web=HERE.parents[1]/'web'/'dist'
     if web.is_dir():env['MAP_WEB_DIST']=str(web)
     base=f'http://127.0.0.1:{a.port}';print(f'RustMap regional synthetic scene: {base}',flush=True)
     server=subprocess.Popen([str(Path(binary).resolve())],cwd=work,env=env)
     try:
-        if a.backend=='gpu' or a.gallery:wait_ready(base,a.backend=='gpu',a.gpu_vendor,server)
+        wait_ready(base,a.backend=='gpu',a.gpu_vendor,server)
+        from project_presets import provision
+        result=provision(base,work/'manifest.json')
+        print(f'Open ready project: {base}/?project={a.project_style}',flush=True)
         if a.gallery:
-            gallery=[sys.executable,str(HERE/'gallery.py'),base,str(work/'gallery'),'--manifest',str(work/'manifest.json'),'--span',str(a.gallery_span),'--imagery-layer','auto']
+            gallery=[sys.executable,str(HERE/'gallery.py'),base,str(work/'gallery'),'--manifest',str(work/'manifest.json'),'--span',str(a.gallery_span),'--imagery-layer','auto','--project-style',a.project_style]
             if a.gallery_zoom:gallery+=['--zoom',str(a.gallery_zoom)]
             if a.gallery_variants:gallery+=['--variants',a.gallery_variants]
             if a.gallery_allow_partial_imagery:gallery+=['--allow-partial-imagery']
+            if a.gallery_include_raytrace:gallery+=['--include-raytrace']
             subprocess.run(gallery,check=True)
         code=server.wait()
         if code:raise SystemExit(code)

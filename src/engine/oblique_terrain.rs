@@ -28,7 +28,7 @@ pub struct TerrainGrid {
     allow_approximate_grounding:bool,
 }
 #[derive(Clone,Copy,Debug)]
-struct Visibility { bounds:[f64;4], shadow_bounds:[f64;4], dx:f64,dy:f64 }
+struct Visibility { bounds:[f64;4], shadow_bounds:[f64;4], light_slope:[f64;2], dx:f64,dy:f64 }
 /// Camera-visible geometry is never reduced. Offscreen geometry is retained
 /// if its light projection can overlap a potential receiver in the tile.
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
@@ -63,6 +63,10 @@ impl TerrainGrid {
     /// but discard only triangles provably outside the rendered XY rectangle
     /// after actual orthographic height projection. Halo includes sensor blur.
     pub fn set_visibility(&mut self,rect:TileRect,camera:Camera,halo_px:f64){
+        self.set_visibility_with_light(rect,camera,halo_px,super::oblique_raster::Lighting::Day);
+    }
+    pub fn set_visibility_with_light(&mut self,rect:TileRect,camera:Camera,halo_px:f64,light:super::oblique_raster::Lighting){
+        let dir=light.solar().direction;let light_slope=[dir[0]/dir[2],dir[1]/dir[2]];
         let m=metres_per_pixel(rect.z);let halo=(halo_px.max(0.)+2.)*m;let s=f64::from(rect.span)*256.*m;
         let x=-WORLD+f64::from(rect.x)*256.*m;let y=WORLD-f64::from(rect.y)*256.*m;
         let t=f64::from(camera.tilt).to_radians().tan();let angle=f64::from(camera.azimuth).to_radians();
@@ -77,7 +81,7 @@ impl TerrainGrid {
             // light XY equals camera XY + (cameraSlope - sunSlope) * Z.
             let north=self.origin[1].abs().max((self.origin[1]+(self.height-1)as f64*self.step).abs());
             let z=[min,max+mercator_height(311.,north)];
-            let mut r=extent_with_z(bounds,z,[LIGHT_SLOPE[0]-dx,LIGHT_SLOPE[1]-dy]);
+            let mut r=extent_with_z(bounds,z,[light_slope[0]-dx,light_slope[1]-dy]);
             // Native depth-map fallback can use 128 cells across the tile.
             // Allow the largest possible power-of-two texel and a generous
             // 8-texel footprint, plus post-light PCF's maximum radius.
@@ -85,7 +89,7 @@ impl TerrainGrid {
             let coarse=(span/120.).max(m)*2.;let post=2f64.powi((rect.z as i32-18).max(0))*2.*m;
             let margin=(coarse*8.).max(post*12.)+m*2.;r[0]-=margin;r[1]-=margin;r[2]+=margin;r[3]+=margin;r
         }else{[f64::NEG_INFINITY,f64::NEG_INFINITY,f64::INFINITY,f64::INFINITY]};
-        self.visibility=Some(Visibility{bounds,shadow_bounds,dx,dy});
+        self.visibility=Some(Visibility{bounds,shadow_bounds,light_slope,dx,dy});
     }
     /// Local measured elevation envelope. A piecewise planar sample is a
     /// convex combination of neighboring DEM vertices, so including all
@@ -107,7 +111,7 @@ impl TerrainGrid {
         let Some(v)=self.visibility else{return Contribution::Visible};
         if xy.iter().chain(z.iter()).any(|x|!x.is_finite())||xy[0]>xy[2]||xy[1]>xy[3]||z[0]>z[1]{return Contribution::Visible}
         if overlaps(extent_with_z(xy,z,[v.dx,v.dy]),v.bounds){return Contribution::Visible}
-        if overlaps(extent_with_z(xy,z,LIGHT_SLOPE),v.shadow_bounds){Contribution::ShadowOnly}else{Contribution::Outside}
+        if overlaps(extent_with_z(xy,z,v.light_slope),v.shadow_bounds){Contribution::ShadowOnly}else{Contribution::Outside}
     }
     pub fn has_visibility(&self)->bool{self.visibility.is_some()}
     fn visible(&self,face:[Point3;3])->bool{self.visibility.is_none_or(|v|v.contains(face))}

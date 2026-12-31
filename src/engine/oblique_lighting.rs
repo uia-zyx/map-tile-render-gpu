@@ -2,7 +2,6 @@
 //! mesh positions/normals, then evaluates directional depth-map PCF and local
 //! visible-surface horizon occlusion. No ray-traced bounce or RGB edge guessing.
 use super::oblique_raster::{Camera,Error,Lighting,Mesh,TileRect,WORLD,metres_per_pixel};
-const SUN:[f64;3]=[-0.48,-0.37,0.794];
 const MAX_WORK:u64=40_000_000;
 const MAX_LIGHT_SAMPLES:usize=2_000_000;
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
@@ -33,14 +32,21 @@ impl Frame{
  fn project(self,p:[f64;3])->[f64;3]{[(p[0]-self.u[0]*p[2]*self.tan+WORLD)/self.m,(WORLD-p[1]+self.u[1]*p[2]*self.tan)/self.m,(self.u[0]*p[0]+self.u[1]*p[1])*self.sin+p[2]*self.cos]}
  fn world(self,x:usize,y:usize,z:f64)->[f64;3]{[((self.origin[0]+x as i64) as f64+0.5)*self.m-WORLD+self.u[0]*z*self.tan,WORLD-((self.origin[1]+y as i64) as f64+0.5)*self.m+self.u[1]*z*self.tan,z]}
 }
-fn light_xy(p:[f64;3],m:f64)->[f64;2]{[(p[0]-SUN[0]/SUN[2]*p[2]+WORLD)/m,(WORLD-p[1]+SUN[1]/SUN[2]*p[2])/m]}
+fn light_xy(p:[f64;3],m:f64,sun:[f64;3])->[f64;2]{[(p[0]-sun[0]/sun[2]*p[2]+WORLD)/m,(WORLD-p[1]+sun[1]/sun[2]*p[2])/m]}
 pub struct LightingMetrics {pub raster_samples:u64,pub shadow_samples:usize,pub shaded_pixels:usize}
 /// Bounded source mesh G-buffer. The source raster already has its own depth;
 /// this pass is opt-in and deliberately independent of GPU texture/MSAA format.
 pub fn apply(mesh:&Mesh,rect:TileRect,camera:Camera,light:Lighting,opt:LightingOptions,rgba:&mut[u8])->Result<LightingMetrics,Error>{
- let opt=opt.validate()?;let f=Frame::new(rect,camera);let n=f.size;
+ apply_with_water(mesh,rect,camera,light,opt,&[],rgba)
+}
+/// Local synthetic mist uses visible water geometry, actual elevation,
+/// and bounded nearest-water distance, not a global image tint.
+pub fn apply_with_water(mesh:&Mesh,rect:TileRect,camera:Camera,light:Lighting,opt:LightingOptions,water_orders:&[u32],rgba:&mut[u8])->Result<LightingMetrics,Error>{
+ let opt=opt.validate()?;let solar=light.solar();let sun=solar.direction;
+ let f=Frame::new(rect,camera);let n=f.size;
+ let mist=solar.water_haze>0.&&!water_orders.is_empty();
  if rgba.len()!=n*n*4{return Err(Error("invalid 3D lighting buffer"))}
- if opt.quality==0{return Ok(LightingMetrics{raster_samples:0,shadow_samples:0,shaded_pixels:0})}
+ if opt.quality==0&&!mist{return Ok(LightingMetrics{raster_samples:0,shadow_samples:0,shaded_pixels:0})}
  let mut g=vec![Surface{z:0.,depth:f64::NEG_INFINITY,n:[0.,0.,1.],order:0};n*n];let mut work=0;
  if !mesh.dem_surface(){for y in 0..n{for x in 0..n{let p=f.world(x,y,0.);g[y*n+x].depth=(f.u[0]*p[0]+f.u[1]*p[1])*f.sin;}}}
  for (index,t) in mesh.triangles().iter().enumerate().filter(|(_,t)|!t.shadow){
@@ -49,16 +55,21 @@ pub fn apply(mesh:&Mesh,rect:TileRect,camera:Camera,light:Lighting,opt:LightingO
  }
  // Fixed globally aligned light grid; quality and zoom determine texel size
  // independently of metatile extent or triangle density.
- let step_px=(if opt.quality==1{2.}else{1.})*2f64.powi((rect.z as i32-18).max(0));let lm=f.m*step_px;
+ let step_px=(if opt.quality==1{2.}else{1.})*2f64.powi((rect.z as i32-18).max(0));let mut lm=f.m*step_px;
  let mut lo=[i64::MAX;2];let mut hi=[i64::MIN;2];
- let active_shadow=opt.shadow>0&&light==Lighting::Day;
+ let active_shadow=opt.quality>0&&opt.shadow>0&&light.is_daylight();
  let pad=opt.softness as i64+3;
- if active_shadow{for y in 0..n{for x in 0..n{let s=g[y*n+x];if !s.depth.is_finite(){continue}let p=light_xy(f.world(x,y,s.z),lm);for k in 0..2{let q=p[k].floor() as i64;lo[k]=lo[k].min(q-pad);hi[k]=hi[k].max(q+pad);}}}}
+ if active_shadow{loop {
+  lo=[i64::MAX;2];hi=[i64::MIN;2];
+  for y in 0..n{for x in 0..n{let s=g[y*n+x];if !s.depth.is_finite(){continue}let p=light_xy(f.world(x,y,s.z),lm,sun);for k in 0..2{let q=p[k].floor() as i64;lo[k]=lo[k].min(q-pad);hi[k]=hi[k].max(q+pad);}}}
+  if light.is_legacy()||lo[0]>hi[0]||(hi[0]-lo[0]+1).saturating_mul(hi[1]-lo[1]+1)<=MAX_LIGHT_SAMPLES as i64{break}
+  lm*=2.;
+ }}
  let mut map=Vec::new();let mut dims=[0usize;2];
  if active_shadow&&lo[0]<=hi[0] {
   dims=[(hi[0]-lo[0]+1) as usize,(hi[1]-lo[1]+1) as usize];let count=dims[0].checked_mul(dims[1]).ok_or(Error("3D light map overflow"))?;if count>MAX_LIGHT_SAMPLES{return Err(Error("3D shadow map budget exceeded; reduce quality or zoom out"))}
   map=vec![f32::NEG_INFINITY;count];for (index,t) in mesh.triangles().iter().enumerate().filter(|(_,t)|!t.shadow){
-   let v=t.vertices.map(|p|{let q=light_xy(p,lm);[q[0],q[1],p[2]]});
+   let v=t.vertices.map(|p|{let q=light_xy(p,lm,sun);[q[0],q[1],p[2]]});
    raster(v,lo,dims,&mut work,mesh.foliage_uv(index),|i,w|{let z=(w[0]*v[0][2]+w[1]*v[1][2]+w[2]*v[2][2]) as f32;map[i]=map[i].max(z)})?;
   }
  }
@@ -67,8 +78,8 @@ pub fn apply(mesh:&Mesh,rect:TileRect,camera:Camera,light:Lighting,opt:LightingO
  let mut shaded=0;let directions=[[-1,0],[1,0],[0,-1],[0,1],[-1,-1],[1,-1],[-1,1],[1,1]];
  let radii:&[i32]=match opt.quality{1=>&[3],2=>&[2,6],_=>&[2,5,10]};
  let query_shadow=|p:[f64;3],normal:[f32;3]|->f32{
-  if map.is_empty(){return 1.}let q=light_xy(p,lm);let ix=q[0].floor() as i64;let iy=q[1].floor() as i64;
-  let incidence=(normal[0] as f64*SUN[0]+normal[1] as f64*SUN[1]+normal[2] as f64*SUN[2]).abs().max(0.2);let bias=(lm*(0.6+0.6*(1.-incidence)/incidence)).max(0.05);
+  if map.is_empty(){return 1.}let q=light_xy(p,lm,sun);let ix=q[0].floor() as i64;let iy=q[1].floor() as i64;
+  let incidence=(normal[0] as f64*sun[0]+normal[1] as f64*sun[1]+normal[2] as f64*sun[2]).abs().max(0.2);let bias=(lm*(0.6+0.6*(1.-incidence)/incidence)).max(0.05);
   let sample=|x:i64,y:i64|{let a=x-lo[0];let b=y-lo[1];if a<0||b<0||a>=dims[0] as i64||b>=dims[1] as i64{return 1.}if f64::from(map[b as usize*dims[0]+a as usize])>p[2]+bias{0.}else{1.}};
   if opt.softness==0{return sample(ix,iy)}
   let r=opt.softness as i64;let mut vis=sample(ix,iy);let mut count=1.;
@@ -76,7 +87,7 @@ pub fn apply(mesh:&Mesh,rect:TileRect,camera:Camera,light:Lighting,opt:LightingO
   if opt.quality==3&&r>1{for [dx,dy] in directions{vis+=sample(ix+dx as i64*(r/2),iy+dy as i64*(r/2));count+=1.;}}
   vis/count
  };
- for y in 0..n{for x in 0..n{
+ if opt.quality>0{for y in 0..n{for x in 0..n{
   let i=y*n+x;let s=g[i];if !s.depth.is_finite()||rgba[i*4+3]==0{continue}
   let p=f.world(x,y,s.z);let mut obsc=0f32;let mut samples=0f32;
   if opt.ao>0{for [dx,dy] in directions.iter().take(if opt.quality==1{4}else{8}){let mut horizon=0f64;for rad in radii{
@@ -93,8 +104,33 @@ pub fn apply(mesh:&Mesh,rect:TileRect,camera:Camera,light:Lighting,opt:LightingO
   // modest approximate ambient lift, not multi-bounce GI.
   for c in 0..3{let base=decode[rgba[i*4+c] as usize];let sky=[0.060,0.080,0.11][c];let ground=[0.065,0.052,0.038][c];let ambient=if light==Lighting::Night{0.25}else{1.};let v=(base*sun+base*factor*ambient*(sky*hemi+ground*(1.-hemi)))*ao;rgba[i*4+c]=encode[(v.clamp(0.,1.)*4096.).round() as usize];}
   shaded+=1;
- }}
+ }}}
+ if mist{apply_water_haze(&g,f,solar,water_orders,rgba);}
  Ok(LightingMetrics{raster_samples:work,shadow_samples:map.len(),shaded_pixels:shaded})
+}
+fn apply_water_haze(g:&[Surface],f:Frame,solar:super::oblique_raster::SolarProfile,water_orders:&[u32],rgba:&mut[u8]){
+ let n=f.size;let mut nearest=vec![None::<(u16,u16)>;n*n];
+ for (i,s) in g.iter().enumerate(){if s.depth.is_finite()&&water_orders.contains(&s.order)&&rgba[i*4+3]!=0{nearest[i]=Some(((i%n)as u16,(i/n)as u16));}}
+ let distance=|x:usize,y:usize,p:(u16,u16)|{let dx=x as i32-i32::from(p.0);let dy=y as i32-i32::from(p.1);dx*dx+dy*dy};
+ // Two directional sweeps of a bounded nearest-site transform. Halo=32
+ // encloses the complete influence radius, including independently cropped tiles.
+ for reverse in [false,true]{
+    for j in 0..n*n{let i=if reverse{n*n-1-j}else{j};let x=i%n;let y=i/n;
+       let neighbors=if reverse{[(1,0),(-1,1),(0,1),(1,1)]}else{[(-1,0),(-1,-1),(0,-1),(1,-1)]};
+       let mut best=nearest[i].map_or(1025,|p|distance(x,y,p));
+       for (dx,dy) in neighbors{let nx=x as i32+dx;let ny=y as i32+dy;if nx<0||ny<0||nx>=n as i32||ny>=n as i32{continue}
+           if let Some(p)=nearest[ny as usize*n+nx as usize]{let d=distance(x,y,p);if d<best&&d<=1024{best=d;nearest[i]=Some(p)}}
+       }
+    }
+ }
+ for (i,p) in nearest.into_iter().enumerate(){let Some(p)=p else{continue};if rgba[i*4+3]==0||!g[i].depth.is_finite(){continue}
+    let x=i%n;let y=i/n;let d=(distance(x,y,p)as f64).sqrt();let water=g[p.1 as usize*n+p.0 as usize];
+    let world=f.world(x,y,g[i].z);let scale=(world[1]/6378137.).cosh();let real_distance=d*f.m/scale;
+    let rise=(g[i].z-water.z).max(0.)/scale;
+    let a=f64::from(solar.water_haze)*(1.-d/32.).max(0.)*(1.-real_distance/40.).max(0.)*(1.-rise/18.).max(0.);
+    let tint=std::array::from_fn::<_,3,_>(|c|f64::from(solar.ambient_rgb[c])*140.+f64::from(solar.direct_rgb[c])*115.+30.);
+    for c in 0..3{rgba[i*4+c]=(f64::from(rgba[i*4+c])*(1.-a)+tint[c]*a).round().clamp(0.,255.)as u8;}
+ }
 }
 #[cfg(test)]mod tests{
  use super::*;use crate::engine::oblique_raster as r;
@@ -113,6 +149,30 @@ pub fn apply(mesh:&Mesh,rect:TileRect,camera:Camera,light:Lighting,opt:LightingO
   let p=super::super::scene_assets::leaf_texture().enumerate_pixels().find(|(_,_,p)|p[3]==255&&p[1]>40).unwrap();
   let uv=[(p.0 as f32+0.5)/512.,(p.1 as f32+0.5)/512.];
   let mut opaque=fixture();opaque.add_foliage(card,[uv;3]).unwrap();assert_ne!(draw(&plain,rect,opt),draw(&opaque,rect,opt));
+ }
+ #[test]fn dawn_and_sunset_have_opposite_physical_shadows_and_local_water_only(){
+  let mut m=Mesh::default();let ground=[[-500.,-500.],[500.,-500.],[500.,500.],[-500.,500.]];
+  for v in [[ground[0],ground[1],ground[2]],[ground[0],ground[2],ground[3]]]{m.triangle(v.map(|p|[p[0],p[1],0.]),[180;3],1,true).unwrap();}
+  let water=[[-140.,-90.],[-30.,-90.],[-30.,90.],[-140.,90.]];
+  for v in [[water[0],water[1],water[2]],[water[0],water[2],water[3]]]{m.triangle(v.map(|p|[p[0],p[1],0.]),[60,100,140],2,true).unwrap();}
+  let ring=vec![[-10.,-10.],[10.,-10.],[10.,10.],[-10.,10.]];let roof=[ring[0],ring[1],ring[2],ring[0],ring[2],ring[3]];
+  m.prism(&roof,&[ring],20.,[180;3],3).unwrap();m.clear_flat_shadow_geometry();
+  let rect=TileRect::new(19,(1<<18)-1,(1<<18)-1,2).unwrap().with_halo(32).unwrap();
+  let cam=Camera::new(0,0).unwrap();let center=rect.size()/2;
+  for light in [Lighting::Dawn,Lighting::Sunset]{
+    let base=r::render_with_quality(&m,rect,cam,[180;3],light,1).unwrap().rgba;
+    let mut shadow=base.clone();let opt=LightingOptions{quality:1,ambient:0,ao:0,shadow:100,softness:0};
+    apply(&m,rect,cam,light,opt,&mut shadow).unwrap();
+    let mpp=metres_per_pixel(rect.z);let x=((center as f64-light.solar().direction[0]/light.solar().direction[2]*10./mpp).round())as usize;
+    let y=((center as f64+light.solar().direction[1]/light.solar().direction[2]*10./mpp).round())as usize;
+    let i=(y*rect.size()+x)*4;assert!(shadow[i]<base[i],"shadow must follow selected direction");
+    let mut mist=base.clone();apply_with_water(&m,rect,cam,light,LightingOptions::default(),&[2],&mut mist).unwrap();
+    let mut no=base.clone();apply_with_water(&m,rect,cam,light,LightingOptions::default(),&[99],&mut no).unwrap();assert_eq!(no,base);
+    let far=(center*rect.size()+center+150)*4;assert_eq!(&mist[far..far+4],&base[far..far+4]);assert_ne!(mist,base);
+  }
+  assert!(Lighting::Bright.solar().direction[2]>Lighting::Day.solar().direction[2]);
+  assert!(Lighting::Dawn.solar().direction[0]*Lighting::Sunset.solar().direction[0]<0.);
+  assert!(Lighting::from_name("bad").is_err());
  }
  #[test]fn real_occluders_and_pcf_change_render(){
  let m=fixture();let a=1<<18;let rect=TileRect::new(19,a-1,a-1,2).unwrap();

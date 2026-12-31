@@ -60,6 +60,58 @@ fn decode_set(diff:&[u8],normal:&[u8],rough:&[u8],height_ao:&[u8])->Result<(Vec<
     }
     Ok((rgba,packed,detail.to_rgba8().into_raw()))
 }
+/// Shared CPU texture mip pyramid for the native BVH tracer. The exact
+/// decoded source bytes and mip recipe are the same as the GPU atlas.
+struct CpuMip{size:u32,diffuse:Vec<u8>,normal_rough:Vec<u8>,height_ao:Vec<u8>}
+pub(super) struct CpuAtlas{layers:Vec<Vec<CpuMip>>}
+#[derive(Clone,Copy,Debug)]pub(super) struct CpuSample{pub albedo:[f64;3],pub normal:[f64;3],pub roughness:f64,pub height:f64,pub ao:f64}
+impl CpuSample{
+ fn mix(self,b:Self,w:f64)->Self{
+  let f=|a:f64,b:f64|a+(b-a)*w;
+  Self{albedo:std::array::from_fn(|i|f(self.albedo[i],b.albedo[i])),normal:std::array::from_fn(|i|f(self.normal[i],b.normal[i])),roughness:f(self.roughness,b.roughness),height:f(self.height,b.height),ao:f(self.ao,b.ao)}
+ }
+}
+impl CpuMip{
+ fn height(&self,uv:[f64;2])->f64{
+  let n=i64::from(self.size);let a=uv.map(|x|x.rem_euclid(1.)*n as f64-0.5);let i=a.map(|x|x.floor()as i64);
+  let f=[a[0]-i[0]as f64,a[1]-i[1]as f64];let at=|x:i64,y:i64|f64::from(self.height_ao[((y.rem_euclid(n)*n+x.rem_euclid(n))*4)as usize])/255.;
+  let a=at(i[0],i[1])*(1.-f[0])+at(i[0]+1,i[1])*f[0];let b=at(i[0],i[1]+1)*(1.-f[0])+at(i[0]+1,i[1]+1)*f[0];a*(1.-f[1])+b*f[1]
+ }
+ fn sample(&self,uv:[f64;2])->CpuSample{
+  let n=i64::from(self.size);let a=uv.map(|x|x.rem_euclid(1.)*n as f64-0.5);
+  let i=a.map(|x|x.floor()as i64);let f=[a[0]-i[0]as f64,a[1]-i[1]as f64];
+  let at=|x:i64,y:i64|((y.rem_euclid(n)*n+x.rem_euclid(n))*4)as usize;
+  let mut out=CpuSample{albedo:[0.;3],normal:[0.;3],roughness:0.,height:0.,ao:0.};
+  for (x,y,w) in [(i[0],i[1],(1.-f[0])*(1.-f[1])),(i[0]+1,i[1],f[0]*(1.-f[1])),(i[0],i[1]+1,(1.-f[0])*f[1]),(i[0]+1,i[1]+1,f[0]*f[1])]{
+   let j=at(x,y);
+   for c in 0..3{out.albedo[c]+=f64::from(linear(self.diffuse[j+c]))*w;out.normal[c]+=f64::from(signed(self.normal_rough[j+c]))*w;}
+   out.roughness+=f64::from(self.normal_rough[j+3])/255.*w;out.height+=f64::from(self.height_ao[j])/255.*w;out.ao+=f64::from(self.height_ao[j+1])/255.*w;
+  }out
+ }
+}
+impl CpuAtlas{
+ pub(super) fn height(&self,layer:usize,uv:[f64;2],lod:f64)->f64{
+  let lod=lod.clamp(0.,8.);let l=lod.floor()as usize;let levels=&self.layers[layer];let a=levels[l].height(uv);if l==8{return a}let b=levels[l+1].height(uv);a+(b-a)*(lod-l as f64)
+ }
+ pub(super) fn sample(&self,layer:usize,uv:[f64;2],lod:f64)->CpuSample{
+  let lod=lod.clamp(0.,8.);let l=lod.floor()as usize;let levels=&self.layers[layer];
+  let a=levels[l].sample(uv);if l==8{return a}a.mix(levels[l+1].sample(uv),lod-l as f64)
+ }
+}
+pub(super) fn cpu_atlas()->Result<&'static CpuAtlas>{
+ static ATLAS:std::sync::OnceLock<CpuAtlas>=std::sync::OnceLock::new();
+ if let Some(atlas)=ATLAS.get(){return Ok(atlas)}
+ let mut layers=Vec::new();
+ for (diff,norm,rough,detail) in MAPS{
+  let (mut d,mut n,mut a)=decode_set(diff,norm,rough,detail)?;let mut size=DIM;let mut levels=Vec::new();
+  for _ in 0..MIPS{
+   let next=if size>1{Some((next_mip(&d,size,MapKind::Diffuse),next_mip(&n,size,MapKind::NormalRough),next_mip(&a,size,MapKind::HeightAo)))}else{None};
+   levels.push(CpuMip{size,diffuse:d,normal_rough:n,height_ao:a});
+   if let Some((dd,nn,aa))=next{d=dd;n=nn;a=aa;size/=2;}else{break}
+  }layers.push(levels);
+ }
+ let _=ATLAS.set(CpuAtlas{layers});ATLAS.get().ok_or_else(||anyhow::anyhow!("CPU PBR atlas initialization failed"))
+}
 fn upload_mips(queue:&wgpu::Queue,texture:&wgpu::Texture,layer:u32,mut data:Vec<u8>,kind:MapKind){
     let mut size=DIM;
     for mip in 0..MIPS{

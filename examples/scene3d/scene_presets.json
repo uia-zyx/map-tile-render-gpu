@@ -1,0 +1,1139 @@
+{
+  "version": 1,
+  "items": [
+    {
+      "id": "01-3d-day",
+      "title": "3D render - day",
+      "title_ru": "Объёмная карта — день",
+      "description": "Shared camera and scene controls for native PNG and Live 3D; interactive effects can be approximate.",
+      "description_ru": "Общие настройки сцены для серверного PNG и Live 3D; интерактивные эффекты могут быть приближёнными.",
+      "project_style": "scene-natural",
+      "mode": "both",
+      "requires_imagery": false,
+      "experimental": false,
+      "params": {
+        "tilt": 45
+      }
+    },
+    {
+      "id": "02-3d-night",
+      "title": "3D render - night",
+      "title_ru": "Объёмная карта — ночь",
+      "description": "Shared camera and scene controls for native PNG and Live 3D; interactive effects can be approximate.",
+      "description_ru": "Общие настройки сцены для серверного PNG и Live 3D; интерактивные эффекты могут быть приближёнными.",
+      "project_style": "scene-night",
+      "mode": "both",
+      "requires_imagery": false,
+      "experimental": false,
+      "params": {
+        "tilt": 45,
+        "lighting": "night"
+      }
+    },
+    {
+      "id": "03-orthogonal",
+      "title": "Nadir - no optical effects",
+      "title_ru": "Вид сверху без оптических эффектов",
+      "description": "Generated scene preset; shares the same OSM and DEM. PNG-only sensor controls simulate a view, not a satellite observation.",
+      "description_ru": "Сгенерированная сцена на общих OSM и DEM. Настройки имитации съёмки для PNG не являются наблюдением со спутника.",
+      "project_style": "scene-aerial",
+      "mode": "png",
+      "requires_imagery": false,
+      "experimental": false,
+      "params": {
+        "tilt": 0
+      }
+    },
+    {
+      "id": "04-optical-fine",
+      "title": "Color optics - 0.1 m/px",
+      "title_ru": "Цветная оптика — 0,1 м/пикс.",
+      "description": "Generated scene preset; shares the same OSM and DEM. PNG-only sensor controls simulate a view, not a satellite observation.",
+      "description_ru": "Сгенерированная сцена на общих OSM и DEM. Настройки имитации съёмки для PNG не являются наблюдением со спутника.",
+      "project_style": "scene-aerial",
+      "mode": "png",
+      "requires_imagery": false,
+      "experimental": false,
+      "params": {
+        "tilt": 0,
+        "sensor": "optical",
+        "gsd_cm": 10,
+        "blur": 1,
+        "haze": 5,
+        "noise": 2,
+        "noise_kind": 2
+      }
+    },
+    {
+      "id": "05-optical-07",
+      "title": "Color optics - 0.7 m/px",
+      "title_ru": "Цветная оптика — 0,7 м/пикс.",
+      "description": "Generated scene preset; shares the same OSM and DEM. PNG-only sensor controls simulate a view, not a satellite observation.",
+      "description_ru": "Сгенерированная сцена на общих OSM и DEM. Настройки имитации съёмки для PNG не являются наблюдением со спутника.",
+      "project_style": "scene-aerial",
+      "mode": "png",
+      "requires_imagery": false,
+      "experimental": false,
+      "params": {
+        "tilt": 0,
+        "sensor": "optical",
+        "gsd_cm": 70,
+        "blur": 2,
+        "haze": 8,
+        "noise": 3,
+        "noise_kind": 2
+      }
+    },
+    {
+      "id": "06-optical-143",
+      "title": "Color optics - 0.7 px/m",
+      "title_ru": "Цветная оптика — 0,7 пикс./м",
+      "description": "Generated scene preset; shares the same OSM and DEM. PNG-only sensor controls simulate a view, not a satellite observation.",
+      "description_ru": "Сгенерированная сцена на общих OSM и DEM. Настройки имитации съёмки для PNG не являются наблюдением со спутника.",
+      "project_style": "scene-aerial",
+      "mode": "png",
+      "requires_imagery": false,
+      "experimental": false,
+      "params": {
+        "tilt": 0,
+        "sensor": "optical",
+        "gsd_cm": 143,
+        "blur": 2,
+        "haze": 10,
+        "noise": 4,
+        "noise_kind": 1,
+        "contrast": 110
+      }
+    },
+    {
+      "id": "07-pan",
+      "title": "Panchromatic - clean 1 m/px",
+      "title_ru": "Панхроматическая — 1 м/пикс.",
+      "description": "Generated scene preset; shares the same OSM and DEM. PNG-only sensor controls simulate a view, not a satellite observation.",
+      "description_ru": "Сгенерированная сцена на общих OSM и DEM. Настройки имитации съёмки для PNG не являются наблюдением со спутника.",
+      "project_style": "scene-aerial",
+      "mode": "png",
+      "requires_imagery": false,
+      "experimental": false,
+      "params": {
+        "tilt": 0,
+        "sensor": "pan",
+        "gsd_cm": 100
+      }
+    },
+    {
+      "id": "08-pan-coarse",
+      "title": "Panchromatic - 0.1 px/m",
+      "title_ru": "Панхроматическая — 0,1 пикс./м",
+      "description": "Generated scene preset; shares the same OSM and DEM. PNG-only sensor controls simulate a view, not a satellite observation.",
+      "description_ru": "Сгенерированная сцена на общих OSM и DEM. Настройки имитации съёмки для PNG не являются наблюдением со спутника.",
+      "project_style": "scene-aerial",
+      "mode": "png",
+      "requires_imagery": false,
+      "experimental": false,
+      "params": {
+        "tilt": 0,
+        "sensor": "pan",
+        "gsd_cm": 1000,
+        "blur": 4,
+        "haze": 10,
+        "noise": 10,
+        "noise_kind": 3
+      }
+    },
+    {
+      "id": "09-haze",
+      "title": "Color optics - haze and shot noise",
+      "title_ru": "Дымка и фотонный шум",
+      "description": "Generated scene preset; shares the same OSM and DEM. PNG-only sensor controls simulate a view, not a satellite observation.",
+      "description_ru": "Сгенерированная сцена на общих OSM и DEM. Настройки имитации съёмки для PNG не являются наблюдением со спутника.",
+      "project_style": "scene-aerial",
+      "mode": "png",
+      "requires_imagery": false,
+      "experimental": false,
+      "params": {
+        "tilt": 0,
+        "sensor": "optical",
+        "gsd_cm": 143,
+        "blur": 3,
+        "haze": 35,
+        "noise": 8,
+        "noise_kind": 2
+      }
+    },
+    {
+      "id": "10-pixel",
+      "title": "Pixel art - 2 m/px",
+      "title_ru": "Пиксель-арт — 2 м/пикс.",
+      "description": "Generated scene preset; shares the same OSM and DEM. PNG-only sensor controls simulate a view, not a satellite observation.",
+      "description_ru": "Сгенерированная сцена на общих OSM и DEM. Настройки имитации съёмки для PNG не являются наблюдением со спутника.",
+      "project_style": "scene-cartographic",
+      "mode": "png",
+      "requires_imagery": false,
+      "experimental": false,
+      "params": {
+        "tilt": 30,
+        "sensor": "pixel",
+        "gsd_cm": 200,
+        "blur": 0,
+        "haze": 0,
+        "noise": 0,
+        "noise_kind": 0
+      }
+    },
+    {
+      "id": "11-relief",
+      "title": "Terrain - 60 degrees",
+      "title_ru": "Рельеф — наклон 60°",
+      "description": "Native server PNG camera and lighting preset; interactive Live 3D does not claim matching projection or AO.",
+      "description_ru": "Пресет серверного PNG; в Live 3D не заявляется совпадение проекции или AO.",
+      "project_style": "scene-terrain",
+      "mode": "png",
+      "requires_imagery": false,
+      "experimental": false,
+      "params": {
+        "tilt": 60
+      }
+    },
+    {
+      "id": "12-night-optical",
+      "title": "Night optics - grain",
+      "title_ru": "Ночная оптика с зерном",
+      "description": "Generated scene preset; shares the same OSM and DEM. PNG-only sensor controls simulate a view, not a satellite observation.",
+      "description_ru": "Сгенерированная сцена на общих OSM и DEM. Настройки имитации съёмки для PNG не являются наблюдением со спутника.",
+      "project_style": "scene-night",
+      "mode": "png",
+      "requires_imagery": false,
+      "experimental": false,
+      "params": {
+        "tilt": 30,
+        "sensor": "optical",
+        "lighting": "night",
+        "gsd_cm": 100,
+        "blur": 2,
+        "haze": 5,
+        "noise": 7,
+        "noise_kind": 1
+      }
+    },
+    {
+      "id": "13-mono",
+      "title": "Clean monochrome - unfiltered",
+      "title_ru": "Чистый монохром",
+      "description": "Generated scene preset; shares the same OSM and DEM. PNG-only sensor controls simulate a view, not a satellite observation.",
+      "description_ru": "Сгенерированная сцена на общих OSM и DEM. Настройки имитации съёмки для PNG не являются наблюдением со спутника.",
+      "project_style": "scene-aerial",
+      "mode": "png",
+      "requires_imagery": false,
+      "experimental": false,
+      "params": {
+        "tilt": 0,
+        "sensor": "mono"
+      }
+    },
+    {
+      "id": "14-pan-070",
+      "title": "Panchromatic - 0.7 m/px clean",
+      "title_ru": "Чистая панхроматическая — 0,7 м/пикс.",
+      "description": "Generated scene preset; shares the same OSM and DEM. PNG-only sensor controls simulate a view, not a satellite observation.",
+      "description_ru": "Сгенерированная сцена на общих OSM и DEM. Настройки имитации съёмки для PNG не являются наблюдением со спутника.",
+      "project_style": "scene-aerial",
+      "mode": "png",
+      "requires_imagery": false,
+      "experimental": false,
+      "params": {
+        "tilt": 0,
+        "sensor": "pan",
+        "gsd_cm": 70
+      }
+    },
+    {
+      "id": "15-pan-143",
+      "title": "Panchromatic - 0.7 px/m clean",
+      "title_ru": "Чистая панхроматическая — 0,7 пикс./м",
+      "description": "Generated scene preset; shares the same OSM and DEM. PNG-only sensor controls simulate a view, not a satellite observation.",
+      "description_ru": "Сгенерированная сцена на общих OSM и DEM. Настройки имитации съёмки для PNG не являются наблюдением со спутника.",
+      "project_style": "scene-aerial",
+      "mode": "png",
+      "requires_imagery": false,
+      "experimental": false,
+      "params": {
+        "tilt": 0,
+        "sensor": "pan",
+        "gsd_cm": 143
+      }
+    },
+    {
+      "id": "16-pan-blur",
+      "title": "Panchromatic - 0.7 m/px blur",
+      "title_ru": "Панхроматическая с размытием",
+      "description": "Generated scene preset; shares the same OSM and DEM. PNG-only sensor controls simulate a view, not a satellite observation.",
+      "description_ru": "Сгенерированная сцена на общих OSM и DEM. Настройки имитации съёмки для PNG не являются наблюдением со спутника.",
+      "project_style": "scene-aerial",
+      "mode": "png",
+      "requires_imagery": false,
+      "experimental": false,
+      "params": {
+        "tilt": 0,
+        "sensor": "pan",
+        "gsd_cm": 70,
+        "blur": 4
+      }
+    },
+    {
+      "id": "17-pan-motion",
+      "title": "Panchromatic - 0.7 m/px motion",
+      "title_ru": "Панхроматическая с движением",
+      "description": "Generated scene preset; shares the same OSM and DEM. PNG-only sensor controls simulate a view, not a satellite observation.",
+      "description_ru": "Сгенерированная сцена на общих OSM и DEM. Настройки имитации съёмки для PNG не являются наблюдением со спутника.",
+      "project_style": "scene-aerial",
+      "mode": "png",
+      "requires_imagery": false,
+      "experimental": false,
+      "params": {
+        "tilt": 0,
+        "sensor": "pan",
+        "gsd_cm": 70,
+        "motion": 6,
+        "motion_angle": 35
+      }
+    },
+    {
+      "id": "18-pan-vibration",
+      "title": "Panchromatic - sensor vibration",
+      "title_ru": "Вибрация сенсора",
+      "description": "Generated scene preset; shares the same OSM and DEM. PNG-only sensor controls simulate a view, not a satellite observation.",
+      "description_ru": "Сгенерированная сцена на общих OSM и DEM. Настройки имитации съёмки для PNG не являются наблюдением со спутника.",
+      "project_style": "scene-aerial",
+      "mode": "png",
+      "requires_imagery": false,
+      "experimental": false,
+      "params": {
+        "tilt": 0,
+        "sensor": "pan",
+        "gsd_cm": 70,
+        "motion": 3,
+        "motion_angle": 90,
+        "blur": 1
+      }
+    },
+    {
+      "id": "19-pan-noise",
+      "title": "Panchromatic - 0.7 m/px grain",
+      "title_ru": "Зерно панхроматического сенсора",
+      "description": "Generated scene preset; shares the same OSM and DEM. PNG-only sensor controls simulate a view, not a satellite observation.",
+      "description_ru": "Сгенерированная сцена на общих OSM и DEM. Настройки имитации съёмки для PNG не являются наблюдением со спутника.",
+      "project_style": "scene-aerial",
+      "mode": "png",
+      "requires_imagery": false,
+      "experimental": false,
+      "params": {
+        "tilt": 0,
+        "sensor": "pan",
+        "gsd_cm": 70,
+        "noise": 8,
+        "noise_kind": 2
+      }
+    },
+    {
+      "id": "20-pan-combined",
+      "title": "Panchromatic - motion and noise",
+      "title_ru": "Движение и шум",
+      "description": "Generated scene preset; shares the same OSM and DEM. PNG-only sensor controls simulate a view, not a satellite observation.",
+      "description_ru": "Сгенерированная сцена на общих OSM и DEM. Настройки имитации съёмки для PNG не являются наблюдением со спутника.",
+      "project_style": "scene-aerial",
+      "mode": "png",
+      "requires_imagery": false,
+      "experimental": false,
+      "params": {
+        "tilt": 0,
+        "sensor": "pan",
+        "gsd_cm": 143,
+        "motion": 4,
+        "motion_angle": 135,
+        "blur": 2,
+        "haze": 5,
+        "noise": 7,
+        "noise_kind": 1
+      }
+    },
+    {
+      "id": "21-aa-performance",
+      "title": "3D - performance sampling",
+      "title_ru": "Быстрое сглаживание",
+      "description": "Generated scene preset; shares the same OSM and DEM. PNG-only sensor controls simulate a view, not a satellite observation.",
+      "description_ru": "Сгенерированная сцена на общих OSM и DEM. Настройки имитации съёмки для PNG не являются наблюдением со спутника.",
+      "project_style": "scene-natural",
+      "mode": "png",
+      "requires_imagery": false,
+      "experimental": false,
+      "params": {
+        "tilt": 45,
+        "quality": "performance"
+      }
+    },
+    {
+      "id": "22-aa-high",
+      "title": "3D - high antialiasing",
+      "title_ru": "Высокое сглаживание",
+      "description": "Generated scene preset; shares the same OSM and DEM. PNG-only sensor controls simulate a view, not a satellite observation.",
+      "description_ru": "Сгенерированная сцена на общих OSM и DEM. Настройки имитации съёмки для PNG не являются наблюдением со спутника.",
+      "project_style": "scene-natural",
+      "mode": "png",
+      "requires_imagery": false,
+      "experimental": false,
+      "params": {
+        "tilt": 45,
+        "quality": "high"
+      }
+    },
+    {
+      "id": "23-light-hard",
+      "title": "3D - hard geometry shadows",
+      "title_ru": "Жёсткие геометрические тени",
+      "description": "Native server PNG camera and lighting preset; interactive Live 3D does not claim matching projection or AO.",
+      "description_ru": "Пресет серверного PNG; в Live 3D не заявляется совпадение проекции или AO.",
+      "project_style": "scene-natural",
+      "mode": "png",
+      "requires_imagery": false,
+      "experimental": false,
+      "params": {
+        "tilt": 30,
+        "light_quality": 1,
+        "ambient": 50,
+        "ao": 0,
+        "shadow": 80,
+        "shadow_softness": 0
+      }
+    },
+    {
+      "id": "24-light-soft",
+      "title": "3D - soft shadows and AO",
+      "title_ru": "Мягкие тени и AO",
+      "description": "Native server PNG camera and lighting preset; interactive Live 3D does not claim matching projection or AO.",
+      "description_ru": "Пресет серверного PNG; в Live 3D не заявляется совпадение проекции или AO.",
+      "project_style": "scene-natural",
+      "mode": "png",
+      "requires_imagery": false,
+      "experimental": false,
+      "params": {
+        "tilt": 30,
+        "light_quality": 2,
+        "ambient": 50,
+        "ao": 60,
+        "shadow": 70,
+        "shadow_softness": 4
+      }
+    },
+    {
+      "id": "25-cloudy",
+      "title": "Color optics - clouds and shadows",
+      "title_ru": "Облака и облачные тени",
+      "description": "Generated scene preset; shares the same OSM and DEM. PNG-only sensor controls simulate a view, not a satellite observation.",
+      "description_ru": "Сгенерированная сцена на общих OSM и DEM. Настройки имитации съёмки для PNG не являются наблюдением со спутника.",
+      "project_style": "scene-aerial",
+      "mode": "png",
+      "requires_imagery": false,
+      "experimental": false,
+      "params": {
+        "tilt": 0,
+        "sensor": "optical",
+        "gsd_cm": 70,
+        "weather": "cloudy",
+        "weather_intensity": 75
+      }
+    },
+    {
+      "id": "26-fog",
+      "title": "Color optics - fog",
+      "title_ru": "Туман",
+      "description": "Generated scene preset; shares the same OSM and DEM. PNG-only sensor controls simulate a view, not a satellite observation.",
+      "description_ru": "Сгенерированная сцена на общих OSM и DEM. Настройки имитации съёмки для PNG не являются наблюдением со спутника.",
+      "project_style": "scene-aerial",
+      "mode": "png",
+      "requires_imagery": false,
+      "experimental": false,
+      "params": {
+        "tilt": 0,
+        "sensor": "optical",
+        "gsd_cm": 70,
+        "weather": "fog",
+        "weather_intensity": 80
+      }
+    },
+    {
+      "id": "27-rain",
+      "title": "Color optics - rain",
+      "title_ru": "Дождь",
+      "description": "Generated scene preset; shares the same OSM and DEM. PNG-only sensor controls simulate a view, not a satellite observation.",
+      "description_ru": "Сгенерированная сцена на общих OSM и DEM. Настройки имитации съёмки для PNG не являются наблюдением со спутника.",
+      "project_style": "scene-aerial",
+      "mode": "png",
+      "requires_imagery": false,
+      "experimental": false,
+      "params": {
+        "tilt": 30,
+        "sensor": "optical",
+        "gsd_cm": 70,
+        "weather": "rain",
+        "weather_intensity": 78
+      }
+    },
+    {
+      "id": "28-snow",
+      "title": "Panchromatic - winter snow",
+      "title_ru": "Зимний снег",
+      "description": "Generated scene preset; shares the same OSM and DEM. PNG-only sensor controls simulate a view, not a satellite observation.",
+      "description_ru": "Сгенерированная сцена на общих OSM и DEM. Настройки имитации съёмки для PNG не являются наблюдением со спутника.",
+      "project_style": "scene-aerial",
+      "mode": "png",
+      "requires_imagery": false,
+      "experimental": false,
+      "params": {
+        "tilt": 30,
+        "sensor": "pan",
+        "gsd_cm": 70,
+        "season": "winter",
+        "weather": "snow",
+        "weather_intensity": 85
+      }
+    },
+    {
+      "id": "29-autumn",
+      "title": "Autumn - 3D PNG",
+      "title_ru": "Осень",
+      "description": "Shared camera and scene controls for native PNG and Live 3D; interactive effects can be approximate.",
+      "description_ru": "Общие настройки сцены для серверного PNG и Live 3D; интерактивные эффекты могут быть приближёнными.",
+      "project_style": "scene-natural",
+      "mode": "both",
+      "requires_imagery": false,
+      "experimental": false,
+      "params": {
+        "tilt": 30,
+        "season": "autumn"
+      }
+    },
+    {
+      "id": "30-spring",
+      "title": "Spring - 3D PNG",
+      "title_ru": "Весна",
+      "description": "Shared camera and scene controls for native PNG and Live 3D; interactive effects can be approximate.",
+      "description_ru": "Общие настройки сцены для серверного PNG и Live 3D; интерактивные эффекты могут быть приближёнными.",
+      "project_style": "scene-natural",
+      "mode": "both",
+      "requires_imagery": false,
+      "experimental": false,
+      "params": {
+        "tilt": 30,
+        "season": "spring"
+      }
+    },
+    {
+      "id": "35-optical-contrast",
+      "title": "Color optics - contrast / exposure",
+      "title_ru": "Контраст и экспозиция",
+      "description": "Generated scene preset; shares the same OSM and DEM. PNG-only sensor controls simulate a view, not a satellite observation.",
+      "description_ru": "Сгенерированная сцена на общих OSM и DEM. Настройки имитации съёмки для PNG не являются наблюдением со спутника.",
+      "project_style": "scene-aerial",
+      "mode": "png",
+      "requires_imagery": false,
+      "experimental": false,
+      "params": {
+        "tilt": 0,
+        "sensor": "optical",
+        "gsd_cm": 70,
+        "blur": 1,
+        "contrast": 120,
+        "exposure": -10,
+        "saturation": 85
+      }
+    },
+    {
+      "id": "37-optical-calibrated",
+      "title": "Color simulation - 0.7 m/px, mild optics",
+      "title_ru": "Цветная имитация — мягкая оптика",
+      "description": "Generated scene preset; shares the same OSM and DEM. PNG-only sensor controls simulate a view, not a satellite observation.",
+      "description_ru": "Сгенерированная сцена на общих OSM и DEM. Настройки имитации съёмки для PNG не являются наблюдением со спутника.",
+      "project_style": "scene-aerial",
+      "mode": "png",
+      "requires_imagery": false,
+      "experimental": false,
+      "params": {
+        "tilt": 0,
+        "sensor": "optical",
+        "gsd_cm": 70,
+        "blur": 1,
+        "haze": 2,
+        "noise": 2,
+        "noise_kind": 2,
+        "contrast": 128,
+        "exposure": -10,
+        "saturation": 95
+      }
+    },
+    {
+      "id": "41-pan-calibrated",
+      "title": "Pan simulation - 0.7 m/px, mild optics",
+      "title_ru": "Панхроматическая — мягкая оптика",
+      "description": "Generated scene preset; shares the same OSM and DEM. PNG-only sensor controls simulate a view, not a satellite observation.",
+      "description_ru": "Сгенерированная сцена на общих OSM и DEM. Настройки имитации съёмки для PNG не являются наблюдением со спутника.",
+      "project_style": "scene-aerial",
+      "mode": "png",
+      "requires_imagery": false,
+      "experimental": false,
+      "params": {
+        "tilt": 0,
+        "sensor": "pan",
+        "gsd_cm": 70,
+        "blur": 1,
+        "haze": 2,
+        "noise": 2,
+        "noise_kind": 2,
+        "contrast": 128,
+        "exposure": -10
+      }
+    },
+    {
+      "id": "31-hybrid-rgb",
+      "title": "Hybrid: actual imagery + generated 3D, RGB",
+      "title_ru": "Гибрид — RGB подложка",
+      "description": "Generated scene preset; shares the same OSM and DEM. PNG-only sensor controls simulate a view, not a satellite observation.",
+      "description_ru": "Сгенерированная сцена на общих OSM и DEM. Настройки имитации съёмки для PNG не являются наблюдением со спутника.",
+      "project_style": "scene-natural",
+      "mode": "png",
+      "requires_imagery": true,
+      "experimental": false,
+      "params": {
+        "tilt": 0,
+        "imagery": "$imagery",
+        "sensor": "optical",
+        "gsd_cm": 70,
+        "blur": 2,
+        "haze": 8,
+        "noise": 3,
+        "noise_kind": 2
+      }
+    },
+    {
+      "id": "32-hybrid-mono",
+      "title": "Hybrid: actual imagery + generated 3D, monochrome 0.7 m/px",
+      "title_ru": "Гибрид — монохром 0,7 м/пикс.",
+      "description": "Generated scene preset; shares the same OSM and DEM. PNG-only sensor controls simulate a view, not a satellite observation.",
+      "description_ru": "Сгенерированная сцена на общих OSM и DEM. Настройки имитации съёмки для PNG не являются наблюдением со спутника.",
+      "project_style": "scene-natural",
+      "mode": "png",
+      "requires_imagery": true,
+      "experimental": false,
+      "params": {
+        "tilt": 0,
+        "imagery": "$imagery",
+        "sensor": "pan",
+        "gsd_cm": 70
+      }
+    },
+    {
+      "id": "33-hybrid-weather",
+      "title": "Hybrid: actual imagery + clouds and generated 3D",
+      "title_ru": "Гибрид — облака",
+      "description": "Generated scene preset; shares the same OSM and DEM. PNG-only sensor controls simulate a view, not a satellite observation.",
+      "description_ru": "Сгенерированная сцена на общих OSM и DEM. Настройки имитации съёмки для PNG не являются наблюдением со спутника.",
+      "project_style": "scene-natural",
+      "mode": "png",
+      "requires_imagery": true,
+      "experimental": false,
+      "params": {
+        "tilt": 0,
+        "imagery": "$imagery",
+        "sensor": "optical",
+        "gsd_cm": 70,
+        "weather": "cloudy",
+        "weather_intensity": 75
+      }
+    },
+    {
+      "id": "34-hybrid-oblique",
+      "title": "Hybrid: real imagery under oblique 3D",
+      "title_ru": "Гибрид — объёмный вид",
+      "description": "Shared camera and scene controls for native PNG and Live 3D; interactive effects can be approximate.",
+      "description_ru": "Общие настройки сцены для серверного PNG и Live 3D; интерактивные эффекты могут быть приближёнными.",
+      "project_style": "scene-natural",
+      "mode": "both",
+      "requires_imagery": true,
+      "experimental": false,
+      "params": {
+        "tilt": 45,
+        "imagery": "$imagery"
+      }
+    },
+    {
+      "id": "36-hybrid-contrast",
+      "title": "Hybrid: contrast / exposure, same sensor",
+      "title_ru": "Гибрид — контраст и экспозиция",
+      "description": "Generated scene preset; shares the same OSM and DEM. PNG-only sensor controls simulate a view, not a satellite observation.",
+      "description_ru": "Сгенерированная сцена на общих OSM и DEM. Настройки имитации съёмки для PNG не являются наблюдением со спутника.",
+      "project_style": "scene-natural",
+      "mode": "png",
+      "requires_imagery": true,
+      "experimental": false,
+      "params": {
+        "tilt": 0,
+        "imagery": "$imagery",
+        "sensor": "optical",
+        "gsd_cm": 70,
+        "blur": 1,
+        "contrast": 120,
+        "exposure": -10,
+        "saturation": 85
+      }
+    },
+    {
+      "id": "38-hybrid-calibrated",
+      "title": "Hybrid: 0.7 m/px, same mild optics",
+      "title_ru": "Гибрид — мягкая оптика 0,7 м/пикс.",
+      "description": "Generated scene preset; shares the same OSM and DEM. PNG-only sensor controls simulate a view, not a satellite observation.",
+      "description_ru": "Сгенерированная сцена на общих OSM и DEM. Настройки имитации съёмки для PNG не являются наблюдением со спутника.",
+      "project_style": "scene-natural",
+      "mode": "png",
+      "requires_imagery": true,
+      "experimental": false,
+      "params": {
+        "tilt": 0,
+        "imagery": "$imagery",
+        "sensor": "optical",
+        "gsd_cm": 70,
+        "blur": 1,
+        "haze": 2,
+        "noise": 2,
+        "noise_kind": 2,
+        "contrast": 128,
+        "exposure": -10,
+        "saturation": 95
+      }
+    },
+    {
+      "id": "39-hybrid-roof-rgb",
+      "title": "Hybrid roof projection, RGB 0.7 m/px",
+      "title_ru": "Гибридные крыши — RGB",
+      "description": "Generated scene preset; shares the same OSM and DEM. PNG-only sensor controls simulate a view, not a satellite observation.",
+      "description_ru": "Сгенерированная сцена на общих OSM и DEM. Настройки имитации съёмки для PNG не являются наблюдением со спутника.",
+      "project_style": "scene-natural",
+      "mode": "png",
+      "requires_imagery": true,
+      "experimental": false,
+      "params": {
+        "tilt": 0,
+        "imagery": "$imagery",
+        "imagery_roofs": "true",
+        "sensor": "optical",
+        "gsd_cm": 70,
+        "blur": 1,
+        "haze": 2,
+        "noise": 2,
+        "noise_kind": 2,
+        "contrast": 128,
+        "exposure": -10,
+        "saturation": 95
+      }
+    },
+    {
+      "id": "40-hybrid-roof-mono",
+      "title": "Hybrid roof projection, pan 0.7 m/px",
+      "title_ru": "Гибридные крыши — монохром",
+      "description": "Generated scene preset; shares the same OSM and DEM. PNG-only sensor controls simulate a view, not a satellite observation.",
+      "description_ru": "Сгенерированная сцена на общих OSM и DEM. Настройки имитации съёмки для PNG не являются наблюдением со спутника.",
+      "project_style": "scene-natural",
+      "mode": "png",
+      "requires_imagery": true,
+      "experimental": false,
+      "params": {
+        "tilt": 0,
+        "imagery": "$imagery",
+        "imagery_roofs": "true",
+        "sensor": "pan",
+        "gsd_cm": 70,
+        "blur": 1,
+        "haze": 2,
+        "noise": 2,
+        "noise_kind": 2,
+        "contrast": 128,
+        "exposure": -10
+      }
+    },
+    {
+      "id": "42-hybrid-roof-paired",
+      "title": "Hybrid roof projection, same V10 RGB filter",
+      "title_ru": "Гибридные крыши — сопоставимый фильтр",
+      "description": "Generated scene preset; shares the same OSM and DEM. PNG-only sensor controls simulate a view, not a satellite observation.",
+      "description_ru": "Сгенерированная сцена на общих OSM и DEM. Настройки имитации съёмки для PNG не являются наблюдением со спутника.",
+      "project_style": "scene-natural",
+      "mode": "png",
+      "requires_imagery": true,
+      "experimental": false,
+      "params": {
+        "tilt": 0,
+        "imagery": "$imagery",
+        "imagery_roofs": "true",
+        "sensor": "optical",
+        "gsd_cm": 70,
+        "blur": 2,
+        "haze": 8,
+        "noise": 3,
+        "noise_kind": 2
+      }
+    },
+    {
+      "id": "43-dawn",
+      "title": "Dawn — long shadows",
+      "title_ru": "Рассвет — длинные тени",
+      "description": "Scene camera and atmospheric approximation; no observation claim.",
+      "description_ru": "Настройки камеры и приближённой атмосферы; не наблюдение.",
+      "project_style": "scene-natural",
+      "mode": "both",
+      "requires_imagery": false,
+      "experimental": false,
+      "params": {
+        "tilt": 45,
+        "lighting": "dawn",
+        "light_quality": 2,
+        "ambient": 45,
+        "shadow": 75,
+        "shadow_softness": 3
+      }
+    },
+    {
+      "id": "44-sunset",
+      "title": "Sunset — warm shadows",
+      "title_ru": "Закат — тёплые тени",
+      "description": "Scene camera and atmospheric approximation; no observation claim.",
+      "description_ru": "Настройки камеры и приближённой атмосферы; не наблюдение.",
+      "project_style": "scene-natural",
+      "mode": "both",
+      "requires_imagery": false,
+      "experimental": false,
+      "params": {
+        "tilt": 45,
+        "lighting": "sunset",
+        "light_quality": 2,
+        "ambient": 43,
+        "shadow": 75,
+        "shadow_softness": 4
+      }
+    },
+    {
+      "id": "45-bright",
+      "title": "Bright high sun",
+      "title_ru": "Яркий высокий свет",
+      "description": "Scene camera and atmospheric approximation; no observation claim.",
+      "description_ru": "Настройки камеры и приближённой атмосферы; не наблюдение.",
+      "project_style": "scene-natural",
+      "mode": "both",
+      "requires_imagery": false,
+      "experimental": false,
+      "params": {
+        "tilt": 30,
+        "lighting": "bright",
+        "light_quality": 2,
+        "ambient": 55,
+        "shadow": 70,
+        "shadow_softness": 2
+      }
+    },
+    {
+      "id": "46-ray-day",
+      "title": "Experimental CPU BVH — day",
+      "title_ru": "Экспериментальная CPU-трассировка — день",
+      "description": "Opt-in bounded experimental CPU ray tracing; not hardware RT or full PBR/GI. PNG only.",
+      "description_ru": "Ограниченная экспериментальная CPU-трассировка по запросу; не аппаратный RT и не полный PBR/GI. Только PNG.",
+      "project_style": "scene-natural",
+      "mode": "png",
+      "requires_imagery": false,
+      "experimental": true,
+      "params": {
+        "tilt": 45,
+        "renderer": "raytrace",
+        "lighting": "day",
+        "light_quality": 0,
+        "shadow": 75,
+        "quality": "performance",
+        "ray_relief": 100,
+        "shadow_softness": 2,
+        "ambient": 50
+      }
+    },
+    {
+      "id": "47-ray-night",
+      "title": "Experimental CPU BVH — night",
+      "title_ru": "Экспериментальная CPU-трассировка — ночь",
+      "description": "Opt-in bounded experimental CPU ray tracing; not hardware RT or full PBR/GI. PNG only.",
+      "description_ru": "Ограниченная экспериментальная CPU-трассировка по запросу; не аппаратный RT и не полный PBR/GI. Только PNG.",
+      "project_style": "scene-night",
+      "mode": "png",
+      "requires_imagery": false,
+      "experimental": true,
+      "params": {
+        "tilt": 45,
+        "renderer": "raytrace",
+        "lighting": "night",
+        "light_quality": 0,
+        "quality": "performance",
+        "ray_relief": 100,
+        "shadow_softness": 2,
+        "ambient": 50
+      }
+    },
+    {
+      "id": "48-ray-pan-070",
+      "title": "Experimental CPU BVH — pan 0.7 m/px",
+      "title_ru": "Экспериментальная CPU-трассировка — панхром 0,7 м/пикс.",
+      "description": "Opt-in bounded experimental CPU ray tracing; not hardware RT or full PBR/GI. PNG only.",
+      "description_ru": "Ограниченная экспериментальная CPU-трассировка по запросу; не аппаратный RT и не полный PBR/GI. Только PNG.",
+      "project_style": "scene-aerial",
+      "mode": "png",
+      "requires_imagery": false,
+      "experimental": true,
+      "params": {
+        "tilt": 0,
+        "renderer": "raytrace",
+        "sensor": "pan",
+        "gsd_cm": 70,
+        "light_quality": 0,
+        "shadow": 75,
+        "quality": "performance",
+        "ray_relief": 100,
+        "shadow_softness": 2,
+        "ambient": 50
+      }
+    },
+    {
+      "id": "49-live-clear",
+      "title": "Live 3D — clear daylight",
+      "title_ru": "Live 3D — ясный день",
+      "description": "Scene camera and atmospheric approximation; no observation claim.",
+      "description_ru": "Настройки камеры и приближённой атмосферы; не наблюдение.",
+      "project_style": "scene-natural",
+      "mode": "live",
+      "requires_imagery": false,
+      "experimental": false,
+      "params": {
+        "lighting": "day",
+        "light_quality": 2,
+        "ambient": 50,
+        "shadow": 65,
+        "shadow_softness": 3,
+        "weather": "clear",
+        "season": "summer"
+      }
+    },
+    {
+      "id": "50-live-night",
+      "title": "Live 3D — night",
+      "title_ru": "Live 3D — ночь",
+      "description": "Scene camera and atmospheric approximation; no observation claim.",
+      "description_ru": "Настройки камеры и приближённой атмосферы; не наблюдение.",
+      "project_style": "scene-night",
+      "mode": "live",
+      "requires_imagery": false,
+      "experimental": false,
+      "params": {
+        "lighting": "night",
+        "light_quality": 2,
+        "ambient": 25,
+        "shadow": 55,
+        "shadow_softness": 3,
+        "weather": "clear"
+      }
+    },
+    {
+      "id": "51-live-cloudy",
+      "title": "Live 3D — cloudy",
+      "title_ru": "Live 3D — облачно",
+      "description": "Scene camera and atmospheric approximation; no observation claim.",
+      "description_ru": "Настройки камеры и приближённой атмосферы; не наблюдение.",
+      "project_style": "scene-natural",
+      "mode": "live",
+      "requires_imagery": false,
+      "experimental": false,
+      "params": {
+        "lighting": "day",
+        "light_quality": 2,
+        "ambient": 48,
+        "shadow": 70,
+        "weather": "cloudy",
+        "weather_intensity": 70
+      }
+    },
+    {
+      "id": "52-live-fog",
+      "title": "Live 3D — fog",
+      "title_ru": "Live 3D — туман",
+      "description": "Scene camera and atmospheric approximation; no observation claim.",
+      "description_ru": "Настройки камеры и приближённой атмосферы; не наблюдение.",
+      "project_style": "scene-terrain",
+      "mode": "live",
+      "requires_imagery": false,
+      "experimental": false,
+      "params": {
+        "lighting": "day",
+        "weather": "fog",
+        "weather_intensity": 65
+      }
+    },
+    {
+      "id": "53-live-winter",
+      "title": "Live 3D — winter",
+      "title_ru": "Live 3D — зима",
+      "description": "Scene camera and atmospheric approximation; no observation claim.",
+      "description_ru": "Настройки камеры и приближённой атмосферы; не наблюдение.",
+      "project_style": "scene-natural",
+      "mode": "live",
+      "requires_imagery": false,
+      "experimental": false,
+      "params": {
+        "lighting": "day",
+        "weather": "snow",
+        "weather_intensity": 60,
+        "season": "winter"
+      }
+    },
+    {
+      "id": "54-live-hybrid",
+      "title": "Live 3D — imagery drape",
+      "title_ru": "Live 3D — геопривязанная подложка",
+      "description": "Scene camera and atmospheric approximation; no observation claim.",
+      "description_ru": "Настройки камеры и приближённой атмосферы; не наблюдение.",
+      "project_style": "scene-natural",
+      "mode": "live",
+      "requires_imagery": true,
+      "experimental": false,
+      "params": {
+        "lighting": "day",
+        "imagery": "$imagery",
+        "imagery_opacity": 100,
+        "imagery_blend": "normal"
+      }
+    },
+    {
+      "id": "55-ray-hybrid",
+      "title": "Experimental CPU BVH — imagery drape",
+      "title_ru": "Экспериментальная CPU-трассировка — подложка",
+      "description": "Opt-in bounded experimental CPU ray tracing; not hardware RT or full PBR/GI. PNG only.",
+      "description_ru": "Ограниченная экспериментальная CPU-трассировка по запросу; не аппаратный RT и не полный PBR/GI. Только PNG.",
+      "project_style": "scene-natural",
+      "mode": "png",
+      "requires_imagery": true,
+      "experimental": true,
+      "params": {
+        "tilt": 30,
+        "renderer": "raytrace",
+        "lighting": "day",
+        "light_quality": 0,
+        "imagery": "$imagery",
+        "shadow": 75,
+        "quality": "performance",
+        "ray_relief": 100,
+        "shadow_softness": 2,
+        "ambient": 50
+      }
+    },
+    {
+      "id": "56-ray-cloud",
+      "title": "Ray tracing — volumetric clouds",
+      "title_ru": "Трассировка — объёмные облака",
+      "description": "Actual hit-aware cloud volume, not observed imagery.",
+      "description_ru": "Объём облаков от точки пересечения луча; не реальные спутниковые данные.",
+      "project_style": "scene-aerial",
+      "mode": "png",
+      "requires_imagery": false,
+      "experimental": true,
+      "params": {
+        "tilt": 0,
+        "renderer": "raytrace",
+        "lighting": "day",
+        "light_quality": 0,
+        "quality": "performance",
+        "shadow": 75,
+        "shadow_softness": 4,
+        "ray_relief": 100,
+        "ambient": 50,
+        "weather": "cloudy",
+        "weather_intensity": 85,
+        "weather_seed": 5
+      }
+    },
+    {
+      "id": "57-ray-fog",
+      "title": "Ray tracing — depth-aware fog",
+      "title_ru": "Трассировка — объёмный туман",
+      "description": "Altitude-dependent fog on actual ray hits.",
+      "description_ru": "Туман зависит от высоты действительных пересечений луча.",
+      "project_style": "scene-natural",
+      "mode": "png",
+      "requires_imagery": false,
+      "experimental": true,
+      "params": {
+        "tilt": 45,
+        "renderer": "raytrace",
+        "lighting": "day",
+        "light_quality": 0,
+        "quality": "performance",
+        "shadow": 75,
+        "shadow_softness": 4,
+        "ray_relief": 100,
+        "ambient": 50,
+        "weather": "fog",
+        "weather_intensity": 70,
+        "weather_seed": 5
+      }
+    },
+    {
+      "id": "58-ray-dawn",
+      "title": "Ray tracing — warm dawn",
+      "title_ru": "Трассировка — рассвет",
+      "description": "Low-angle sunlight, PBR and hit-aware clouds.",
+      "description_ru": "Низкое солнце, PBR и облака с учётом пересечений.",
+      "project_style": "scene-natural",
+      "mode": "png",
+      "requires_imagery": false,
+      "experimental": true,
+      "params": {
+        "tilt": 45,
+        "renderer": "raytrace",
+        "lighting": "dawn",
+        "light_quality": 0,
+        "quality": "performance",
+        "shadow": 75,
+        "shadow_softness": 5,
+        "ray_relief": 150,
+        "ambient": 50,
+        "weather": "cloudy",
+        "weather_intensity": 45,
+        "weather_seed": 5
+      }
+    },
+    {
+      "id": "59-ray-sunset",
+      "title": "Ray tracing — golden sunset",
+      "title_ru": "Трассировка — закат",
+      "description": "Low-angle sunlight, PBR microrelief and fog.",
+      "description_ru": "Низкое солнце, PBR-микрорельеф и туман.",
+      "project_style": "scene-natural",
+      "mode": "png",
+      "requires_imagery": false,
+      "experimental": true,
+      "params": {
+        "tilt": 45,
+        "renderer": "raytrace",
+        "lighting": "sunset",
+        "light_quality": 0,
+        "quality": "performance",
+        "shadow": 75,
+        "shadow_softness": 5,
+        "ray_relief": 150,
+        "ambient": 50,
+        "weather": "fog",
+        "weather_intensity": 25,
+        "weather_seed": 5
+      }
+    }
+  ]
+}

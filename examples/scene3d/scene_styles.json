@@ -1,0 +1,40 @@
+{
+  "version": 1,
+  "profiles": [
+    {
+      "id": "scene-natural",
+      "title": "RustMap · Natural / Естественный",
+      "description": "Physical materials, balanced colors, dense woodland canopy and real source geometry.",
+      "description_ru": "Физические материалы, естественные цвета, плотные леса и исходная геометрия.",
+      "colors": {}
+    },
+    {
+      "id": "scene-aerial",
+      "title": "RustMap · Aerial / Аэрофотостиль",
+      "description": "Muted earth, vegetation and roof tones suitable for synthetic optical sensors; not a photograph.",
+      "description_ru": "Приглушённые оттенки земли, леса и крыш для имитации оптической съёмки; не фотография.",
+      "colors": {"land":"#9a967d","sea":"#294b5d","water":"#3f6b77","streams":"#487b83","urban":"#a19a91","forest":"#3b5f40","parks":"#6f8754","rock":"#9b9180","major-roads":"#55534e","minor-roads":"#77736d","paths":"#9b927d","buildings":"#a9a69d"}
+    },
+    {
+      "id": "scene-cartographic",
+      "title": "RustMap · Cartographic / Картография",
+      "description": "Clean readable color categories for 2D map and the same 3D geometry.",
+      "description_ru": "Контрастные читаемые категории для 2D-карты и той же объёмной геометрии.",
+      "colors": {"land":"#ece5cf","sea":"#83b9d1","water":"#78b6d2","streams":"#4288b8","urban":"#d7c7b3","forest":"#579568","parks":"#afc68b","rock":"#b5a48c","major-roads":"#d89755","minor-roads":"#c4b598","paths":"#a39375","buildings":"#77746b"}
+    },
+    {
+      "id": "scene-night",
+      "title": "RustMap · Night / Ночной",
+      "description": "Low-reflectance, warm/cool contrast palette; apply the Night camera preset for night lighting.",
+      "description_ru": "Тёпло-холодная контрастная палитра; для ночного освещения примените соответствующий пресет камеры.",
+      "colors": {"land":"#827d70","sea":"#25415b","water":"#355d7a","streams":"#426e85","urban":"#96908a","forest":"#46604b","parks":"#647a51","rock":"#9b8d7e","major-roads":"#615a54","minor-roads":"#77716b","paths":"#887e70","buildings":"#b2a08a"}
+    },
+    {
+      "id": "scene-terrain",
+      "title": "RustMap · Terrain / Рельеф",
+      "description": "Warm exposed soil, muted construction and clear hydrography; relief comes from the registered DSM.",
+      "description_ru": "Тёплая почва, спокойные здания и различимая гидрография; настоящий рельеф из зарегистрированного DSM.",
+      "colors": {"land":"#b2a58c","sea":"#355f80","water":"#568ba7","streams":"#548cab","urban":"#b7b0a1","forest":"#497454","parks":"#849969","rock":"#b7a08a","major-roads":"#71706b","minor-roads":"#8c867c","paths":"#ae9a7e","buildings":"#aaa398"}
+    }
+  ]
+}

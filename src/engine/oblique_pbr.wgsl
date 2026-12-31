@@ -10,6 +10,7 @@ struct Globals {
     shadow_depth: vec4<f32>, // minimum z, inverse z range, inverse size, enabled
     imagery_rect: vec4<f32>, // local west/north, reciprocal width/height
     imagery_settings: vec4<f32>, // opacity, multiply, enabled, reserved
+    solar_color: vec4<f32>, // linear RGB and profile override flag
 };
 @group(0) @binding(0) var<uniform> g: Globals;
 @group(0) @binding(1) var diffuse_maps: texture_2d_array<f32>;
@@ -330,7 +331,7 @@ fn shade(v:Out)->vec4<f32>{
     let spec=ggx(nh,rough)*smith(nv,nl,rough)*f/max(4.0*nv*nl,0.001);
     let diffuse=(vec3(1.0)-f)*(1.0-metallic)*base/PI;
     let visibility=terrain_visibility(v.pos,v.normal);
-    let direct=(diffuse+spec)*nl*g.light.w*visibility*mix(vec3(1.0,0.96,0.88),vec3(0.34,0.48,1.0),night);
+    let direct=(diffuse+spec)*nl*g.light.w*visibility*mix(mix(vec3(1.0,0.96,0.88),vec3(0.34,0.48,1.0),night),g.solar_color.rgb,g.solar_color.w);
     let hemi=mix(0.28,1.0,clamp(n.z*0.5+0.5,0.0,1.0));
     let indirect=base*g.ambient.rgb*ao*hemi;
     // Environment sky reflection is analytic; no sky capture or cubemap.

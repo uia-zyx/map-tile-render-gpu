@@ -18,7 +18,15 @@ python run.py --docker --accept-dem-license --pbf "D:\GIS\region.osm.pbf" --comp
 
 Для NVIDIA с поддержкой графического passthrough используйте `--backend auto --nvidia-auto` (автоматический fallback внутри успешно запущенного контейнера), либо `--backend gpu --gpu-vendor nvidia` (строгий физический Vulkan, без CPU/llvmpipe). CPU: `--backend cpu`. Добавьте `--gallery` для автоматического построения полной галереи после подтверждения нативной 3D готовности, например `--gallery-zoom 19 --gallery-variants 13-mono,14-pan-070,15-pan-143`. Ничего дополнительно скачивать для текстур и 3D-моделей не требуется: проверенные карты материалов и модели CC0 уже встроены в движок. Для повторного запуска того же подготовленного примера допускается `--skip-build`; старый renderer должен быть остановлен, чтобы не изменять используемый им набор данных.
 
-В браузере <http://127.0.0.1:8087>. `--port` меняет порт. Отдельный `--compose-project` создаёт собственный именованный volume для другого региона. Остановка `docker compose -p rustmap-my-region down` сохраняет данные; скрипт никогда не удаляет volumes. Если Docker Desktop предоставляет только CUDA compute, это **не** доказательство Vulkan, а строгий режим честно сообщит об ошибке.
+В браузере готовый проект <http://127.0.0.1:8087/?project=scene-natural>. `--port` меняет порт. Отдельный `--compose-project` создаёт собственный именованный volume для другого региона. Остановка `docker compose -p rustmap-my-region down` сохраняет данные и отредактированные проекты; скрипт никогда не удаляет volumes. Если Docker Desktop предоставляет только CUDA compute, это **не** доказательство Vulkan, а строгий режим честно сообщит об ошибке.
+
+## Five ready editable styles + 59 camera presets
+
+The first successful launch provisions five **actual editable RustMap projects** using the server’s existing revision-checked project API, sharing the same configured source files without copies: Natural, Aerial, Cartographic, Night, Terrain. Each contains ordered layer groups (surfaces, networks, structures, vegetation/props, optional imagery), reusable universal 2D/3D style definitions and a project-local palette. Choose in the normal project selector, or use `/?project=scene-aerial` etc. `--project-style scene-natural|scene-aerial|scene-cartographic|scene-night|scene-terrain` selects the suggested navigation URL and optional native gallery project. Existing projects are preserved even if the preset changes later; no auto-overwrite of operator edits. Copy or save your own variants normally in the editor.
+
+Camera/sensor/weather presets are a separate reproducible catalog (`gallery/presets.json`, tracked definitions `scene_presets.json`); the native project schema does not claim to save camera/sensor parameters. 59 controls include RGB/pan resolutions, clean grayscale, day/night, bright high sun, dawn, sunset, cloud/fog/snow/rain, seasons, dedicated Live 3D controls, optional licensed imagery and explicit CPU ray tracing. The camera catalog recommends a material style; applying camera settings need not change the active project. Unsupported runtime options are capability-gated. Live presets never contain PNG-only optical sensor/raytrace settings; shared presets use the implemented Live subset. The default fast renderer stays raster/PBR.
+
+The native launch stores projects under `work/projects`; Compose persists projects in a distinct `scene-projects` volume (`/app/projects`), source/DEM/gallery volume mounted read-only in renderer as `/scene-data`, and derived PNG cache separately. Source data is never copied into each project. On region changes use another `--work` or Compose project name. Native local and internal Docker API host names are explicit, not wildcard-exposed.
 
 ## Start with your own PBF
 
@@ -28,7 +36,7 @@ Read the [Copernicus WorldDEM-30 licence](https://documentation.dataspace.copern
 python run.py --binary /path/to/map-tile-render-gpu --pbf /path/to/your-region.osm.pbf --accept-dem-license
 ```
 
-Open <http://127.0.0.1:8087>. This one command validates the PBF, derives the default extent from its OSMHeader (GDAL feature extent only when header absent), computes the intersecting Copernicus degree tiles, downloads and verifies the bounded DEM inputs, builds the physical GeoTIFF mosaic, and loads the generated style and terrain registry. The terrain is automatically matched to **the selected PBF bounds**, not a separately hard-coded region. On Windows choose the GDAL-capable Python environment and full `.exe` path. `--port` chooses a different loopback port. `--backend cpu` selects CPU; `auto` selects a real supported WGPU backend or CPU fallback. `--cache off|write|read-write` controls only the generated PNG cache.
+Open <http://127.0.0.1:8087/?project=scene-natural>. This one command validates the PBF, derives the default extent from its OSMHeader (GDAL feature extent only when header absent), computes the intersecting Copernicus degree tiles, downloads and verifies the bounded DEM inputs, builds the physical GeoTIFF mosaic, and loads the generated style and terrain registry. The terrain is automatically matched to **the selected PBF bounds**, not a separately hard-coded region. On Windows choose the GDAL-capable Python environment and full `.exe` path. `--port` chooses a different loopback port. `--backend cpu` selects CPU; `auto` selects a real supported WGPU backend or CPU fallback. `--cache off|write|read-write` controls only the generated PNG cache.
 
 For an explicit public online OSM source, pass e.g.:
 
@@ -56,6 +64,7 @@ The bbox syntax is **west south east north**, WGS84. The bounds above are an exa
 docker compose build
 docker compose run --rm prepare --accept-dem-license
 docker compose up -d renderer
+docker compose run --rm provision
 ```
 
 For a custom PBF put it in `inputs/your-region.osm.pbf` (ignored by Git), then prepare with:
@@ -71,23 +80,33 @@ This volume is dedicated to the regional scene example. To choose another region
 With the local renderer running:
 
 ```sh
-python gallery.py http://127.0.0.1:8087 work/gallery --manifest work/manifest.json --zoom 18
-python gallery.py http://127.0.0.1:8087 work/gallery --manifest work/manifest.json --zoom 19 --variants 13-mono,14-pan-070,15-pan-143,16-pan-blur,17-pan-motion,18-pan-vibration,19-pan-noise,20-pan-combined
+python gallery.py http://127.0.0.1:8087 work/gallery --manifest work/manifest.json --zoom 18 --project-style scene-natural
+python gallery.py http://127.0.0.1:8087 work/gallery --manifest work/manifest.json --zoom 19 --project-style scene-aerial --variants 13-mono,14-pan-070,15-pan-143,16-pan-blur,17-pan-motion,18-pan-vibration,19-pan-noise,20-pan-combined
 ```
 
 Or with Compose:
 
 ```sh
 docker compose run --rm gallery --zoom 18
-docker compose run --rm gallery --zoom 19 --variants 13-mono,14-pan-070,15-pan-143,16-pan-blur,17-pan-motion,18-pan-vibration,19-pan-noise,20-pan-combined
-docker compose cp renderer:/app/projects/gallery ./gallery
+docker compose run --rm gallery --zoom 19 --project-style scene-aerial --variants 13-mono,14-pan-070,15-pan-143,16-pan-blur,17-pan-motion,18-pan-vibration,19-pan-noise,20-pan-combined
+docker compose cp renderer:/scene-data/gallery ./gallery
 ```
 
-The native tile requests produce individual 512×512 images (2×2 tiles), comparison sheets, `gallery-metrics.json`, `ATTRIBUTION.txt`, and the local `catalog.json`. Add `--span 4` for 1024×1024, or `--lon`/`--lat` for a different camera within the prepared bounds. Each comparison uses the same camera and XYZ tile coordinates, and the same zoom. The default regional camera is chosen from usable PBF geometry, with a known Monaco city/harbor view when applicable. Optional z18/z19, different cameras, spans, materials or backend versions get unique reproducible IDs and PNG filenames; the catalog retains them rather than overwriting another view. Variant selection IDs (e.g. `13-mono`) remain stable, `params.zoom` and `params.comparison` remain compatible. The latest `gallery-metrics.json` plus `gallery-metrics-<run>.json` preserve per-run measurements. On large regions choose a meaningful detailed view; near geographic dataset edges some tile pixels may be outside the coverage, so inspect the declared bounds.
+The native tile requests produce individual 512×512 images (2×2 tiles), comparison sheets, `gallery-metrics.json`, `ATTRIBUTION.txt`, and the local `catalog.json`. Add `--span 4` for 1024×1024, or `--lon`/`--lat` for a different camera within the prepared bounds. Each comparison uses the same camera and XYZ tile coordinates, and the same zoom. The default regional camera is chosen from usable PBF geometry, with a known Monaco city/harbor view when applicable. Optional z18/z19, different cameras, spans, saved project revisions, materials or backend versions get unique reproducible IDs and PNG filenames; the catalog retains them rather than overwriting another view. Variant selection IDs (e.g. `13-mono`) remain stable, `params.zoom` and `params.comparison` remain compatible. The latest `gallery-metrics.json` plus `gallery-metrics-<run>.json` preserve per-run measurements. On large regions choose a meaningful detailed view; near geographic dataset edges some tile pixels may be outside the coverage, so inspect the declared bounds.
 
-The base variants include day/night, relief, optical color, pixel art, pure unfiltered grayscale (`mono`), panchromatic (`pan`) without effects at 0.7 m/pixel (70 cm/px), 0.7 pixels/metre (rounded 143 cm/px) and 1 m/pixel, plus isolated blur, directional motion, vibration-style motion + defocus, photon noise and combined effects. Source resolution is not improved by fine simulated GSD; neither noise nor blur claims to reproduce a particular real spacecraft. The gallery requires current native sensor capability and real DEM headers, validates every PNG, records SHA256/backend/cache/terrain/timing, and exits nonzero if any requested native render fails. Contact sheets caption and assemble actual native PNGs only; no image synthesis outside the renderer.
+The base variants include day/night, relief, optical color, pixel art, pure unfiltered grayscale (`mono`), panchromatic (`pan`) without effects at 0.7 m/pixel (70 cm/px), 0.7 pixels/metre (rounded 143 cm/px) and 1 m/pixel, plus isolated blur, directional motion, vibration-style motion + defocus, photon noise and combined effects. Source resolution is not improved by fine simulated GSD; neither noise nor blur claims to reproduce a particular real spacecraft. The gallery requires current native sensor capability and real DEM headers, records the saved project revision and actual native renderer; validates every PNG, records SHA256/backend/cache/terrain/timing, and exits nonzero if any requested native render fails. Explicit unsupported presets fail before rendering; default sets report skipped capability-dependent variants. Contact sheets caption and assemble actual native PNGs only; no image synthesis outside the renderer.
 
-**Editor integration contract:** The launcher and Compose set `MAP_SCENE_GALLERY_DIR` to the prepared gallery folder. The generated `catalog.json` version 1 includes `synthetic:true`, source SHA256, bbox, attribution, and items with ID, title, relative PNG basename, dimensions, SHA256, renderer backend, terrain, render parameters, and availability. The editor's gallery handler may expose only the validated manifest and matching basename PNGs from this configured local directory, not arbitrary filesystem paths. Generated images and input data are excluded from Git; the reproducible example directory itself is tracked. Re-running at another zoom adds those outputs; a catalog belonging to another region is refused rather than mixed.
+**Opt-in CPU ray tracing:**
+
+```sh
+python run.py --backend cpu --accept-dem-license --gallery --gallery-variants 46-ray-day,48-ray-pan-070
+# Or on an already running example:
+python gallery.py http://127.0.0.1:8087 work/gallery --manifest work/manifest.json --project-style scene-natural --zoom 18 --variants 46-ray-day,47-ray-night
+```
+
+Variants `46-ray-day`, `47-ray-night`, `48-ray-pan-070`, `55-ray-hybrid`, `56-ray-cloud`, `57-ray-fog`, `58-ray-dawn`, `59-ray-sunset` are explicitly experimental PNG-only CPU BVH (PBR hits, sampled sunlight shadows, one rough reflection and hit-aware cloud/fog volume). They require native capability `raytrace.available` and the real CPU BVH response headers; no silent raster substitution. Default gallery excludes them; opt in all via `--gallery-include-raytrace` (standalone gallery `--include-raytrace`). Strict GPU mode rejects CPU tracing. This is not hardware RTX, complete multi-bounce GI/path tracing, or a Live 3D effect; raster is faster and remains default.
+
+**Editor integration contract:** The launcher and Compose set `MAP_SCENE_GALLERY_DIR` to the prepared gallery folder. The generated `catalog.json` version 1 includes `synthetic:true`, source SHA256, bbox, attribution, and items with ID, title, relative PNG basename, dimensions, SHA256, renderer backend, terrain, render parameters, and availability. The editor's gallery handler may expose only validated `catalog.json`, `presets.json` and matching basename PNGs from this configured local directory, not arbitrary filesystem paths. Preset item IDs remain stable; metadata includes localized titles, recommended project style, applicable PNG/Live mode, imagery availability, experimental flag, and canonical native query parameters. Gallery project file `projects.json` reports provisioning state/revision locally. Generated images and input data are excluded from Git; the reproducible example directory itself is tracked. Re-running at another zoom adds those outputs; a catalog belonging to another region is refused rather than mixed.
 
 ## Provenance and visual limitations
 
@@ -152,3 +171,9 @@ The optional roof-projection toggle additionally maps operator-provided imagery 
 ### Validation (development)
 
 `/usr/bin/python3 -m unittest -v test_regional_sources.py test_synthetic_vehicles.py test_complete_example.py` runs checks for bounded PBF/DEM acquisition, immutable cached sources, asset registry checksums, spatial overlap, strict Docker command construction and collision-free gallery bookkeeping. The gallery bookkeeping check uses mocked PNG responses only; it is not GPU/native-render evidence. Native rendering and Docker/NVIDIA readiness are tested separately by the actual capability/PNG endpoints.
+
+### Actual project provisioning proof (V13.1 native API; V15 example scripts)
+
+Against a dedicated loopback renderer and temporary project store using the actual prepared Monaco PBF/DSM/authorized aerial fixture, all five configured-source projects were created and activated by real native HTTP POST/PUT (200). Each had 18 shared sources, 5 ordered groups, 17 reusable style definitions and one palette. A title edit on one isolated test project produced a new native revision; rerunning the provisioner preserved that exact revision/title and all five existing projects. This verifies project persistence/activation, **not V15 PNG visual parity or physical GPU rendering**. No example gallery images are committed by this change; generate the actual current backend gallery locally.
+
+Focused tests: `/usr/bin/python3 -m unittest -v test_regional_sources.py test_synthetic_vehicles.py test_complete_example.py test_ready_projects.py`. Mock HTTP tests verify catalog and provisioning control flow only; native project proof above was separate.

@@ -35,7 +35,7 @@ class ExampleContract(unittest.TestCase):
  def test_docker_plan(self):
     with tempfile.TemporaryDirectory() as d:
         source=Path(d)/'region.osm.pbf';source.write_bytes(b'local explicit path only')
-        a=Namespace(compose_project='test-scene',backend='gpu',gpu_vendor='nvidia',nvidia_auto=False,port=8087,cache='read-write',pbf=source,dem=None,dem_dir=None,imagery=None,pbf_url=None,pbf_sha256=None,imagery_attribution=None,imagery_kind=None,bbox=[1,2,3,4],sea_seed=None,vehicles_per_km=5,vehicle_seed=1,skip_build=False,gallery=True,gallery_span=2,gallery_zoom=19,gallery_variants='13-mono',gallery_allow_partial_imagery=False)
+        a=Namespace(compose_project='test-scene',backend='gpu',gpu_vendor='nvidia',nvidia_auto=False,port=8087,cache='read-write',pbf=source,dem=None,dem_dir=None,imagery=None,pbf_url=None,pbf_sha256=None,imagery_attribution=None,imagery_kind=None,bbox=[1,2,3,4],sea_seed=None,vehicles_per_km=5,vehicle_seed=1,skip_build=False,gallery=True,gallery_span=2,gallery_zoom=19,gallery_variants='13-mono',gallery_allow_partial_imagery=False,gallery_include_raytrace=False,project_style='scene-natural')
         cmd,steps,env,gallery=docker_plan(a,HERE)
         self.assertIn(str(HERE/'compose.nvidia.yml'),cmd);self.assertEqual(sum('build' in s for s in steps),1)
         prep=next(s for s in steps if 'prepare' in s);self.assertIn(f'{source}:/operator-input/region.osm.pbf:ro',prep);self.assertIn('--accept-dem-license',prep);self.assertIn('/operator-input/region.osm.pbf',prep)

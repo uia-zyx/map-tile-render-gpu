@@ -9,15 +9,15 @@ use map_tile_render_gpu::engine::oblique_lighting::{self,LightingOptions};
 use map_tile_render_gpu::engine::oblique_weather::{self,WeatherOptions};
 #[derive(Deserialize)]
 #[serde(default,deny_unknown_fields)]
-pub(super) struct Params { tilt:u8,azimuth:u16,lighting:String,fallback_height:u16,layers:Option<String>,dem:Option<String>,mesh_revision:Option<String>,sensor:String,gsd_cm:u16,blur:u8,haze:u8,noise:u8,noise_kind:u8,imagery:Option<String>,imagery_opacity:u8,imagery_blend:String,imagery_roofs:bool,quality:String,light_quality:u8,ambient:u8,ao:u8,shadow:u8,shadow_softness:u8,motion:u8,motion_angle:u16,weather:String,weather_intensity:u8,season:String,weather_seed:u32,gsd_latitude:Option<f64>,contrast:u16,exposure:i16,saturation:u16 }
-impl Default for Params{fn default()->Self {Self{tilt:45,azimuth:135,lighting:"day".into(),fallback_height:10,layers:None,dem:None,mesh_revision:None,sensor:"none".into(),gsd_cm:100,blur:2,haze:8,noise:3,noise_kind:1,imagery:None,imagery_opacity:100,imagery_blend:"normal".into(),imagery_roofs:false,quality:"auto".into(),light_quality:0,ambient:50,ao:60,shadow:70,shadow_softness:2,motion:0,motion_angle:0,weather:"clear".into(),weather_intensity:50,season:"summer".into(),weather_seed:1,gsd_latitude:None,contrast:100,exposure:0,saturation:100}}}
+pub(super) struct Params { renderer:String,ray_relief:u16,tilt:u8,azimuth:u16,lighting:String,fallback_height:u16,layers:Option<String>,dem:Option<String>,mesh_revision:Option<String>,sensor:String,gsd_cm:u16,blur:u8,haze:u8,noise:u8,noise_kind:u8,imagery:Option<String>,imagery_opacity:u8,imagery_blend:String,imagery_roofs:bool,quality:String,light_quality:u8,ambient:u8,ao:u8,shadow:u8,shadow_softness:u8,motion:u8,motion_angle:u16,weather:String,weather_intensity:u8,season:String,weather_seed:u32,gsd_latitude:Option<f64>,contrast:u16,exposure:i16,saturation:u16 }
+impl Default for Params{fn default()->Self {Self{renderer:"raster".into(),ray_relief:100,tilt:45,azimuth:135,lighting:"day".into(),fallback_height:10,layers:None,dem:None,mesh_revision:None,sensor:"none".into(),gsd_cm:100,blur:2,haze:8,noise:3,noise_kind:1,imagery:None,imagery_opacity:100,imagery_blend:"normal".into(),imagery_roofs:false,quality:"auto".into(),light_quality:0,ambient:50,ao:60,shadow:70,shadow_softness:2,motion:0,motion_angle:0,weather:"clear".into(),weather_intensity:50,season:"summer".into(),weather_seed:1,gsd_latitude:None,contrast:100,exposure:0,saturation:100}}}
 static COLD:std::sync::OnceLock<tokio::sync::Mutex<()>>=std::sync::OnceLock::new();
-const VERSION:u8=13;
+const VERSION:u8=15;
 #[derive(Clone)]
-enum Backend{Cpu,Gpu{device:Arc<std::sync::Mutex<GpuPbrRenderer>>,identity:wgpu::AdapterInfo}}
+enum Backend{Cpu,RayCpu,Gpu{device:Arc<std::sync::Mutex<GpuPbrRenderer>>,identity:wgpu::AdapterInfo}}
 impl Backend{
  fn label(&self)->&'static str{match self{
-  Self::Cpu=>"cpu-reference",Self::Gpu{identity,..}=>match (identity.backend,map_tile_render_gpu::gpu::is_hardware(identity)){
+  Self::Cpu=>"cpu-reference",Self::RayCpu=>"cpu-bvh-raytrace",Self::Gpu{identity,..}=>match (identity.backend,map_tile_render_gpu::gpu::is_hardware(identity)){
    (wgpu::Backend::Vulkan,true)=>"wgpu-vulkan-hardware",(wgpu::Backend::Vulkan,false)=>"wgpu-vulkan-software",
    (wgpu::Backend::Gl,true)=>"wgpu-gl-hardware",(wgpu::Backend::Gl,false)=>"wgpu-gl-software",
    (_,true)=>"wgpu-hardware",(_,false)=>"wgpu-software"
@@ -56,7 +56,8 @@ fn reply(bytes:Arc<Vec<u8>>,hit:bool,elapsed:Duration,backend:&Backend,sensor:Se
  response.headers_mut().insert("x-map-3d-terrain-surface",terrain_surface.parse().unwrap());
  response.headers_mut().insert("x-map-3d-terrain-grounding",terrain_grounding.parse().unwrap());
  response.headers_mut().insert("x-map-3d-backend",backend.label().parse().unwrap());
- response.headers_mut().insert("x-map-3d-material-profile",if matches!(backend,Backend::Gpu{..}){"photoscan-pbr"}else{"reference-semantic"}.parse().unwrap());
+ if matches!(backend,Backend::RayCpu){response.headers_mut().insert("x-map-3d-raytrace","cpu-bvh-pbr-primary-shadow-rough-reflection-volume".parse().unwrap());}
+ response.headers_mut().insert("x-map-3d-material-profile",if matches!(backend,Backend::Gpu{..}){"photoscan-pbr"}else if matches!(backend,Backend::RayCpu){"photoscan-pbr-cpu"}else{"reference-semantic"}.parse().unwrap());
  response.headers_mut().insert("x-map-3d-aa-requested",aa_requested.to_string().parse().unwrap());
  if let Some(samples)=aa_actual{response.headers_mut().insert("x-map-3d-aa-samples",samples.to_string().parse().unwrap());}
  if let Some(detail)=detail_profile{response.headers_mut().insert("x-map-3d-detail-profile",detail.parse().unwrap());}
@@ -74,9 +75,9 @@ fn reply(bytes:Arc<Vec<u8>>,hit:bool,elapsed:Duration,backend:&Backend,sensor:Se
 pub(super) async fn capabilities()->ApiResult<Json<serde_json::Value>>{
  let enabled=!request_guard::public_viewer_enabled();
  let selected=if enabled{Some(backend().await?)}else{None};
- let pbr=matches!(&selected,Some(Backend::Gpu{..}));
+ let pbr=matches!(&selected,Some(Backend::Gpu{..}));let raytrace=enabled&&!map_tile_render_gpu::gpu::hardware_required().map_err(fail)?;
  let adapter=match &selected{Some(Backend::Gpu{identity,..})=>Some(serde_json::json!({"backend":format!("{:?}",identity.backend),"name":identity.name,"vendor":identity.vendor,"device_type":format!("{:?}",identity.device_type),"hardware":map_tile_render_gpu::gpu::is_hardware(identity)})),_=>None};
- Ok(Json(serde_json::json!({"enabled":enabled,"experimental":true,"renderer":selected.as_ref().map(Backend::label).unwrap_or("disabled"),"adapter":adapter,"pbr":pbr,"material_maps":{"diffuse":pbr,"normal":pbr,"roughness":pbr,"ao":pbr,"height_parallax":pbr,"geometry_displacement":"tessellated_ground_only","cpu_reference":"semantic_approximation","profiles":["aerial_grass_rock","forest_ground_04","roof_tiles","aerial_asphalt_01","concrete_wall_005"]},"projection":"ground_registered_orthographic","maxzoom":22,"tilt":[0,30,45,60],"azimuth":[0,45,90,135,180,225,270,315],"lighting":["day","night"],"tile_size":256,"height_fallback":"explicit_estimate","terrain_source":"project_or_registered_dem","imagery":{"source":"saved-local-geotiff-cog","selector":["none","auto","layer-id"],"max_layers":4,"opacity":[0,100],"blend":["normal","multiply"],"requires_dem":true,"georeferenced":true,"roof_projection":true,"roof_projection_default":false,"roof_projection_live":"bounded"},"dem_selectors":["auto","off","project:<asset>","project-dtm:<asset>","project-dsm:<asset>","project-dsm-approx:<asset>","registry:<id>"],"terrain_surface_kinds":["unknown","dtm","dsm"],"obj_upload":false,"sensor":{"synthetic":true,"modes":["none","optical","pan","pixel","mono"],"gsd_cm":[10,1000],"blur":[0,8],"haze":[0,60],"noise":[0,20],"noise_kind":[0,1,2,3],"motion":[0,8],"motion_angle":[0,359],"contrast":[0,200],"exposure":[-100,100],"saturation":[0,200],"gsd_reference":"fixed_ground_latitude"},"quality":["auto","performance","high"],"geometry_lighting":{"quality":[0,1,2,3],"ambient":[0,100],"ao":[0,100],"shadow":[0,100],"shadow_softness":[0,8],"model":"geometry_depth_pcf_and_visible_horizon_ao"},"weather":{"modes":["clear","cloudy","fog","rain","snow"],"seasons":["spring","summer","autumn","winter"],"intensity":[0,100],"synthetic":true,"cloud_model":"world_space_density_single_scattering","cloud_render_backend":"cpu_raymarch_adaptive_grid","cloud_shadows":"same_density_reference_plane_transmission","not_observed_weather":true},"version":VERSION})))
+ Ok(Json(serde_json::json!({"enabled":enabled,"experimental":true,"renderer":selected.as_ref().map(Backend::label).unwrap_or("disabled"),"adapter":adapter,"pbr":pbr,"raytrace":{"available":raytrace,"query":"renderer=raytrace","backend":"cpu-bvh","primary_rays":true,"secondary_sun_shadow_rays":true,"hardware":false,"reflections":"one_bounce_rough_scattered_water_metal_glass","path_tracing":false,"samples":[1,4],"material":"cc0_photoscan_ggx_pbr","diffuse":true,"normal":true,"roughness":true,"metallic":true,"ao":true,"height_parallax":true,"ray_relief":[0,200],"soft_shadow_samples":[1,2,4],"geometry_displacement":"existing_measured_dem_only","volume_atmosphere":"hit_depth_cloud_fog_cpu","requires_geometry_light_quality_zero":true},"material_maps":{"diffuse":pbr,"normal":pbr,"roughness":pbr,"ao":pbr,"height_parallax":pbr,"geometry_displacement":"tessellated_ground_only","cpu_reference":"semantic_approximation","profiles":["aerial_grass_rock","forest_ground_04","roof_tiles","aerial_asphalt_01","concrete_wall_005"]},"projection":"ground_registered_orthographic","maxzoom":22,"tilt":[0,30,45,60],"azimuth":[0,45,90,135,180,225,270,315],"lighting":["day","bright","dawn","sunset","night"],"solar_profiles":{"synthetic":true,"water_haze":"localized_visible_water_geometry","directional_shadows":true},"tile_size":256,"height_fallback":"explicit_estimate","terrain_source":"project_or_registered_dem","imagery":{"source":"saved-local-geotiff-cog","selector":["none","auto","layer-id"],"max_layers":4,"opacity":[0,100],"blend":["normal","multiply"],"requires_dem":true,"georeferenced":true,"roof_projection":true,"roof_projection_default":false,"roof_projection_live":"bounded"},"dem_selectors":["auto","off","project:<asset>","project-dtm:<asset>","project-dsm:<asset>","project-dsm-approx:<asset>","registry:<id>"],"terrain_surface_kinds":["unknown","dtm","dsm"],"obj_upload":false,"sensor":{"synthetic":true,"modes":["none","optical","pan","pixel","mono"],"gsd_cm":[10,1000],"blur":[0,8],"haze":[0,60],"noise":[0,20],"noise_kind":[0,1,2,3],"motion":[0,8],"motion_angle":[0,359],"contrast":[0,200],"exposure":[-100,100],"saturation":[0,200],"gsd_reference":"fixed_ground_latitude"},"quality":["auto","performance","high"],"geometry_lighting":{"quality":[0,1,2,3],"ambient":[0,100],"ao":[0,100],"shadow":[0,100],"shadow_softness":[0,8],"model":"geometry_depth_pcf_and_visible_horizon_ao"},"weather":{"modes":["clear","cloudy","fog","rain","snow"],"seasons":["spring","summer","autumn","winter"],"intensity":[0,100],"synthetic":true,"cloud_model":"world_space_multilobe_cellular_density_dual_phase_diffuse_approximation","cloud_render_backend":"cpu_raymarch_adaptive_grid","cloud_shadows":"same_density_reference_plane_transmission","not_observed_weather":true},"version":VERSION})))
 }
 fn layer_ids(app:&App,p:&Params,z:u8)->ApiResult<Vec<usize>>{
  let mut ids=Vec::new();
@@ -148,27 +149,35 @@ pub(super) async fn tile(State(app):State<Shared>,AxPath((z,x,y)):AxPath<(u8,u32
  if request_guard::public_viewer_enabled(){return Err(disabled())}
  let y=y.strip_suffix(".png").ok_or_else(||bad("3D tile must end with .png"))?.parse::<u32>().map_err(bad)?;
  let t=Tile::new(z,x,y).map_err(bad)?;let camera=r::Camera::new(p.tilt,p.azimuth).map_err(bad)?;
- let light=match p.lighting.as_str(){"day"=>r::Lighting::Day,"night"=>r::Lighting::Night,_=>return Err(bad("invalid 3D lighting"))};
+ let light=r::Lighting::from_name(&p.lighting).map_err(bad)?;
  if !(1..=300).contains(&p.fallback_height){return Err(bad("estimated building height must be 1..300 m"))}
  let reference_lat=p.gsd_latitude.or(app.view.map(|v|v.lat)).unwrap_or(0.);
  if !reference_lat.is_finite()||reference_lat.abs()>85.051129{return Err(bad("3D sensor reference latitude outside Mercator"))}
  let sensor=Sensor{mode:match p.sensor.as_str(){"none"=>0,"optical"=>1,"pan"=>2,"pixel"=>3,"mono"=>4,_=>return Err(bad("invalid synthetic sensor mode"))},gsd_cm:p.gsd_cm,blur:p.blur,haze:p.haze,noise:p.noise,noise_kind:p.noise_kind,motion:p.motion,motion_angle:p.motion_angle,reference_lat_e6:(reference_lat*1e6).round() as i32,context_margin:if p.light_quality!=0{10}else{0},contrast:p.contrast,exposure:p.exposure,saturation:p.saturation}.validate().map_err(bad)?;
  let aa_samples:u32=match p.quality.as_str(){"auto"=>0,"performance"=>1,"high"=>4,_=>return Err(bad("invalid 3D quality"))};
  let light_options=LightingOptions{quality:p.light_quality,ambient:p.ambient,ao:p.ao,shadow:p.shadow,softness:p.shadow_softness}.validate().map_err(bad)?;
+ let raytrace=match p.renderer.as_str(){"raster"=>false,"raytrace"=>true,_=>return Err(bad("3D renderer must be raster or raytrace"))};
+ if raytrace&&map_tile_render_gpu::gpu::hardware_required().map_err(fail)?{return Err(work_limit("CPU ray tracing unavailable under strict hardware GPU policy"));}
+ if p.ray_relief>200{return Err(bad("3D ray relief must be 0..200"))}
+ if raytrace&&p.light_quality!=0{return Err(bad("CPU ray tracing includes traced shadows; set light_quality=0 (raster AO/PCF is not supported with raytrace)"));}
  let weather=WeatherOptions::from_names(&p.weather,p.weather_intensity,&p.season,p.weather_seed).map_err(bad)?;
- let extra_halo=f64::from(sensor.required_halo(z).max(if light_options.quality!=0{32}else{0}));
+
  let start=Instant::now();let ids=layer_ids(&app,&p,z)?;
  let imagery=oblique_imagery::select(&app,p.imagery.as_deref(),p.imagery_opacity,&p.imagery_blend,z)?;
  let real_imagery=!imagery.empty();
- let backend=backend().await?;
+ let backend=if raytrace{Backend::RayCpu}else{backend().await?};
+ // New solar profiles require physically oriented shadows instead of baked
+ // legacy flat shadows. CPU raster selects minimum geometry quality automatically.
+ let light_options=if !light.is_legacy()&&matches!(backend,Backend::Cpu)&&light_options.quality==0{LightingOptions{quality:1,..light_options}}else{light_options};
+ let extra_halo=f64::from(sensor.required_halo(z).max(if light_options.quality!=0||light.solar().water_haze>0.{32}else{0}));
  let material_stamp=backend.material_identity(&app,&ids).map_err(fail)?;
  let dem=tokio::task::spawn_blocking({let project=app.project_slug.clone();let choice=p.dem.clone();move||terrain::select_oblique_dem(project.as_deref(),choice.as_deref())}).await.map_err(|e|fail(e.into()))?.map_err(|_|bad("invalid or unavailable 3D DEM selector"))?;
  let terrain_kind=if dem.is_some(){"dem"}else{"flat"};
  let terrain_surface=dem.as_ref().map(terrain::ObliqueDem::surface_kind).unwrap_or("none");
  let terrain_grounding=dem.as_ref().map(terrain::ObliqueDem::grounding_mode).unwrap_or("flat");
  if real_imagery&&dem.is_none(){return Err(work_limit("3D georeferenced imagery requires a measured DEM"));}
- let render_stamp={use sha2::{Digest,Sha256};let mut h=Sha256::new();h.update(b"physical-dem-v2-flat-preview");h.update(material_stamp);if real_imagery{h.update(imagery.stamp(&app).map_err(fail)?);if p.imagery_roofs{h.update(b"roof-source-projection-v1");}}
- if let Some(d)=&dem{h.update(d.identity)}else{h.update(b"flat")}if sensor.mode!=0{h.update(b"synthetic-optical-v5");h.update(sensor.bytes());}h.update(aa_samples.to_le_bytes());if light_options.quality!=0{h.update(b"geometry-lighting-v1");h.update(light_options.bytes());}if weather.active(){h.update(b"volumetric-cloud-v3");h.update(weather.bytes());}let result:[u8;32]=h.finalize().into();result};
+ let render_stamp={use sha2::{Digest,Sha256};let mut h=Sha256::new();h.update(b"physical-dem-v2-flat-preview");h.update(material_stamp);if !light.is_legacy(){h.update(b"solar-directional-water-haze-v1");h.update(p.lighting.as_bytes());}if raytrace{h.update(b"cpu-bvh-photoscan-pbr-v2");h.update([p.shadow,p.shadow_softness,p.ambient]);h.update(p.ray_relief.to_le_bytes());}if real_imagery{h.update(imagery.stamp(&app).map_err(fail)?);if p.imagery_roofs{h.update(b"roof-source-projection-v1");}}
+ if let Some(d)=&dem{h.update(d.identity)}else{h.update(b"flat")}if sensor.mode!=0{h.update(b"synthetic-optical-v5");h.update(sensor.bytes());}h.update(aa_samples.to_le_bytes());if light_options.quality!=0{h.update(b"geometry-lighting-v1");h.update(light_options.bytes());}if weather.active(){h.update(b"volumetric-cloud-v5-solar");h.update(weather.bytes());}let result:[u8;32]=h.finalize().into();result};
  let policy=if imagery.versioned(){composite::final_source_stamp(&app,t,&ids).ok()}else{None};
  let night=light==r::Lighting::Night;let cache_key=key(t,&ids,camera,night,p.fallback_height,render_stamp,policy.and_then(|v|v.stamp));
  let reduced_key=key(t,&ids,camera,night,p.fallback_height,reduced_stamp(render_stamp),policy.and_then(|v|v.stamp));
@@ -187,11 +196,11 @@ pub(super) async fn tile(State(app):State<Shared>,AxPath((z,x,y)):AxPath<(u8,u32
  // The ordinary frozen Tegola generation may have exact-XYZ-only schedules;
  // do not manufacture a metatile query that its declared coverage cannot serve.
  // Local immutable vectors use 2x2 geographic tiles, encoding all four crops.
- let view=if policy.is_some()&&z>0&&!managed{Tile::metatile(z,x&!1,y&!1,2).map_err(bad)?}else{t};
+ let view=if policy.is_some()&&z>0&&!managed&&!(raytrace&&aa_samples==4){Tile::metatile(z,x&!1,y&!1,2).map_err(bad)?}else{t};
  let bounds=view.bounds();let max_lat_scale=r::mercator_height(r::MAX_HEIGHT_M,bounds[1].abs().max(bounds[3].abs())+10_000.);
  let profile=if let Some(d)=&dem{Some(terrain::oblique_dem_profile(d).await?)}else{None};
- let pad=(if let Some(profile)=profile{(profile.max_relative_projected_m+profile.max_structure_projected_m)*(f64::from(camera.tilt).to_radians().tan()+if light_options.quality!=0{1.54}else{0.})/r::metres_per_pixel(z)+128.}else{camera.query_pad_px(z,max_lat_scale)})+extra_halo;if pad>50_000.{return Err(work_limit("3D source buffer too large at this zoom/latitude"));}
- let terrain_grid=if let (Some(d),Some(profile))=(&dem,profile){{let mut grid=terrain::oblique_dem_grid(d,profile,view,pad).await?;grid.set_visibility(r::TileRect::new(z,view.x,view.y,view.span()).map_err(bad)?,camera,extra_halo);Some(grid)}}else{None};
+ let pad=(if let Some(profile)=profile{(profile.max_relative_projected_m+profile.max_structure_projected_m)*(f64::from(camera.tilt).to_radians().tan()+if !light.is_legacy(){light.shadow_slope()*2.}else if light_options.quality!=0||raytrace{1.54}else{0.})/r::metres_per_pixel(z)+128.}else{if light.is_legacy(){camera.query_pad_px(z,max_lat_scale)}else{camera.query_pad_px_with_light(z,max_lat_scale,light)}})+extra_halo;if pad>50_000.{return Err(work_limit("3D source buffer too large at this zoom/latitude"));}
+ let terrain_grid=if let (Some(d),Some(profile))=(&dem,profile){{let mut grid=terrain::oblique_dem_grid(d,profile,view,pad).await?;grid.set_visibility_with_light(r::TileRect::new(z,view.x,view.y,view.span()).map_err(bad)?,camera,extra_halo,light);Some(grid)}}else{None};
  let flat_preview=terrain_grid.as_ref().is_some_and(|g|!g.has_faces());
  // Regional DEM cells can be much smaller than the global overview grid
  // spacing. Never claim measured terrain for this render, and never drape
@@ -202,13 +211,13 @@ pub(super) async fn tile(State(app):State<Shared>,AxPath((z,x,y)):AxPath<(u8,u32
  let (mut scenes,flat_clipped)=prepare_scenes(&app,view,pad,&ids,true,flat_preview).await?;
  if flat_preview{for (_,style,hint,_) in &mut scenes{flat_preview_style(style);*hint=false;}}
  let (terrain_kind,terrain_surface,terrain_grounding)=if flat_preview{("flat-preview","none","no-measured-facets")}else{(terrain_kind,terrain_surface,terrain_grounding)};
- let disk_ticket=disk_binding(&app).map(|d|d.generation());let fallback=p.fallback_height;let roof_imagery=p.imagery_roofs;let worker_backend=backend.clone();
+ let disk_ticket=disk_binding(&app).map(|d|d.generation());let fallback=p.fallback_height;let roof_imagery=p.imagery_roofs;let ray_relief=p.ray_relief;let worker_backend=backend.clone();
  let (outputs,actual_samples,detail_profile)=tokio::task::spawn_blocking(move||->anyhow::Result<_>{
     let _permit=permit;
     let build_mesh=|reduced:bool|->anyhow::Result<_>{
         let mut mesh=r::Mesh::default();let mut stats=SceneStats::default();let mut palette=MaterialPalette::new();
         if let Some(im)=image_grid.as_ref(){mesh.set_imagery(im.clone());mesh.set_imagery_roofs(roof_imagery);}
-        let terrain_faces=if let Some(d)=&terrain_grid{palette.insert(0,PbrMaterial::preset(MaterialKind::Ground));d.append_with_occluders(&mut mesh,[166,170,144],light_options.quality!=0&&light_options.shadow!=0&&light==r::Lighting::Day)?}else{0};
+        let terrain_faces=if let Some(d)=&terrain_grid{palette.insert(0,PbrMaterial::preset(MaterialKind::Ground));d.append_with_occluders(&mut mesh,[166,170,144],(light_options.quality!=0||raytrace||!light.is_legacy())&&light_options.shadow!=0&&light.is_daylight())?}else{0};
         for (scene,style,hint,order) in &scenes{
           let mut reduced_style;
           let style=if reduced{reduced_style=style.clone();if let Some(opts)=&mut reduced_style.scene3d{
@@ -235,13 +244,20 @@ pub(super) async fn tile(State(app):State<Shared>,AxPath((z,x,y)):AxPath<(u8,u32
       },
       Err(e)=>return Err(e)
     };
-    let render_started=Instant::now();let rect=r::TileRect::new(z,view.x,view.y,view.span())?.with_halo(extra_halo as u8)?;if light_options.quality!=0{mesh.clear_flat_shadow_geometry();}
+    let render_started=Instant::now();let rect=r::TileRect::new(z,view.x,view.y,view.span())?.with_halo(extra_halo as u8)?;if light_options.quality!=0||!light.is_legacy(){mesh.clear_flat_shadow_geometry();}
     let (mut rgba_source,size,triangles,submitted,tested,uploaded,actual_samples)=match &worker_backend{
+     Backend::RayCpu=>{use map_tile_render_gpu::engine::oblique_raytrace::{self,RayOptions,RayMaterial};
+       let material=|order:u32|palette.get(&order).map(|p|RayMaterial{kind:p.kind as u32,roughness:f64::from(p.roughness),metallic:f64::from(p.metallic),ao:f64::from(p.ao),normal_strength:f64::from(p.normal_strength),emissive:p.emissive.map(f64::from)});
+       let options=RayOptions{shadow:light_options.shadow,softness:light_options.softness,ambient:light_options.ambient,relief:ray_relief};
+       let atmosphere=oblique_weather::RayAtmosphere::new(rect,camera,light,weather)?;
+       let output=oblique_raytrace::render_pbr(&mesh,rect,camera,[229,231,211],light,aa_samples,options,&material,&|point,rgb|atmosphere.shade(point,rgb))?;(output.rgba,output.size,output.triangles,None,Some(output.tested_samples),None,output.aa_samples)},
      Backend::Cpu=>{let output=r::render_with_quality(&mesh,rect,camera,[229,231,211],light,aa_samples)?;(output.rgba,output.size,output.triangles,None,Some(output.tested_samples),None,output.aa_samples)},
      Backend::Gpu{device,..}=>{let output=device.lock().map_err(|_|anyhow::anyhow!("3D GPU lock poisoned"))?.render_with_quality_and_shadows(&mesh,rect,camera,[229,231,211],light,&palette,true,light_options.quality==0,aa_samples)?;(output.rgba,output.size,output.triangles,Some(output.submitted_triangles),None,Some(output.upload_bytes),output.aa_samples)}
     };
-    if light_options.quality!=0{let t=Instant::now();let m=oblique_lighting::apply(&mesh,rect,camera,light,light_options,&mut rgba_source)?;tracing::debug!(target:"map_tile_render_gpu::oblique",elapsed_ms=t.elapsed().as_secs_f64()*1000.,quality=light_options.quality,raster_samples=m.raster_samples,shadow_samples=m.shadow_samples,shaded_pixels=m.shaded_pixels,"geometry lighting pass");}
-    oblique_weather::apply(rect,camera,light,weather,&mut rgba_source)?;
+    if light_options.quality!=0||light.solar().water_haze>0.{let t=Instant::now();
+       let water_orders=palette.iter().filter_map(|(order,mat)|(mat.kind==MaterialKind::Water).then_some(*order)).collect::<Vec<_>>();
+       let m=oblique_lighting::apply_with_water(&mesh,rect,camera,light,light_options,&water_orders,&mut rgba_source)?;tracing::debug!(target:"map_tile_render_gpu::oblique",elapsed_ms=t.elapsed().as_secs_f64()*1000.,quality=light_options.quality,raster_samples=m.raster_samples,shadow_samples=m.shadow_samples,shaded_pixels=m.shaded_pixels,"geometry lighting pass");}
+    if !matches!(worker_backend,Backend::RayCpu){oblique_weather::apply(rect,camera,light,weather,&mut rgba_source)?;}
     let (rgba_source,size)=if sensor.mode!=0{(oblique_sensor::apply(&rgba_source,rect,sensor)?,256*view.span() as usize)}else if rect.halo!=0{
        let core=256*view.span() as usize;let halo=rect.halo as usize;let mut crop=Vec::with_capacity(core*core*4);
        for y in 0..core{let start=((y+halo)*size+halo)*4;crop.extend_from_slice(&rgba_source[start..start+core*4]);}(crop,core)
@@ -264,6 +280,7 @@ pub(super) async fn tile(State(app):State<Shared>,AxPath((z,x,y)):AxPath<(u8,u32
 /// Same saved layers and authorized source geometry as PNG, not a tilted raster.
 pub(super) async fn live(State(app):State<Shared>,AxPath((z,x,y,file)):AxPath<(u8,u32,u32,String)>,Query(p):Query<Params>)->ApiResult<Response>{
  if request_guard::public_viewer_enabled(){return Err(disabled())}
+ if p.renderer!="raster"{return Err(bad("ray tracing is available only for server PNG tiles, not live GLB"));}
  if !matches!(file.as_str(),"model.glb"|"tileset.json"){return Err(bad("unknown live 3D resource"))}
  if !(11..=22).contains(&z){return Err(bad("live 3D requires zoom 11–22"))}
  if !(1..=300).contains(&p.fallback_height){return Err(bad("estimated building height must be 1..300 m"))}

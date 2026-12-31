@@ -1,0 +1,17 @@
+import {useEffect,useState} from 'react';
+import {useTranslation} from '../../i18n';
+import type {ObliqueCamera} from './ObliqueControls';
+import {isScenePresets,presetCamera,presetUsable,type PresetContext,type ScenePresets} from './scenePresets';
+export function ScenePresetsPanel({defaults,context,onApply}:{defaults:ObliqueCamera;context:PresetContext;onApply:(v:ObliqueCamera)=>void}){
+ const {t,language}=useTranslation();const [open,setOpen]=useState(false),[catalog,setCatalog]=useState<ScenePresets|null>(null),[missing,setMissing]=useState(false),[selected,setSelected]=useState('');
+ useEffect(()=>{if(!open)return;const ctrl=new AbortController();setMissing(false);fetch('/scene3d/gallery/presets.json',{signal:ctrl.signal}).then(r=>{if(!r.ok)throw Error('Presets unavailable');return r.json()}).then(v=>{if(!isScenePresets(v))throw Error('Invalid presets');if(!ctrl.signal.aborted)setCatalog(v)}).catch(()=>{if(!ctrl.signal.aborted)setMissing(true)});return()=>ctrl.abort()},[open]);
+ const items=catalog?.items.filter(p=>p.mode==='both'||p.mode===(context.live?'live':'png'))??[];
+ const current=items.find(p=>p.id===selected);
+ return <section className="scene-gallery"><button className="secondary wide" type="button" aria-expanded={open} onClick={()=>setOpen(!open)}>{t('Готовые примеры рендера')}</button>
+ {open&&<div className="scene-gallery-body">
+ {missing?<small role="status">{t('Подготовьте examples/scene3d, чтобы открыть готовые примеры.')}</small>:!catalog?<small role="status">{t('Загрузка примеров…')}</small>:<>
+ <label className="field">{t('Пример')}<select value={selected} onChange={e=>setSelected(e.target.value)} aria-label={t('Готовые примеры рендера')}><option value="">{t('Выберите пример')}</option>{items.map(p=><option key={p.id} value={p.id} disabled={!presetUsable(p,context)}>{language==='ru'?p.title_ru:p.title}{p.experimental?' · '+t('Экспериментально'):''}</option>)}</select></label>
+ {current&&<><small>{language==='ru'?current.description_ru:current.description}</small><small>{t('Рекомендованный проект')}: {current.project_style}</small><button className="secondary wide" type="button" disabled={!presetUsable(current,context)} onClick={()=>{const camera=presetCamera(current,defaults,context);if(camera)onApply(camera)}}>{t('Применить параметры рендера')}</button><small>{t('Стиль и данные текущего проекта не меняются.')}</small></>}
+ </>}
+ </div>}</section>;
+}

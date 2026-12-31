@@ -38,10 +38,11 @@ def docker_plan(a,here):
     steps+= [command+['run','--rm','--no-deps',*mounts,'prepare',*prepare],command+['up','-d','--no-build','renderer']]
     gallery=None
     if a.gallery:
-        gallery=command+['run','--rm','--no-deps','gallery','--span',str(a.gallery_span),'--imagery-layer','auto']
+        gallery=command+['run','--rm','--no-deps','gallery','--span',str(a.gallery_span),'--imagery-layer','auto','--project-style',a.project_style]
         if a.gallery_zoom:gallery+=['--zoom',str(a.gallery_zoom)]
         if a.gallery_variants:gallery+=['--variants',a.gallery_variants]
         if a.gallery_allow_partial_imagery:gallery+=['--allow-partial-imagery']
+        if a.gallery_include_raytrace:gallery+=['--include-raytrace']
     return command,steps,env,gallery
 
 
@@ -51,6 +52,7 @@ def execute(a,here,wait_ready):
     try:wait_ready(f'http://127.0.0.1:{a.port}',a.backend=='gpu','nvidia')
     except (OSError,ValueError,RuntimeError) as e:
         raise SystemExit(f'Scene renderer started but native 3D readiness failed: {e}. Inspect its logs; no unverified fallback was reported.')
-    print(f'RustMap scene: http://127.0.0.1:{a.port}',flush=True)
+    subprocess.run(command+['run','--rm','--no-deps','provision'],cwd=here,env=env,check=True)
+    print(f'Ready RustMap project: http://127.0.0.1:{a.port}/?project={a.project_style}',flush=True)
     if gallery:subprocess.run(gallery,cwd=here,env=env,check=True)
     print(f'Compose project {a.compose_project}: use docker compose -p {a.compose_project} down to stop services without deleting source data.',flush=True)

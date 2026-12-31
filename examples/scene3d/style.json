@@ -172,7 +172,7 @@
           "assets": {
             "asset": "forest_mix",
             "placement": "scatter",
-            "spacing_m": 6,
+            "spacing_m": 7,
             "height_m": 8,
             "seed": 1,
             "min_zoom": 15,

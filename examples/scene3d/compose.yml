@@ -21,28 +21,39 @@ services:
   renderer:
     <<: *base
     volumes:
-      - scene-data:/app/projects:ro
+      - scene-data:/scene-data:ro
+      - scene-projects:/app/projects
       - scene-cache:/app/store/cache
     environment:
-      MAP_CONFIG: /app/projects/config.json
-      MAP_DEM_CONFIG: /app/projects/dem-registry.json
+      MAP_CONFIG: /scene-data/config.json
+      MAP_DEM_CONFIG: /scene-data/dem-registry.json
+      MAP_PROJECTS_DIR: /app/projects
       MAP_RENDERER: cpu
       MAP_OBLIQUE_BACKEND: "${MAP_OBLIQUE_BACKEND:-auto}"
       MAP_BIND: 0.0.0.0:8080
+      MAP_ALLOWED_HOSTS: renderer
       MAP_DISK_TILE_CACHE_MODE: "${MAP_DISK_TILE_CACHE_MODE:-read-write}"
       MAP_DISK_TILE_CACHE_EPOCH: regional-scene3d-v2
-      MAP_SCENE_GALLERY_DIR: /app/projects/gallery
+      MAP_SCENE_GALLERY_DIR: /scene-data/gallery
       MAP_DISK_TILE_CACHE_DIR: /app/store/cache/scene-png
       MAP_DISK_TILE_CACHE_MAX_MIB: "1024"
       MAP_DISK_TILE_CACHE_TTL_SECS: "86400"
     ports: ["127.0.0.1:${MAP_SCENE_PORT:-8087}:8080"]
+  provision:
+    <<: *base
+    profiles: [prepare]
+    entrypoint: ["/usr/bin/python3", "/example/project_presets.py", "http://renderer:8080", "--manifest", "/app/projects/manifest.json"]
+    depends_on:
+      renderer:
+        condition: service_healthy
   gallery:
     <<: *base
     profiles: [gallery]
-    entrypoint: ["/usr/bin/python3", "/example/gallery.py", "http://renderer:8080", "/app/projects/gallery", "--manifest", "/app/projects/manifest.json"]
+    entrypoint: ["/usr/bin/python3", "/example/gallery.py", "http://renderer:8080", "/app/projects/gallery", "--manifest", "/app/projects/manifest.json", "--project-style", "scene-natural"]
     depends_on:
       renderer:
         condition: service_healthy
 volumes:
   scene-cache:
   scene-data:
+  scene-projects:

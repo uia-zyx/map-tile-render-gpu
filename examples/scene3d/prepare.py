@@ -6,6 +6,7 @@ import json,re,hashlib,collections,subprocess,math
 import argparse, tempfile, math
 from synthetic_vehicles import illustrative_vehicles, vehicle_layers
 from fixture_assets import engine_assets
+from scene_catalog import write_catalog
 from imagery_source import inspect_imagery
 from regional_sources import (PBF_URL,PBF_SHA,DEM_ROOT,MONACO_DEM_SHA,LICENSE,PBF_CAP,DEM_TILE_CAP,DEM_TOTAL_CAP,
     sha,atomic_json,pbf_url,acquire,checked_bbox,bbox_intersection,pbf_header_bounds,dem_tiles,validate_dem_tile)
@@ -100,7 +101,7 @@ def reusable(old):
         if not f.is_relative_to(root) or not f.is_file() or f.stat().st_size!=r['bytes'] or sha(f)!=r['sha256']:return False
     return True
 if reusable(previous):
-    (root/'gallery').mkdir(exist_ok=True)
+    write_catalog(root,previous)
     print(f'Reused verified prepared scene {root}: extent={selected}, asset packs and source bytes verified; no extraction/download needed.')
     raise SystemExit(0)
 ogr.UseExceptions(); gdal.UseExceptions()
@@ -279,6 +280,6 @@ height_counts=collections.Counter('supplied height' if f['properties'].get('heig
 manifest={'synthetic_not_satellite_imagery':True,'source':{'osm':dict(pbf_record,license='ODbL 1.0',attribution_url='https://www.openstreetmap.org/copyright',header_bbox=header_bbox),'dem':{'tiles':records,'license':LICENSE,'source_type':'DSM, nominal 30m, WGS84/EGM2008 numeric metres','attribution':style['attribution']}},'asset_registry':asset_registry,'terrain_grounding':{'surface_kind':'dsm','allow_approximate_grounding':True,'grounding_mode':'approximate-dsm','vertical_datum':'EGM2008','not_bare_earth':True},'scene_recipe':recipe(image_record),'bbox':selected,'bbox_basis':basis,'dem_crop':dem_info,'sea_mask_bbox':mask_bounds,'feature_counts':counts,'building_heights':dict(height_counts),'building_parts':{'count':sum(bool(f['properties'].get('building:part')) and f['properties']['building:part']!='no' for f in out['buildings']),'source':'valid OSM tagged polygon geometries; isolated GDAL OSM configuration adds building:part to closed-way polygon classification'},'illustrative_park_canopy':{'not_observed_tree_locations':True,'placement':'park/garden polygons only'},'illustrative_vehicles':{'not_observed_traffic':True,'density_per_km':args.vehicles_per_km,'seed':args.vehicle_seed},'camera':style['view'],'files':{str(p.relative_to(root)):{'bytes':p.stat().st_size,'sha256':sha(p)} for p in list(data.glob('*.geojson'))+list(data.glob('*.tif'))+[root/'config.json',root/'dem-registry.json']},'gdal':gdal.VersionInfo()}
 if image_record:manifest['source']['imagery']=image_record
 atomic_json(root/'manifest.json',manifest)
-(root/'gallery').mkdir(exist_ok=True)
+write_catalog(root,manifest)
 g=None;f=None;s=None;staging.cleanup()
 print(f'Prepared {root}: extent={selected}, DEM tiles={len(records)}, grid={dem_info["grid_size"]}, features={counts}. No DB used; synthetic output only.')

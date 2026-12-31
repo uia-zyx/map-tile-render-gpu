@@ -50,10 +50,63 @@ impl Octave{
   mix(layer(iz),layer(iz+1),fz)
  }
 }
+// A compact weather-cell field. Four neighboring jittered centres are
+// sufficient because the largest body radius is less than the distance
+// to the next centre (jitter is bounded). Wrapped X cell indices give a
+// periodic world field. Cell bodies have independent radius, coverage and
+// vertical top; this is a bounded cellular core, not a 27-neighbor Worley solve.
+#[derive(Clone,Copy)]struct CloudCells{nx:i64,spacing:f64,amount:f32,storm:bool,seed:u32}
+impl CloudCells{
+ fn new(amount:f32,storm:bool,seed:u32)->Self{
+  let spacing=if storm{9500.}else{6500.};
+  Self{nx:(2.*WORLD/spacing).round()as i64,spacing,amount,storm,seed}
+ }
+ fn core(self,x:f64,y:f64,h:f32)->f32{
+  let u=(x+WORLD)/(2.*WORLD)*self.nx as f64-0.5;let v=y/self.spacing-0.5;
+  let iy=v.floor()as i64;let fy=(v-v.floor())as f32;
+  // Each populated body is deterministic on all view/sun paths;
+  // independently staggered rows remove straight lattice alignment.
+  let coverage=(0.12+0.73*self.amount+if self.storm{0.12}else{0.}).clamp(0.,0.98);
+  let mut result=-1.0f32;
+  for dy in 0..2{
+   let gy=iy+dy;let row_offset=hash(0,gy,self.seed.wrapping_add(439))as f64;
+   let shifted=u+row_offset;
+   let ix=shifted.floor()as i64;let fx=(shifted-shifted.floor())as f32;
+   for dx in 0..2{
+   let gx=(ix+dx).rem_euclid(self.nx);
+   let r=hash(gx,gy,self.seed.wrapping_add(440));
+   if r>coverage{continue}
+   let jx=(hash(gx,gy,self.seed.wrapping_add(441))-0.5)*0.20;
+   let jy=(hash(gx,gy,self.seed.wrapping_add(442))-0.5)*0.20;
+   let size=hash(gx,gy,self.seed.wrapping_add(443));
+   let radius=if self.storm{0.48+size*0.14}else{0.23+size*0.20};
+   let top=if self.storm{0.55+size*0.43}else{0.50+size*0.48};
+   let local_x=fx-dx as f32-jx;let local_y=fy-dy as f32-jy;
+   let lobe=|x:f32,y:f32,radius:f32,top:f32,center:f32,width:f32|{
+    let px=x/radius;let py=y/(radius*width);
+    let pz=(h/top-center)/0.61;
+    1.-px*px-py*py-pz*pz
+   };
+   let q=lobe(local_x,local_y,radius,top,0.40,0.84+0.25*size);
+   // Asymmetric overlapping satellite lobes (different elevation,
+   // width, radius and offsets) give cauliflower-shaped cumulus rather
+   // than isolated uniform spheres. Orientation is stable per cell.
+   let wx=if r>coverage*0.5{1.}else{-1.};
+   let wy=if size>0.5{1.}else{-1.};
+   let sep=if self.storm{0.12}else{0.18};
+   let a=lobe(local_x-sep*wx,local_y+sep*0.67*wy,radius*0.79,top*0.84,0.52,1.08);
+   let b=lobe(local_x+sep*0.89*wy,local_y-sep*wx,radius*0.68,top*0.93,0.40,0.90);
+   // Soft union fills the saddle between overlapping cloud puffs.
+   let soft_max=|a:f32,b:f32|{let h=(0.16-(a-b).abs()).max(0.)/0.16;a.max(b)+h*h*0.04};
+   result=result.max(soft_max(soft_max(q,a),b));
+  }}
+  result
+ }
+}
 // One shared field is integrated along the camera and sun rays. Density
 // varies continuously in XYZ, including vertical gaps and cloud tops.
 #[derive(Clone,Copy)]struct CloudVolume{
- octaves:[Octave;7],weight:f32,base:f64,top:f64,threshold:f32,extinction:f32,
+ octaves:[Octave;7],weight:f32,base:f64,top:f64,threshold:f32,extinction:f32,cells:CloudCells,cell_mix:f32,
 }
 impl CloudVolume{
  fn new(mpp:f64,opt:WeatherOptions)->Self{
@@ -68,29 +121,44 @@ impl CloudVolume{
   let weight=octaves.iter().map(|o|o.weight).sum();
   let threshold=if rainy{0.56-amount*0.24}else{0.78-amount*0.29};
   // Extinction per physical metre; density controls actual optical depth.
-  let extinction=if rainy{0.0025}else{0.0038};
-  Self{octaves,weight,base,top,threshold,extinction:extinction*amount}
+  let extinction=if rainy{0.0031}else{0.0040};
+  let cell_mix=(1.-mpp/4500.).clamp(0.,1.)as f32;
+  Self{octaves,weight,base,top,threshold,extinction:extinction*amount,cells:CloudCells::new(amount,rainy,opt.seed),cell_mix}
  }
  fn density(&self,x:f64,y:f64,z:f64)->f32{
   if z<=self.base||z>=self.top||self.extinction==0.{return 0.}
   let h=((z-self.base)/(self.top-self.base))as f32;
   // Condensation envelope: thin wisps at cloud base/top, denser interior.
-  let vertical=smooth(h/0.18)*smooth((1.-h)/0.20);
-  let shape=if self.weight<1e-6{0.5}else{
-    self.octaves.iter().filter(|o|o.weight>0.).map(|o|o.sample(x,y,z)*o.weight).sum::<f32>()/self.weight
-  };
-  vertical*smooth((shape-self.threshold)/0.085)
+  let vertical=smooth(h/0.10)*smooth((1.-h)/0.15);
+  let mut sum=0.;let mut detail=0.;let mut detail_weight=0.;
+  for (i,o) in self.octaves.iter().enumerate(){if o.weight>0.{
+   let sample=o.sample(x,y,z);sum+=sample*o.weight;
+   if (3..=5).contains(&i){detail+=sample*o.weight;detail_weight+=o.weight;}
+  }}
+  let shape=if self.weight<1e-6{0.5}else{sum/self.weight};
+  let detail=if detail_weight>1e-6{detail/detail_weight}else{0.5};
+  let broad=smooth((shape-self.threshold)/0.085);
+  if self.cell_mix<=0.{return vertical*broad}
+  // Cellular core creates coherent cumulus silhouettes. Three-dimensional
+  // edge erosion combines independent 3D noise scales; dense interiors are
+  // not eaten away by high-frequency noise. Footprint weights fade tiny lobes.
+  let q=self.cells.core(x,y,h);
+  let turbulence=((shape-0.50)*1.10+(detail-0.50)*1.75).clamp(-0.45,0.45);
+  let eroded=q+turbulence-0.13;
+  let body=smooth(eroded/0.56)*(0.65+detail*0.55);
+  let local=mix(body,broad,if self.cells.storm{0.26}else{0.035});
+  vertical*mix(broad,local,self.cell_mix)
  }
  /// Optical transmission from a point toward the top of the same slab.
  /// Sun path uses physical metres and local Mercator horizontal scale.
- fn sun_transmission(&self,x:f64,y:f64,z:f64,scale:f64,steps:u32)->f32{
+ fn sun_transmission(&self,x:f64,y:f64,z:f64,scale:f64,steps:u32,sun:[f64;3])->f32{
   if z>=self.top||self.extinction==0.{return 1.}
   let start=z.max(self.base);let dz=(self.top-start)/steps as f64;
   let mut tau=0.;
   for i in 0..steps{
     let h=start+(i as f64+0.5)*dz;let delta=(h-z)*scale;
-    let density=self.density(x+SUN[0]/SUN[2]*delta,y+SUN[1]/SUN[2]*delta,h);
-    tau+=density*self.extinction*(dz/SUN[2])as f32;
+    let density=self.density(x+sun[0]/sun[2]*delta,y+sun[1]/sun[2]*delta,h);
+    tau+=density*self.extinction*(dz/sun[2])as f32;
     if tau>10.{return 0.}
   }
   (-tau).exp()
@@ -100,14 +168,14 @@ impl CloudVolume{
   let az=(camera.azimuth as f64).to_radians();
   let ray=[az.sin()*tilt.tan()*scale,az.cos()*tilt.tan()*scale];
   let view=[az.sin()*tilt.sin(),az.cos()*tilt.sin(),tilt.cos()];
-  // A bounded single-scattering phase approximation; ambient fill
-  // represents unresolved diffuse skylight, not a multiple-scattering solve.
-  let cosine=-(SUN[0]*view[0]+SUN[1]*view[1]+SUN[2]*view[2]);
-  let anisotropy=0.28f64;
-  let phase=((1.-anisotropy*anisotropy)/(1.+anisotropy*anisotropy-2.*anisotropy*cosine).powf(1.5))as f32;
-  let day=light==Lighting::Day;
-  let ambient=if day{[0.18,0.22,0.30]}else{[0.012,0.022,0.042]};
-  let direct=if day{[1.46,1.42,1.32]}else{[0.075,0.095,0.15]};
+  // Two normalized Henyey-Greenstein lobes approximate forward/backward
+  // scattering from water droplets; a bounded diffuse second term below
+  // approximates indirect multiple scattering, not a full transfer solve.
+  let solar=light.solar();let sun=solar.direction;
+  let cosine=-(sun[0]*view[0]+sun[1]*view[1]+sun[2]*view[2]);
+  let hg=|g:f64| ((1.-g*g)/(1.+g*g-2.*g*cosine).powf(1.5))as f32;
+  let phase=0.58*hg(0.60)+0.42*hg(-0.25);
+  let (ambient,direct)=cloud_lighting(light);
   let mut trans=1.;let mut radiance=[0.;3];let steps=12;
   let dz=(self.top-self.base)/steps as f64;
   let step_length=(dz/tilt.cos())as f32;
@@ -119,16 +187,53 @@ impl CloudVolume{
     let rho=self.density(cx,cy,z);
     if rho<1e-5{continue}
     let a=1.-(-rho*self.extinction*step_length).exp();
-    let sun=self.sun_transmission(cx,cy,z,scale,4);
-    for c in 0..3{radiance[c]+=trans*a*(ambient[c]+direct[c]*phase*sun);}
+    let sun=self.sun_transmission(cx,cy,z,scale,4,sun);
+    // The first term retains actual self-shadow; the weaker diffuse
+    // approximation travels through a reduced optical depth.
+    let scattered=0.18*sun.sqrt();
+    for c in 0..3{radiance[c]+=trans*a*(ambient[c]+direct[c]*(phase*sun+scattered));}
     trans*=1.-a;
     if trans<0.015{break}
   }
-  let ground=self.sun_transmission(x,y,0.,scale,10);
+  let ground=self.sun_transmission(x,y,0.,scale,10,sun);
   Atmospheric{trans,radiance,ground,fog:0.}
  }
+ /// Integrate from the top of the cloud slab down to the actual geometry
+ /// intersection, which may be below, within, or above the volume.
+ fn march_surface(&self,point:[f64;3],scale:f64,ray:[f64;2],view_cos:f64,phase:f32,light:Lighting,with_ground:bool)->Atmospheric{
+  let surface=point[2]/scale;
+  if surface>=self.top{return Atmospheric::default()}
+  let near=self.base.max(surface);let steps=8;
+  let dz=(self.top-near)/steps as f64;
+  let step_length=(dz/view_cos)as f32;
+  let day=light.is_daylight();
+  let (ambient,direct)=cloud_lighting(light);
+  let mut trans=1.;let mut radiance=[0.;3];
+  for i in 0..steps{
+   let z=self.top-(i as f64+0.5)*dz;let delta=(z-surface)*scale;
+   let cx=point[0]+ray[0]*delta;let cy=point[1]+ray[1]*delta;
+   let rho=self.density(cx,cy,z);
+   if rho<1e-5{continue}
+   let a=1.-(-rho*self.extinction*step_length).exp();
+   let sun=self.sun_transmission(cx,cy,z,scale,3,light.solar().direction);
+   let scattered=0.18*sun.sqrt();
+   for c in 0..3{radiance[c]+=trans*a*(ambient[c]+direct[c]*(phase*sun+scattered));}
+   trans*=1.-a;
+   if trans<0.015{break}
+  }
+  let ground=if day&&with_ground{self.sun_transmission(point[0],point[1],surface,scale,8,light.solar().direction)}else{1.};
+  Atmospheric{trans,radiance,ground,fog:0.}
+ }
+
 }
-const SUN:[f64;3]=[-0.48,-0.37,0.794];
+#[cfg(test)]const SUN:[f64;3]=[-0.48,-0.37,0.794];
+fn cloud_lighting(light:Lighting)->([f32;3],[f32;3]){
+ let mut ambient=if light.is_daylight(){[0.10,0.13,0.19]}else{[0.012,0.022,0.042]};
+ let mut direct=if light.is_daylight(){[1.20,1.17,1.10]}else{[0.075,0.095,0.15]};
+ if !light.is_legacy(){let solar=light.solar();
+  for c in 0..3{ambient[c]*=solar.ambient_rgb[c]/[0.43,0.48,0.56][c];direct[c]*=solar.direct_rgb[c]*solar.intensity/2.25;}
+ }(ambient,direct)
+}
 #[derive(Clone,Copy)]struct Atmospheric{trans:f32,radiance:[f32;3],ground:f32,fog:f32}
 impl Default for Atmospheric{
  fn default()->Self{Self{trans:1.,radiance:[0.;3],ground:1.,fog:0.}}
@@ -166,6 +271,139 @@ fn precipitation(x:f64,y:f64,mpp:f64,opt:WeatherOptions)->f32{
  let fx=(u-u.floor()) as f32-hash(ix,iy,opt.seed.wrapping_add(42));let fy=(v-v.floor()) as f32-hash(ix,iy,opt.seed.wrapping_add(67));
  let w=(mpp/scale) as f32;let shape=if rain {(1.-fx.abs()/(0.018+w*0.55)).clamp(0.,1.)*(1.-fy.abs()/(0.30+w*0.3)).clamp(0.,1.)}else{let d=(fx*fx+fy*fy).sqrt();(1.-d/(0.07+w*0.4)).clamp(0.,1.)};
  shape*(1.-(mpp/4.) as f32).clamp(0.,1.)
+}
+
+/// Prepared hit-aware atmosphere for the CPU BVH ray tracer. Geometry
+/// coordinates are the renderer's Web Mercator metres (Z is projected).
+/// All vertical distances are converted to local physical metres. Calls
+/// shade the actual hit in linear light before antialiasing resolve.
+/// This is bounded volume ray integration, not a screen-space overlay.
+/// No data holes are filled because the caller invokes it only on hits.
+pub struct RayAtmosphere{
+ opt:WeatherOptions,light:Lighting,volume:Option<CloudVolume>,mpp:f64,
+ ray:[f64;2],view_cos:f64,phase:f32,cloud_step:f64,sun:[f64;3],
+ view_cache:std::cell::RefCell<std::collections::HashMap<(i64,i64),Atmospheric>>,
+ sun_cache:std::cell::RefCell<std::collections::HashMap<(i64,i64),f32>>,
+}
+impl RayAtmosphere{
+ pub fn new(rect:TileRect,camera:Camera,light:Lighting,opt:WeatherOptions)->Result<Self,Error>{
+  let opt=opt.validate()?;Camera::new(camera.tilt,camera.azimuth)?;
+  TileRect::new(rect.z,rect.x,rect.y,rect.span)?.with_halo(rect.halo)?;
+  let mpp=metres_per_pixel(rect.z);
+  let tilt=(camera.tilt as f64).to_radians();let az=(camera.azimuth as f64).to_radians();
+  let ray=[az.sin()*tilt.tan(),az.cos()*tilt.tan()];
+  let view=[az.sin()*tilt.sin(),az.cos()*tilt.sin(),tilt.cos()];
+  let solar=light.solar();let sun=solar.direction;
+  let cosine=-(sun[0]*view[0]+sun[1]*view[1]+sun[2]*view[2]);
+  let hg=|g:f64| ((1.-g*g)/(1.+g*g-2.*g*cosine).powf(1.5))as f32;
+  let phase=0.58*hg(0.60)+0.42*hg(-0.25);
+  // Same global zoom-dependent field footprint as the raster volume.
+  // Finer per-hit sampling should not change the large weather field.
+  let footprint=mpp*cloud_stride(mpp)as f64/if (20.0..=5000.).contains(&mpp){2.}else{1.};
+  let volume=if opt.intensity!=0&&matches!(opt.weather,1|3|4){Some(CloudVolume::new(footprint,opt))}else{None};
+  let cloud_step=mpp*((cloud_stride(mpp)/4).max(2))as f64;
+  Ok(Self{opt,light,volume,mpp,ray,view_cos:tilt.cos(),phase,cloud_step,sun,
+   view_cache:Default::default(),sun_cache:Default::default()})
+ }
+ pub fn active(&self)->bool{self.opt.active()}
+ fn cell(&self,x:f64,y:f64)->(i64,i64,f32,f32){
+  let x=(x+WORLD)/self.cloud_step;let y=(y+WORLD)/self.cloud_step;
+  (x.floor()as i64,y.floor()as i64,(x-x.floor())as f32,(y-y.floor())as f32)
+ }
+ fn world(&self,x:i64,y:i64)->[f64;2]{[x as f64*self.cloud_step-WORLD,y as f64*self.cloud_step-WORLD]}
+ fn cloud_integral(&self,point:[f64;3],scale:f64)->Atmospheric{
+  let Some(c)=self.volume.as_ref()else{return Atmospheric::default()};
+  let surface=point[2]/scale;
+  // Within the volume the actual hit clips the ray, so sample its true
+  // XYZ path directly. Above the volume there is no intervening cloud.
+  if surface>=c.base{return c.march_surface(point,scale,self.ray,self.view_cos,self.phase,self.light,true)}
+  // Below the slab: all points on the same line have the same integrated
+  // cloud optical depth/radiance. Cache actual view/sun rays by their
+  // distinct projected reference-plane lines, not by pixel or layer.
+  // Interpolation reduces work from repeated BVH samples of these paths.
+  // Global origin + fixed zoom spacing produce identical tile-boundary
+  // samples regardless of request order, metatile, camera or halo size.
+  let x0=point[0]-self.ray[0]*point[2];let y0=point[1]-self.ray[1]*point[2];
+  let (ix,iy,fx,fy)=self.cell(x0,y0);
+  let sample=|x:i64,y:i64|{
+   let key=(x,y);
+   if let Some(v)=self.view_cache.borrow().get(&key).copied(){return v}
+   let [wx,wy]=self.world(x,y);
+   let v=c.march_surface([wx,wy,0.],mercator_scale(wy),self.ray,self.view_cos,self.phase,self.light,false);
+   let mut cache=self.view_cache.borrow_mut();if cache.len()<32768{cache.insert(key,v);}v
+  };
+  let mut a=blend(blend(sample(ix,iy),sample(ix+1,iy),fx),blend(sample(ix,iy+1),sample(ix+1,iy+1),fx),fy);
+  if self.light.is_daylight(){
+   let sx=point[0]-self.sun[0]/self.sun[2]*point[2];let sy=point[1]-self.sun[1]/self.sun[2]*point[2];
+   let (ix,iy,fx,fy)=self.cell(sx,sy);
+   let sample=|x:i64,y:i64|{
+    let key=(x,y);
+    if let Some(v)=self.sun_cache.borrow().get(&key).copied(){return v}
+    let [wx,wy]=self.world(x,y);
+    let v=c.sun_transmission(wx,wy,0.,mercator_scale(wy),8,self.sun);
+    let mut cache=self.sun_cache.borrow_mut();if cache.len()<32768{cache.insert(key,v);}v
+   };
+   a.ground=mix(mix(sample(ix,iy),sample(ix+1,iy),fx),mix(sample(ix,iy+1),sample(ix+1,iy+1),fx),fy);
+  }
+  a
+ }
+ fn fog_integral(&self,point:[f64;3],scale:f64)->(f32,[f32;3]){
+  let strength=self.opt.intensity as f32/100.;
+  // The fog layer is a real height-dependent density with coherent
+  // horizontal wisps, not an opacity constant. Rays terminate at the
+  // geometry hit, so higher structures genuinely emerge above it.
+  let extinction=match self.opt.weather{2=>0.0030,3|4=>0.00052,1=>0.000075,_=>0.}*strength;
+  let surface=point[2]/scale;let top=1600.;
+  if extinction<=0.||surface>=top{return (1.,[0.;3])}
+  let near=surface.max(-500.);let steps=8;
+  let dz=(top-near)/steps as f64;let ds=(dz/self.view_cos)as f32;
+  let mut trans=1.;let mut radiance=[0.;3];
+  let day=self.light.is_daylight();
+  let mut direct=if day{[0.54,0.62,0.72]}else{[0.016,0.025,0.047]};
+  let mut ambient=if day{[0.18,0.20,0.23]}else{[0.007,0.012,0.023]};
+  if !self.light.is_legacy(){let solar=self.light.solar();
+   for c in 0..3{direct[c]*=solar.direct_rgb[c]*solar.intensity/2.25;ambient[c]*=solar.ambient_rgb[c]/[0.43,0.48,0.56][c];}
+  }
+  // Exponential vertical density; density and direct-light visibility
+  // are evaluated at physical ray positions, with optical-depth falloff.
+  for i in 0..steps{
+   let h=top-(i as f64+0.5)*dz;let delta=(h-surface)*scale;
+   let x=point[0]+self.ray[0]*delta;let y=point[1]+self.ray[1]*delta;
+   let horizontal=0.50+noise(x,y,3200.,self.opt.seed.wrapping_add(51));
+   let vertical=(-h.max(0.)/410.).exp()as f32*smooth(((top-h)/280.)as f32);
+   let a=1.-(-extinction*horizontal*vertical*ds).exp();
+   let above=extinction*horizontal*410.*(-h.max(0.)/410.).exp()as f32/self.sun[2]as f32;
+   let sun=(-above).exp();
+   for c in 0..3{radiance[c]+=trans*a*(ambient[c]+direct[c]*sun);}
+   trans*=1.-a;
+   if trans<0.005{break}
+  }
+  (trans,radiance)
+ }
+ /// point is an actual covered BVH hit or the explicit flat preview plane.
+ /// Input/output RGB are linear. The exact clear-summer path is identity.
+ pub fn shade(&self,point:[f64;3],rgb:[f64;3])->[f64;3]{
+  if !self.active(){return rgb}
+  let opt=self.opt;let day=if self.light.is_daylight(){1.}else{0.15};
+  let scale=mercator_scale(point[1]);
+  let cloud=self.cloud_integral(point,scale);
+  let (fog_trans,fog_light)=self.fog_integral(point,scale);
+  let mut rgb=rgb.map(|c|c as f32);
+  let green=((rgb[1]-rgb[0].max(rgb[2]))*5.).clamp(0.,1.);
+  match opt.season{1=>{rgb[0]*=1.-green*0.10;rgb[1]*=1.+green*0.17;},2=>{rgb[0]=mix(rgb[0],(rgb[1]*1.3).min(1.),green*0.7);rgb[1]*=1.-green*0.18;rgb[2]*=1.-green*0.25;},3=>{let snow=(0.12+green*0.52)*day;for c in 0..3{rgb[c]=mix(rgb[c],[0.83,0.88,0.94][c],snow);}},_=>{}}
+  let wet=if opt.weather==3{opt.intensity as f32/100.*0.15}else{0.};
+  let snow=if opt.weather==4{opt.intensity as f32/100.*(0.05+green*0.25)*day}else{0.};
+  let p=precipitation(point[0],point[1],self.mpp,opt)*if opt.weather==3{0.32}else{0.63};
+  std::array::from_fn(|c|{
+   let base=rgb[c]*(1.-(1.-cloud.ground)*0.53*day)*(1.-wet);
+   let snowy=mix(base,[0.81,0.87,0.92][c],snow);
+   // Fog is below the cloud layer in the ordinary case; overlap in
+   // rainy/storm modes is approximated by this ordered compositing.
+   let fog=snowy*fog_trans+fog_light[c];
+   let cloud=fog*cloud.trans+cloud.radiance[c];
+   mix(cloud,[0.72,0.82,0.94][c]*day,p).clamp(0.,1.)as f64
+  })
+ }
 }
 /// Apply after geometry lighting and before the sensor. Native CPU
 /// volume is evaluated on a globally anchored, scale-aware lattice and
@@ -211,7 +449,7 @@ pub fn apply(rect:TileRect,camera:Camera,light:Lighting,opt:WeatherOptions,rgba:
  }else{(fields,gx,stride)};
  let decode:[f32;256]=std::array::from_fn(|i|{let v=i as f32/255.;if v<=0.04045{v/12.92}else{((v+0.055)/1.055).powf(2.4)}});
  let encode:[u8;4097]=std::array::from_fn(|i|{let v=i as f32/4096.;let s=if v<=0.0031308{12.92*v}else{1.055*v.powf(1./2.4)-0.055};(s*255.).round() as u8});
- let day=if light==Lighting::Day{1.}else{0.15};
+ let day=if light.is_daylight(){1.}else{0.15};
  for y in 0..n{for x in 0..n{let i=(y*n+x)*4;if rgba[i+3]==0{continue}
   let px=ox+x as i64-anchor_x;let py=oy+y as i64-anchor_y;
   let ix=(px/stride)as usize;let iy=(py/stride)as usize;let fx=(px%stride)as f32/stride as f32;let fy=(py%stride)as f32/stride as f32;
@@ -248,16 +486,71 @@ pub fn apply(rect:TileRect,camera:Camera,light:Lighting,opt:WeatherOptions,rgba:
    if d<0.1{continue}
    assert_eq!(v.density(x,y,v.base),0.);assert_eq!(v.density(x,y,v.top),0.);
    assert!(v.density(x,y,z)>v.density(x,y,v.base+10.));
-   let scale=mercator_scale(y);let sun=v.sun_transmission(x,y,z,scale,4);
-   assert!(sun<1.);assert_eq!(v.sun_transmission(x,y,v.top,scale,4),1.);
+   let scale=mercator_scale(y);let sun=v.sun_transmission(x,y,z,scale,4,SUN);
+   assert!(sun<1.);assert_eq!(v.sun_transmission(x,y,v.top,scale,4,SUN),1.);
    let mut tau=0.;let dz=(v.top-v.base)/10.;
    for j in 0..10{let h=v.base+(f64::from(j)+0.5)*dz;let delta=h*scale;
     tau+=v.density(x+SUN[0]/SUN[2]*delta,y+SUN[1]/SUN[2]*delta,h)*v.extinction*(dz/SUN[2])as f32;}
-   assert!((v.sun_transmission(x,y,0.,scale,10)-(-tau).exp()).abs()<1e-6);
+   assert!((v.sun_transmission(x,y,0.,scale,10,SUN)-(-tau).exp()).abs()<1e-6);
    let a=v.march(x,y,scale,Camera::new(45,135).unwrap(),Lighting::Day);
    if a.trans<0.99{assert!(a.radiance.iter().all(|c|*c>0.));found=true;break;}
   }
   assert!(found,"test must sample a real cloud interior");
+ }
+ #[test]fn cellular_bodies_are_seeded_periodic_and_mode_specific(){
+  let v=CloudCells::new(0.90,false,5);let storm=CloudCells::new(0.90,true,5);
+  let mut min=1.;let mut max=-1.;let mut changed=0;
+  for i in 0..120{let x=822000.+i as f64*283.;let y=5_420_000.+i as f64*177.;
+   let a=v.core(x,y,0.42);let b=v.core(x+2.*WORLD,y,0.42);
+   assert!((a-b).abs()<0.0001,"wrapped cellular field must be seamless");
+   if (a-storm.core(x,y,0.42)).abs()>0.05{changed+=1;}
+   min=f32::min(min,a);max=f32::max(max,a);
+  }
+  assert!(min<0. && max>0.3 && changed>30);
+ }
+ #[test]fn ray_atmosphere_actual_surface_height_clips_fog_and_cloud(){
+  let rect=TileRect::new(14,8528,5972,1).unwrap();let camera=Camera::new(45,135).unwrap();
+  let raw=[0.13,0.24,0.08];let xy=[826000.,5430000.];let scale=mercator_scale(xy[1]);
+  let clear=RayAtmosphere::new(rect,camera,Lighting::Day,WeatherOptions::default()).unwrap();
+  assert_eq!(clear.shade([xy[0],xy[1],0.],raw),raw);
+  let fog=RayAtmosphere::new(rect,camera,Lighting::Day,WeatherOptions{weather:2,intensity:100,season:0,seed:42}).unwrap();
+  let low=fog.shade([xy[0],xy[1],0.],raw);let high=fog.shade([xy[0],xy[1],2000.*scale],raw);
+  assert!(low[0]>raw[0]+0.1);assert!((high[0]-raw[0]).abs()<1e-6);
+  let (low_t,_)=fog.fog_integral([xy[0],xy[1],0.],scale);
+  let (mid_t,_)=fog.fog_integral([xy[0],xy[1],900.*scale],scale);
+  assert!(low_t<mid_t&&mid_t<1.);
+  let cloud=RayAtmosphere::new(rect,camera,Lighting::Day,WeatherOptions{weather:1,intensity:100,season:0,seed:5}).unwrap();
+  let vol=cloud.volume.as_ref().unwrap();
+  let mut found=false;
+  for i in 0..100{let x=xy[0]+i as f64*700.;
+   let p=[x,xy[1],0.];let a=vol.march_surface(p,scale,cloud.ray,cloud.view_cos,cloud.phase,Lighting::Day,true);
+   let top=vol.march_surface([x,xy[1],4000.*scale],scale,cloud.ray,cloud.view_cos,cloud.phase,Lighting::Day,true);
+   assert_eq!(top.trans,1.);assert_eq!(top.ground,1.);assert_eq!(top.radiance,[0.;3]);
+   if a.trans<0.70{assert!(a.radiance.iter().all(|c|*c>0.));found=true;break;}
+  }
+  assert!(found);
+ }
+ #[test]fn hit_ray_cache_is_world_aligned_and_solar_direction_changes_shadow(){
+  let rect=TileRect::new(11,1066,746,1).unwrap();let sibling=TileRect::new(11,1067,746,1).unwrap().with_halo(32).unwrap();
+  let camera=Camera::new(45,135).unwrap();let opt=WeatherOptions{weather:1,intensity:90,season:0,seed:5};
+  let a=RayAtmosphere::new(rect,camera,Lighting::Day,opt).unwrap();
+  let b=RayAtmosphere::new(sibling,camera,Lighting::Day,opt).unwrap();
+  let dawn=RayAtmosphere::new(rect,camera,Lighting::Dawn,opt).unwrap();
+  let sunset=RayAtmosphere::new(rect,camera,Lighting::Sunset,opt).unwrap();
+  let mut changed=false;
+  for i in 0..15{
+   let point=[825000.+i as f64*1200.,5430000.,0.];
+   let scale=mercator_scale(point[1]);
+   let p=a.cloud_integral(point,scale);let q=b.cloud_integral(point,scale);
+   assert_eq!(p.trans,q.trans);assert_eq!(p.radiance,q.radiance);assert_eq!(p.ground,q.ground);
+   let h=400.*scale;
+   let raised=[point[0]+a.ray[0]*h,point[1]+a.ray[1]*h,h];
+   let r=a.cloud_integral(raised,mercator_scale(raised[1]));
+   assert!((r.trans-p.trans).abs()<1e-5,"same view line below cloud must have same integrated opacity");
+   let d=dawn.cloud_integral(point,scale);let e=sunset.cloud_integral(point,scale);
+   if (d.ground-e.ground).abs()>0.05{changed=true;}
+  }
+  assert!(changed,"different sun directions must give different projected optical shadows");
  }
  #[test]fn clear_identity_and_nodata_coverage(){
   let rect=TileRect::new(18,136480,95584,1).unwrap().with_halo(32).unwrap();

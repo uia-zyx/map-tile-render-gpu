@@ -32,6 +32,9 @@ impl Camera {
         let displacement=max_height_projected*(self.basis().1 + SUN[0].hypot(SUN[1])/SUN[2]);
         displacement/metres_per_pixel(z)+128.
     }
+    pub fn query_pad_px_with_light(self,z:u8,max_height_projected:f64,light:Lighting)->f64 {
+        max_height_projected*(self.basis().1+light.shadow_slope())/metres_per_pixel(z)+128.
+    }
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TileRect { pub z:u8, pub x:u32, pub y:u32, pub span:u8, pub halo:u8 }
@@ -253,10 +256,45 @@ fn project(p:Point3,z:u8,camera:Camera)->Screen{
 }
 fn edge(a:[f64;2],b:[f64;2],p:[f64;2])->f64{(b[0]-a[0])*(p[1]-a[1])-(b[1]-a[1])*(p[0]-a[0])}
 #[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
-pub enum Lighting { #[default] Day, Night }
-fn shade(t:&Triangle,light:Lighting)->[u8;3]{shade_rgb(t.color,daylight_factor(t),light)}
-fn shade_rgb(color:[u8;3],factor:f64,light:Lighting)->[u8;3]{let color=color.map(|v|(v as f64*factor).round().clamp(0.,255.)as u8);match light{Lighting::Day=>color,Lighting::Night=>[
-    (color[0] as f64*0.34).round() as u8,(color[1] as f64*0.43).round() as u8,(color[2] as f64*0.57+9.).round().min(255.) as u8]
+pub enum Lighting { #[default] Day, Night, Bright, Dawn, Sunset }
+/// Shared world-referenced solar presets. Direction points from surface toward
+/// the sun (east, north, up); RGB values are linear-light coefficients,
+/// not a post-curves tint. Legacy Day and Night retain original coefficients.
+#[derive(Clone,Copy,Debug)]
+pub struct SolarProfile {
+    pub direction:[f64;3],pub direct_rgb:[f32;3],pub ambient_rgb:[f32;3],
+    pub intensity:f32,pub water_haze:f32,
+}
+impl Lighting {
+    pub fn from_name(name:&str)->Result<Self,Error>{match name{
+        "day"=>Ok(Self::Day),"night"=>Ok(Self::Night),"bright"=>Ok(Self::Bright),
+        "dawn"=>Ok(Self::Dawn),"sunset"=>Ok(Self::Sunset),_=>Err(Error("invalid 3D solar profile"))}}
+    pub fn is_daylight(self)->bool{self!=Self::Night}
+    pub fn is_legacy(self)->bool{matches!(self,Self::Day|Self::Night)}
+    pub fn solar(self)->SolarProfile{match self{
+        Self::Day=>SolarProfile{direction:SUN,direct_rgb:[1.;3],ambient_rgb:[0.43,0.48,0.56],intensity:2.25,water_haze:0.},
+        Self::Night=>SolarProfile{direction:SUN,direct_rgb:[1.;3],ambient_rgb:[0.045,0.075,0.16],intensity:0.20,water_haze:0.},
+        Self::Bright=>SolarProfile{direction:[0.,-0.2588190451025207,0.9659258262890683],direct_rgb:[1.,0.99,0.94],ambient_rgb:[0.43,0.48,0.56],intensity:2.65,water_haze:0.},
+        Self::Dawn=>SolarProfile{direction:[0.9076733711903687,0.24321034680169396,0.3420201433256687],direct_rgb:[1.,0.67,0.40],ambient_rgb:[0.32,0.36,0.48],intensity:1.65,water_haze:0.22},
+        Self::Sunset=>SolarProfile{direction:[-0.9186500513499989,-0.2461515393860416,0.3090169943749474],direct_rgb:[1.,0.48,0.23],ambient_rgb:[0.30,0.29,0.43],intensity:1.45,water_haze:0.13},
+    }}
+    /// Maximum horizontal distance for a caster of unit projected height.
+    pub fn shadow_slope(self)->f64{let s=self.solar().direction;s[0].hypot(s[1])/s[2]}
+}
+fn surface_factor(t:&Triangle,light:Lighting)->f64{
+    if light.is_legacy(){return daylight_factor(t)}
+    let n=normal(t.vertices);let l=n[0].hypot(n[1]).hypot(n[2]);
+    let sun=light.solar().direction;
+    if l==0.{sun[2]}else{((n[0]*sun[0]+n[1]*sun[1]+n[2]*sun[2])/l).clamp(0.,1.)}
+}
+fn shade(t:&Triangle,light:Lighting)->[u8;3]{shade_rgb(t.color,surface_factor(t,light),light)}
+fn shade_rgb(color:[u8;3],factor:f64,light:Lighting)->[u8;3]{
+    if !light.is_legacy(){
+        let solar=light.solar();let (decode,encode)=color_tables();
+        return std::array::from_fn(|c|{let v=f64::from(decode[color[c]as usize])*(f64::from(solar.ambient_rgb[c])+factor*f64::from(solar.intensity*solar.direct_rgb[c])*0.47);encode[v.round().clamp(0.,65535.)as usize]})
+    }
+    let color=color.map(|v|(v as f64*factor).round().clamp(0.,255.)as u8);match light{Lighting::Day=>color,Lighting::Night=>[
+    (color[0] as f64*0.34).round() as u8,(color[1] as f64*0.43).round() as u8,(color[2] as f64*0.57+9.).round().min(255.) as u8],_=>unreachable!()
 }}
 #[derive(Debug)]
 pub struct Rendered { pub rgba:Vec<u8>,pub size:usize,pub triangles:usize,pub tested_samples:u64,pub aa_samples:u32 }
@@ -305,7 +343,7 @@ fn color_tables()->(&'static [u16;256],&'static [u8;65536]){
 }
 fn aa_work_estimate(mesh:&Mesh,rect:TileRect,camera:Camera,lighting:Lighting)->u64{
     let [ox,oy]=rect.origin();let size=rect.size() as i64;let mut total=0u64;
-    for t in mesh.triangles.iter().filter(|t|!t.shadow||lighting!=Lighting::Night){
+    for t in mesh.triangles.iter().filter(|t|!t.shadow||lighting==Lighting::Day){
         let v=t.vertices.map(|p|project(p,rect.z,camera).px);
         let count=|axis:usize,origin:i64|{
             let lo=(v.iter().map(|p|p[axis]).fold(f64::INFINITY,f64::min)-0.75).ceil() as i64;
@@ -326,7 +364,7 @@ fn render_sample(mesh:&Mesh,rect:TileRect,camera:Camera,background:[u8;3],lighti
     let (u,_,sin,_)=camera.basis();let m=metres_per_pixel(rect.z);
     if !mesh.dem_surface(){for y in 0..size{for x in 0..size{let gx=(ox+x as i64) as f64+offset[0];let gy=(oy+y as i64) as f64+offset[1];depths[y*size+x]=(u[0]*(gx*m-WORLD)+u[1]*(WORLD-gy*m))*sin;}}}
     let mut work=0u64;
-    for shadows in [false,true] {if shadows&&lighting==Lighting::Night{continue}for (index,t) in mesh.triangles.iter().enumerate().filter(|(_,t)|t.shadow==shadows){
+    for shadows in [false,true] {if shadows&&lighting!=Lighting::Day{continue}for (index,t) in mesh.triangles.iter().enumerate().filter(|(_,t)|t.shadow==shadows){
         let imagery=if mesh.uses_imagery(index){mesh.imagery()}else{None};
         let foliage=mesh.foliage_uv(index);
         let v=t.vertices.map(|p|project(p,rect.z,camera));let a=v[0].px;let b=v[1].px;let c=v[2].px;let area=edge(a,b,c);
@@ -338,7 +376,7 @@ fn render_sample(mesh:&Mesh,rect:TileRect,camera:Camera,background:[u8;3],lighti
         let minx=((a[0].min(b[0]).min(c[0])-offset[0]).ceil() as i64).max(ox);let maxx=((a[0].max(b[0]).max(c[0])-offset[0]).floor() as i64).min(ox+size as i64-1);
         let miny=((a[1].min(b[1]).min(c[1])-offset[1]).ceil() as i64).max(oy);let maxy=((a[1].max(b[1]).max(c[1])-offset[1]).floor() as i64).min(oy+size as i64-1);
         if minx>maxx||miny>maxy{continue}work=work.saturating_add(((maxx-minx+1)*(maxy-miny+1)) as u64);if work>MAX_SAMPLE_WORK{return Err(Error("3D raster work budget exceeded; zoom in"))}
-        let factor=daylight_factor(t);let color=shade_rgb(t.color,factor,lighting);
+        let factor=surface_factor(t,lighting);let color=shade_rgb(t.color,factor,lighting);
         let surface=mesh.material_surface(index).filter(|s|s.strength>0.);
         let uv_footprint=surface.map(|s|{
             let x1=b[0]-a[0];let y1=b[1]-a[1];let x2=c[0]-a[0];let y2=c[1]-a[1];let det=x1*y2-y1*x2;
