@@ -107,6 +107,8 @@ with sync_playwright() as pw:
   if not baseline:
    assert p.locator('.style-editor .block-heading').filter(has_text='Точки' if lang=='ru' else 'Points').count()==1
    assert not p.locator('.style-editor .block-heading').filter(has_text='Полигоны' if lang=='ru' else 'Polygons').count()
+   if width==1440:
+    style_control=p.locator('.style-editor [data-tool-help="paint-color"]').first;style_control.wait_for();before_color=style_control.input_value();style_control.hover();tip=p.locator('#studio-contextual-tool-help');tip.wait_for();assert 'Цвет оформления' in tip.inner_text() and style_control.input_value()==before_color;p.screenshot(path=str(out/'1440-style-tool-help.png'));p.keyboard.press('Escape');tip.wait_for(state='detached')
   if not baseline and width==1440:
    # Different geometry types show only their actual paint controls, while
    # attribute/drawing and implementation-dependent controls stay available.
