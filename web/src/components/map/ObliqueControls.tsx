@@ -1,7 +1,7 @@
 import {useEffect,useState} from 'react';
 import {useTranslation} from '../../i18n';
-export type ObliqueCamera={tilt:number;azimuth:number;lighting:'day'|'night';fallbackHeight:number;sensor:"none"|"optical"|"pan"|"pixel";gsdCm:number;blur:number;haze:number;noise:number;noiseKind:number};
-export const defaultObliqueCamera:ObliqueCamera={tilt:45,azimuth:135,lighting:'day',fallbackHeight:10,sensor:"none",gsdCm:100,blur:2,haze:8,noise:3,noiseKind:1};
+export type ObliqueCamera={tilt:number;azimuth:number;lighting:'day'|'night';fallbackHeight:number;sensor:"none"|"optical"|"pan"|"pixel";gsdCm:number;blur:number;haze:number;noise:number;noiseKind:number;lightQuality:number;ambient:number;ao:number;shadow:number;shadowSoftness:number};
+export const defaultObliqueCamera:ObliqueCamera={tilt:45,azimuth:135,lighting:'day',fallbackHeight:10,sensor:"none",gsdCm:100,blur:2,haze:8,noise:3,noiseKind:1,lightQuality:0,ambient:50,ao:60,shadow:70,shadowSoftness:2};
 export function ObliqueControls({camera,onChange,live=false}:{camera:ObliqueCamera;onChange:(c:ObliqueCamera)=>void;live?:boolean}){
  const {t}=useTranslation();const [backend,setBackend]=useState<string>('');
  useEffect(()=>{const ctrl=new AbortController();fetch('/tiles3d/capabilities',{signal:ctrl.signal}).then(r=>r.ok?r.json():null).then(v=>{if(!ctrl.signal.aborted&&typeof v?.renderer==='string')setBackend(v.renderer)}).catch(()=>{});return()=>ctrl.abort()},[]);
@@ -10,6 +10,13 @@ export function ObliqueControls({camera,onChange,live=false}:{camera:ObliqueCame
  {!live&&<label className="field">{t('Наклон 3D')}<select aria-label={t('Наклон 3D')} value={camera.tilt} onChange={e=>onChange({...camera,tilt:Number(e.target.value)})}>{[0,30,45,60].map(v=><option key={v} value={v}>{v}°</option>)}</select></label>}
  <label className="field">{t('Азимут камеры')}<select aria-label={t('Азимут камеры')} value={camera.azimuth} onChange={e=>onChange({...camera,azimuth:Number(e.target.value)})}>{[0,45,90,135,180,225,270,315].map(v=><option key={v} value={v}>{v}°</option>)}</select></label>
  <label className="field">{t('Оценка высоты, м')}<select aria-label={t('Оценка высоты, м')} value={camera.fallbackHeight} onChange={e=>onChange({...camera,fallbackHeight:Number(e.target.value)})}>{[5,10,15,20,30,50].map(v=><option key={v} value={v}>{v}</option>)}</select></label>
+ {!live&&<label className="field">{t('Качество освещения')}<select aria-label={t('Качество освещения')} value={camera.lightQuality} onChange={e=>onChange({...camera,lightQuality:Number(e.target.value)})}>{['Стандарт','Быстро','Баланс','Высокое'].map((v,i)=><option key={i} value={i}>{t(v)}</option>)}</select></label>}
+ {!live&&camera.lightQuality>0&&<>
+ <label className="field">{t('Рассеянный свет')} · {camera.ambient}%<input aria-label={t('Рассеянный свет')} type="range" min="0" max="100" step="10" value={camera.ambient} onChange={e=>onChange({...camera,ambient:Number(e.target.value)})}/></label>
+ <label className="field">Ambient occlusion · {camera.ao}%<input aria-label="Ambient occlusion" type="range" min="0" max="100" step="10" value={camera.ao} onChange={e=>onChange({...camera,ao:Number(e.target.value)})}/></label>
+ <label className="field">{t('Интенсивность теней')} · {camera.shadow}%<input aria-label={t('Интенсивность теней')} type="range" min="0" max="100" step="10" value={camera.shadow} onChange={e=>onChange({...camera,shadow:Number(e.target.value)})}/></label>
+ <label className="field">{t('Мягкость теней')} · {camera.shadowSoftness}<input aria-label={t('Мягкость теней')} type="range" min="0" max="8" value={camera.shadowSoftness} onChange={e=>onChange({...camera,shadowSoftness:Number(e.target.value)})}/></label>
+ <small>{t('Приближённый рассеянный свет, геометрическая окклюзия и тени. Без трассировки отражений.')}</small></>}
  {!live&&<label className="field">{t('Имитация съёмки')}<select aria-label={t('Имитация съёмки')} value={camera.sensor} onChange={e=>onChange({...camera,sensor:e.target.value as ObliqueCamera['sensor']})}><option value="none">{t('Обычный 3D')}</option><option value="optical">{t('Оптическая цветная')}</option><option value="pan">{t('Панхроматическая')}</option><option value="pixel">{t('Пиксель-арт')}</option></select></label>}
  {!live&&camera.sensor!=='none'&&<>
  <label className="field">{t('Размер пикселя (м/пикс.)')}<select aria-label={t('Размер пикселя (м/пикс.)')} value={camera.gsdCm} onChange={e=>onChange({...camera,gsdCm:Number(e.target.value)})}>{[10,30,70,100,143,200,500,1000].map(v=><option key={v} value={v}>{v/100} {t("м/пикс.")} · {(100/v).toFixed(2)} {t("пикс./м")}</option>)}</select></label>
