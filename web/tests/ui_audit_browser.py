@@ -80,11 +80,16 @@ with sync_playwright() as pw:
  for width,height,lang,theme in [(1440,900,'ru','dark'),(1024,700,'en','light'),(390,844,'ru','dark'),(320,640,'en','light'),(768,430,'en','dark')]:
   state=copy.deepcopy(project);calls.clear()
   c=browser.new_context(viewport={'width':width,'height':height},color_scheme=theme);c.route('**/*',route);p=c.new_page();errors=[];p.on('pageerror',lambda e:errors.append(str(e)))
-  p.goto(f'{base}/studio?project=audit&lang={lang}');p.locator('#health[data-status=ok]').wait_for(state='attached');p.locator('.selected-title h2').wait_for(state='attached');p.wait_for_timeout(250)
+  p.goto(f'{base}/studio?project=audit&lang={lang}');p.locator('#health[data-status=ok]').wait_for(state='attached',timeout=90000);p.locator('.selected-title h2').wait_for(state='attached');p.wait_for_timeout(250)
+  # Default software-WebGL mode must preserve the native Studio experience;
+  # the separate forced library case below verifies real upstream components.
+  if not baseline:assert p.locator('[data-glass-host]>canvas').count()==0
+  if width<851 and not baseline:assert p.locator('[data-glass-host]>canvas').count()==0
   print('map',width,height,lang,overflow(p),flush=True)
   p.screenshot(path=str(out/f'{width}-map.png'))
   if not baseline:
    assert max(overflow(p).values())<=1,(width,overflow(p))
+   assert p.evaluate("()=>[...document.querySelectorAll('.topbar .docs-link,.topbar .project-ai-launch')].every(b=>{const r=b.getBoundingClientRect();return [...b.querySelectorAll('span')].filter(s=>s.getClientRects().length&&getComputedStyle(s).display!=='none').every(s=>{const a=s.getBoundingClientRect();return a.left>=r.left-1&&a.right<=r.right+1})})"),'toolbar label outside its own pill'
    # A pane can be narrow even on desktop with both docks open. The output
    # switch must never obscure the camera status.
    assert p.evaluate("""()=>{const a=document.querySelector('.map-output-switch')?.getBoundingClientRect(),b=document.querySelector('.map-top .map-chip')?.getBoundingClientRect();return !a||!b||a.right<=b.left||b.right<=a.left||a.bottom<=b.top||b.bottom<=a.top}"""), 'output switch overlaps camera status'
@@ -227,15 +232,29 @@ with sync_playwright() as pw:
   # A real touch context provides non-destructive contextual help. Switching
   # help mode off restores normal one-tap operation.
   state=copy.deepcopy(project);calls.clear()
-  c=browser.new_context(viewport={'width':390,'height':844},has_touch=True,is_mobile=True,device_scale_factor=2);c.route('**/*',route);p=c.new_page();p.goto(f'{base}/studio?project=audit&lang=ru');p.locator('#health[data-status=ok]').wait_for(state='attached')
+  c=browser.new_context(viewport={'width':390,'height':844},has_touch=True,is_mobile=True,device_scale_factor=2);c.route('**/*',route);p=c.new_page();p.goto(f'{base}/studio?project=audit&lang=ru');p.locator('#health[data-status=ok]').wait_for(state='attached',timeout=90000)
   z=p.locator('#zoomLabel').inner_text();p.locator('[data-help-toggle]').tap();p.locator('[data-tool-help="zoom-in"]').tap();tooltip=p.locator('#studio-contextual-tool-help');tooltip.wait_for();assert p.locator('#zoomLabel').inner_text()==z
   rect=tooltip.bounding_box();assert rect['x']>=0 and rect['x']+rect['width']<=390 and rect['y']>=0 and rect['y']+rect['height']<=844
   p.screenshot(path=str(out/'390-touch-tool-help.png'));p.locator('[data-help-toggle]').tap();tooltip.wait_for(state='detached');p.locator('[data-tool-help="zoom-in"]').tap();p.wait_for_function("(z)=>document.querySelector('#zoomLabel').textContent!==z",arg=z);c.close()
+  # Glass is opt-out and honours accessibility preferences without losing controls.
+  for query,options in [('glass=off',{}),('',{'reduced_motion':'reduce'})]:
+   state=copy.deepcopy(project);c=browser.new_context(viewport={'width':1024,'height':700},**options);c.route('**/*',route);p=c.new_page();p.goto(f'{base}/studio?project=audit&lang=ru&{query}');p.locator('#health[data-status=ok]').wait_for(state='attached',timeout=90000);assert p.locator('[data-glass-host]>canvas').count()==0;p.locator('.workspace-nav>button').nth(1).click();p.locator('.sources-workspace').wait_for();c.close()
+  # Exercise the original full-kit SDK controls with WebGL deliberately disabled
+  # in a bounded Settings browser. This tests the library’s own real fallback
+  # rather than making an operator-interaction test depend on software shader
+  # timing. Ordinary app tests cover the automatic low-cost runtime fallback.
+  state=copy.deepcopy(project);kit_browser=pw.chromium.launch(executable_path=os.environ.get('CHROME_BINARY','/usr/bin/chromium'),args=['--no-sandbox','--disable-dev-shm-usage','--disable-webgl','--disable-webgl2']);c=kit_browser.new_context(viewport={'width':1440,'height':900},color_scheme='light');c.route('**/*',route);p=c.new_page();p.goto(f'{base}/studio?project=audit&lang=ru&workspace=settings&glass=on');p.locator('#health[data-status=ok]').wait_for(state='attached',timeout=120000);p.locator('.studio-liquid-select').wait_for(timeout=120000);p.locator('.studio-liquid-button[data-glass-host]').first.wait_for(timeout=120000)
+  assert p.locator('.studio-liquid-card[data-glass-host]').count()>0 and p.locator('.studio-liquid-select [data-glass-host]').count()>0
+  assert p.locator('.studio-liquid-button[data-glass-host]>canvas').count()>0
+  p.screenshot(path=str(out/'1440-liquid-full-kit-settings.png'));print('LIQUID_GLASS_FULL_KIT_MOUNTED',p.locator('.studio-liquid-button[data-glass-host]').count(),'GPU_RASTER_READY',p.locator('[data-glass-ready]').count(),flush=True)
+  # The real SDK select and menu open/close without modifying the project. Software
+  # WebGL may use the original kit CSS fallback while its GPU shaders compile.
+  p.locator('.studio-liquid-select [data-glass-host]').click(timeout=90000);p.get_by_role('option',name='Прямой SQL · без кеша').wait_for(timeout=90000);p.keyboard.press('Escape');p.locator('.studio-liquid-action-trigger').wait_for(timeout=90000);p.locator('.studio-liquid-action-trigger').click(timeout=90000);p.get_by_role('menuitem',name='Топография').wait_for(timeout=90000);p.keyboard.press('Escape');c.close();kit_browser.close()
   # History navigation cannot bypass the unsaved style confirmation.
-  state=copy.deepcopy(project);c=browser.new_context(viewport={'width':1440,'height':900});c.route('**/*',route);p=c.new_page();p.goto(f'{base}/studio?project=audit&lang=ru');p.locator('#health[data-status=ok]').wait_for(state='attached');p.locator('.workspace-nav>button').nth(1).click();p.locator('.sources-workspace').wait_for();p.locator('.workspace-nav>button').nth(2).click();p.locator('[data-node-id="places"] .layer-name').click();p.locator('.style-editor').wait_for()
+  state=copy.deepcopy(project);c=browser.new_context(viewport={'width':1440,'height':900});c.route('**/*',route);p=c.new_page();p.goto(f'{base}/studio?project=audit&lang=ru');p.locator('#health[data-status=ok]').wait_for(state='attached',timeout=90000);p.locator('.workspace-nav>button').nth(1).click();p.locator('.sources-workspace').wait_for();p.locator('.workspace-nav>button').nth(2).click();p.locator('[data-node-id="places"] .layer-name').click();p.locator('.style-editor').wait_for()
   p.get_by_text('Подписи объектов',exact=True).click();p.get_by_role('checkbox',name='Показывать подписи').check();p.get_by_text('Черновик',exact=True).wait_for();p.locator('.studio-project-title').get_by_text('Не сохранено',exact=True).wait_for();deny=[]
   def reject_history(dialog):deny.append(dialog.message);dialog.dismiss()
-  p.once('dialog',reject_history);p.evaluate('history.back()');p.wait_for_function("()=>!new URLSearchParams(location.search).has('workspace')");p.wait_for_timeout(300);assert deny and p.get_by_text('Черновик',exact=True).is_visible() and p.get_by_role('checkbox',name='Показывать подписи').is_checked()
+  p.once('dialog',reject_history);p.evaluate('history.back()');p.wait_for_function("()=>!new URLSearchParams(location.search).has('workspace')");p.wait_for_timeout(200);assert deny and p.get_by_text('Черновик',exact=True).is_visible() and p.get_by_role('checkbox',name='Показывать подписи').is_checked()
   p.once('dialog',lambda msg:msg.accept());p.evaluate('history.back()');p.locator('.sources-workspace').wait_for();c.close()
  browser.close()
 server.shutdown()

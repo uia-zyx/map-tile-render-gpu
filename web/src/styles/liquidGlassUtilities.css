@@ -1,0 +1,8 @@
+/* Official Tailwind utility classes used by the upstream kit. No preflight:
+   native map, form, dialog and project styles remain authoritative. */
+@layer theme, base, components, utilities;
+@import "tailwindcss/theme.css" layer(theme);
+@import "tailwindcss/utilities.css" layer(utilities);
+@source "../vendor/liquid-glass";
+@source "../components";
+@custom-variant dark (&:where([data-theme=dark], [data-theme=dark] *, [data-theme=system][data-glass-system-dark=true], [data-theme=system][data-glass-system-dark=true] *));

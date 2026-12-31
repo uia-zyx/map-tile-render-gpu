@@ -1,3 +1,4 @@
+import {StudioButton} from "../layout/StudioGlassControls";
 import {useEffect,useState} from 'react';
 import {Globe,Download} from 'lucide-react';
 import {useTranslation} from '../../i18n';
@@ -51,24 +52,24 @@ export function OnlineDataCatalog({prefix,onReady}:{prefix:string;onReady:(asset
      <p>{dataset.attribution} · <a href={dataset.source_url} target="_blank" rel="noreferrer">{msg('Страница источника','Source page')}</a> · <a href={dataset.url} target="_blank" rel="noreferrer">{msg('Файл','File')}</a></p>
      <p>{dataset.kind==='osm_pbf'?msg('Скачивание полного регионального PBF для существующего импорта PostGIS. Активные данные не изменяются автоматически.','Download the regional OSM extract for the existing PostGIS importer. Active data is not automatically replaced.'):dataset.kind==='raster_zip'?msg('Геопривязанный обзорный растр автоматически преобразуется в GeoTIFF 4096 × 2048. Это визуальная подложка, не цифровая модель высот.','Georeferenced overview automatically converted to 4096 × 2048 GeoTIFF. Visual backdrop, not an elevation model.'):msg('После проверки данные появятся в библиотеке проекта, затем их можно подключить к карте.','After verification, the dataset appears in the project library and can be added to the map.')}</p>
     </div>}
-    <button className="secondary wide" type="button" data-tool-help="online" disabled={!dataset||busy||running} onClick={()=>void start()}><Download size={16}/> {msg('Скачать в проект','Download to project')}</button>
+    <StudioButton className="secondary wide" type="button" data-tool-help="online" disabled={!dataset||busy||running} onClick={()=>void start()}><Download size={16}/> {msg('Скачать в проект','Download to project')}</StudioButton>
     {running&&<div role="status" className="small muted">
      {cancelRequested?msg('Отменяем…','Cancelling…'):job?.state==='publishing'?msg('Проверено, сохраняем…','Verified, publishing…'):job?.stage==='convert'?msg('Подготавливаем обзорный GeoTIFF…','Preparing overview GeoTIFF…'):msg('Загружаем…','Downloading…')}
      {job?.bytes!==undefined&&<> · {mib(job.bytes)}{job.total_bytes!=null&&' / '+mib(job.total_bytes)}</>}
      <progress style={{width:'100%'}} value={job?.total_bytes!=null?job.bytes:undefined} max={job?.total_bytes??undefined}/>
-     {job?.state==='running'&&<button type="button" className="secondary" disabled={cancelRequested} onClick={()=>void cancel()}>{msg('Отменить','Cancel')}</button>}
+     {job?.state==='running'&&<StudioButton type="button" className="secondary" disabled={cancelRequested} onClick={()=>void cancel()}>{msg('Отменить','Cancel')}</StudioButton>}
     </div>}
     {job?.state==='cancelled'&&<p role="status" className="small muted">{msg('Загрузка отменена, неполный файл не сохранён.','Cancelled; partial file was not saved.')}</p>}
     {job?.state==='failed'&&<p role="alert" className="notice warning">{issues[job.error_code??'']??msg('Не удалось скачать данные.','Download failed.')}</p>}
     {job?.state==='complete'&&receipt&&<div role="status" className="small">
      <p>{msg('Загрузка завершена','Download complete')} · {mib(receipt.kind==='asset'?receipt.asset.size_bytes:receipt.size_bytes)} · {job.result?.checksum_verified?msg('Контрольная сумма проверена','Checksum verified'):msg('SHA-256 рассчитан','SHA-256 calculated')}</p>
-     {receipt.kind==='asset'?<button className="secondary" type="button" onClick={()=>onReady(receipt.asset)}>{msg('Подключить файл к проекту','Select file for project')}</button>:<>
+     {receipt.kind==='asset'?<StudioButton className="secondary" type="button" onClick={()=>onReady(receipt.asset)}>{msg('Подключить файл к проекту','Select file for project')}</StudioButton>:<>
       <p>{msg('PBF сохранён относительно папки проектов сервера. Для импорта укажите путь к этому файлу в OSM_PBF и сумму в OSM_SHA256 (см. examples/README.md), затем запустите явный региональный импорт.','PBF saved relative to the project root on the server. Set OSM_PBF to this file and OSM_SHA256 to the checksum (see examples/README.md), then run the explicit regional import.')}</p>
       <code style={{overflowWrap:'anywhere'}}>{receipt.path}</code>
      </>}
      <details><summary>{msg('SHA-256 источника','Source SHA-256')}</summary><code style={{overflowWrap:'anywhere'}}>{job.result?.sha256}</code></details>
     </div>}
-    {error&&<p role="alert" className="notice warning">{error}{running&&<button type="button" className="secondary" onClick={()=>void refresh()}>{msg('Обновить статус','Refresh status')}</button>}</p>}
+    {error&&<p role="alert" className="notice warning">{error}{running&&<StudioButton type="button" className="secondary" onClick={()=>void refresh()}>{msg('Обновить статус','Refresh status')}</StudioButton>}</p>}
     {staged.length>0&&<details><summary>{msg('Ранее скачанные PBF','Previously downloaded PBF')} · {staged.length}</summary>{staged.filter(v=>receipt?.kind!=='osm_pbf'||receipt.path!==v.path).map(v=><div key={v.path} className="small muted"><p>{items.find(d=>d.id===v.dataset_id)?.[ru?'title_ru':'title_en']??v.dataset_id} · {mib(v.size_bytes)}</p><code style={{overflowWrap:'anywhere'}}>{v.path}</code><details><summary>OSM_SHA256</summary><code style={{overflowWrap:'anywhere'}}>{v.sha256}</code></details></div>)}<p className="small muted">{msg('Контрольная сумма из имени файла будет перепроверена импортером.','The importer rechecks the checksum from the file name.')}</p></details>}
     <p className="small muted">{msg('PDF: обычный документ не является геоданными. Геопривязанный GeoPDF сперва преобразуйте в GeoTIFF.','Ordinary PDF is not geodata. Convert georeferenced GeoPDF to GeoTIFF first.')}</p>
    </div>

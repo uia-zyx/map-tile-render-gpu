@@ -1,3 +1,4 @@
+import {StudioButton} from "../layout/StudioGlassControls";
 import {Database} from 'lucide-react';
 import type {Health} from '../../domain/types';
 import {useTranslation} from '../../i18n';
@@ -21,7 +22,7 @@ export function TegolaCachePanel({previewActive,prefix,health,dirty,currentRevis
  {prefix&&<>
   <label className="field">{t('Максимальный уровень исходного PBF')}<select value={p.cap} disabled={!!p.phase} onChange={e=>p.setCap(Number(e.target.value))}><option value={14}>14</option><option value={18}>18</option><option value={22}>22</option></select></label>
   {blocked&&<small className="muted">{blocked}</small>}
-  {actionNeeded&&!p.phase&&<button type="button" data-tool-help="tegola" className="primary" disabled={activate?!p.canActivate:!p.canPrepare} onClick={()=>void (activate?p.activate():p.prepare())}>{t(activate?p.requiresConfirmation?'Подтвердить точность и активировать PNG':p.plan?.partial_preview_ready?'Показать исправные слои':p.plan?.maplibre_style_compatible?'Активировать Tegola':'Активировать Tegola для PNG':previewActive?'Повторить проверку':'Подготовить кеш Tegola')}</button>}
+  {actionNeeded&&!p.phase&&<StudioButton type="button" data-tool-help="tegola" className="primary" disabled={activate?!p.canActivate:!p.canPrepare} onClick={()=>void (activate?p.activate():p.prepare())}>{t(activate?p.requiresConfirmation?'Подтвердить точность и активировать PNG':p.plan?.partial_preview_ready?'Показать исправные слои':p.plan?.maplibre_style_compatible?'Активировать Tegola':'Активировать Tegola для PNG':previewActive?'Повторить проверку':'Подготовить кеш Tegola')}</StudioButton>}
   <TegolaPlanDetails preparation={p} titles={titles} active={sameCap&&!previewActive}/>
   <details className="data-disclosure">
    <summary>{t('Совместимость и детали кеша')}</summary>
@@ -29,7 +30,7 @@ export function TegolaCachePanel({previewActive,prefix,health,dirty,currentRevis
    <small>{t('PBF квантует геометрию. Выше выбранного уровня MapLibre увеличивает исходный тайл, не добавляя деталей.')}</small>
    {health&&health.style_features?.vector_mvt===false&&<small>{t('Выдача PBF отключена оператором: MAP_MVT_ENABLE=1.')}</small>}
    <small>{t('Растровые файлы и готовые PNG остаются производными данными, а не вторым векторным кешем.')}</small>
-   <button type="button" className="secondary" disabled={!p.canPlan} onClick={()=>void p.check()}>{t('Проверить совместимость')}</button>
+   <StudioButton type="button" className="secondary" disabled={!p.canPlan} onClick={()=>void p.check()}>{t('Проверить совместимость')}</StudioButton>
   </details>
  </>}
  {prefix&&health?.public_viewer!==true&&<DiskCachePanel prefix={prefix} cache={health?.disk_tile_cache} onChanged={onChanged}/>}

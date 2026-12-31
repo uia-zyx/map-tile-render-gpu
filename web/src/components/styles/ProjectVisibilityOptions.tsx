@@ -1,3 +1,4 @@
+import {StudioTabs} from "../layout/StudioGlassControls";
 import {useState} from 'react';
 import {useTranslation} from '../../i18n';
 import {scaleRangeLabel,validScaleRange} from '../../domain';
@@ -26,10 +27,10 @@ export function ProjectVisibilityOptions(p:Props){
  const scaleEffective=p.effectiveScale.min_scale_denominator!==p.scaleRange.min_scale_denominator||p.effectiveScale.max_scale_denominator!==p.scaleRange.max_scale_denominator;
  const legacy=mode==='legacy';
  return <section className="inspector-section node-visibility" aria-label={t("Видимость")}>
-  <div className="visibility-heading"><div className="section-title">{t("Видимость")}</div><select data-tool-help="zoom-range" aria-label={t("Единица видимости")} value={mode} disabled={p.disabled} onChange={e=>selectMode(e.target.value as VisibilityUnit)}>
+  <div className="visibility-heading"><div className="section-title">{t("Видимость")}</div>{legacy||p.disabled?<select data-tool-help="zoom-range" aria-label={t("Единица видимости")} value={mode} disabled={p.disabled} onChange={e=>selectMode(e.target.value as VisibilityUnit)}>
    {legacy&&<option value="legacy" disabled>{t("Сохранённые два ограничения")}</option>}
    <option value="zoom">{t("Приближение (z)")}</option><option value="scale">{t("Масштаб (1:N)")}</option>
-  </select></div>
+  </select>:<StudioTabs label={t("Единица видимости")} value={mode as "zoom"|"scale"} options={[{value:"zoom",label:t("Приближение (z)")},{value:"scale",label:t("Масштаб (1:N)")}]} onChange={selectMode}/>}</div>
   {legacy?<div className="visibility-legacy" role="status"><strong>{rangeText(p.zoomRange)} · {scaleRangeLabel(p.scaleRange)}</strong><small className="muted">{t("Действуют оба ограничения. Выберите единицу, чтобы оставить одно.")}</small></div>:mode==='zoom'?<>
    <div className="node-zoom-controls"><label className="field">{t("От z")}<select data-tool-help="zoom-range" aria-label={t("Минимальное приближение")} value={min} disabled={p.disabled} onChange={e=>p.onChange({min_zoom:Number(e.target.value)})}>{choices(lo,Math.min(hi,max)).map(z=><option key={z} value={z}>z{z}</option>)}</select></label><span aria-hidden="true">–</span><label className="field">{t("До z")}<select data-tool-help="zoom-range" aria-label={t("Максимальное приближение")} value={max} disabled={p.disabled} onChange={e=>p.onChange({max_zoom:Number(e.target.value)})}>{choices(Math.max(lo,min),hi).map(z=><option key={z} value={z}>z{z}</option>)}</select></label></div>
    <div className="zoom-range-track visibility-range-track" aria-hidden="true"><i style={{left:track.start+'%',width:track.width+'%'}}/><b className={!track.visible?'outside':''} style={{left:track.marker+'%'}}/></div>
