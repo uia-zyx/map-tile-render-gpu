@@ -119,7 +119,9 @@ jobs:
             for profile in cpu gpu-nvidia gpu-drm gpu-wslg gpu-cuda; do
               docker compose -f compose.yml -f import/storage/renderer.override.yml --profile "$profile" config --quiet
             done
-            "${importer[@]}" run --rm -T --no-build "$mode-importer"
+            docker image inspect "$MAP_STORAGE_IMPORTER_IMAGE" >/dev/null
+            if [ "$mode" = clickhouse ]; then "${importer[@]}" up -d --wait clickhouse; fi
+            "${importer[@]}" run --rm -T --pull never "$mode-importer"
             rev=$(cat "$MAP_GENERATIONS_HOST_DIR/active")
             [[ "$rev" =~ ^[0-9a-f]{16}$ ]]
             python3 "$helper" manifest "$MAP_GENERATIONS_HOST_DIR" "$mode" "$OSM_SHA256"
