@@ -113,6 +113,18 @@ fn clip_triangle(subject:[[f64;2];3],face:[Point3;3])->Vec<[f64;2]>{
 #[cfg(test)]
 mod tests{
  use super::*;
+ #[test]fn horizontal_roof_and_measured_foundation(){
+  let g=TerrainGrid::from_meters([0.,0.],10.,2,2,vec![Some(0.),Some(4.),Some(0.),Some(4.)],0.).unwrap();
+  let mut m=Mesh::default();let ring=vec![[1.,1.],[9.,1.],[9.,9.],[1.,9.]];
+  m.prism(&[ring[0],ring[1],ring[2],ring[0],ring[2],ring[3]],&[ring],3.,[100;3],2).unwrap();
+  assert!(g.ground_building(&mut m,0,[5.,5.]).unwrap());
+  let roof=m.triangles()[0].vertices;
+  let max_ground=g.sample(9.,9.).unwrap();
+  assert!(roof.iter().all(|p|(p[2]-(max_ground+3.)).abs()<1e-7));
+  for t in m.triangles(){assert!(!t.shadow);for p in t.vertices{
+    let base=g.sample(p[0],p[1]).unwrap();assert!((p[2]-base).abs()<1e-7||(p[2]-(max_ground+3.)).abs()<1e-7);
+  }}
+ }
  #[test]fn no_data_and_exact_facets(){
   let g=TerrainGrid::from_meters([0.,0.],10.,3,2,vec![Some(-5.),Some(0.),None,Some(0.),Some(10.),None],0.).unwrap();
   assert_eq!(g.face_count(),2);assert!(g.sample(15.,5.).is_none());assert!((g.sample(5.,5.).unwrap()-2.5).abs()<1e-8);

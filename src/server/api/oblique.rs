@@ -115,7 +115,8 @@ pub(super) async fn tile(State(app):State<Shared>,AxPath((z,x,y)):AxPath<(u8,u32
  let bbox=view.lonlat_bounds(pad);
  let mut scenes=Vec::new();let mut flat_clipped=0usize;
  let memo=source_cache::FailureMemo::default();
- for (rank,&idx) in ids.iter().enumerate(){
+ let has_measured_coverage=terrain_grid.as_ref().is_none_or(|g|g.has_faces());
+ for (rank,&idx) in ids.iter().enumerate().filter(|_|has_measured_coverage){
   let layer=&app.layers[idx];let mut style=layer.cfg.style.clone();
   let mut hint=building_hint(&layer.cfg.id);
   let scene=if let Some(scene)=layer.scene.clone(){scene}else if layer.dsn.is_some(){
