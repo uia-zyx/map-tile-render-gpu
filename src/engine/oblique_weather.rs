@@ -53,33 +53,33 @@ impl Octave{
 // One shared field is integrated along the camera and sun rays. Density
 // varies continuously in XYZ, including vertical gaps and cloud tops.
 #[derive(Clone,Copy)]struct CloudVolume{
- octaves:[Octave;5],weight:f32,base:f64,top:f64,threshold:f32,extinction:f32,
+ octaves:[Octave;7],weight:f32,base:f64,top:f64,threshold:f32,extinction:f32,
 }
 impl CloudVolume{
  fn new(mpp:f64,opt:WeatherOptions)->Self{
   let amount=opt.intensity as f32/100.;
   let rainy=matches!(opt.weather,3|4);
   let (base,top)=if rainy{(650.,2500.)}else{(950.,3100.)};
-  let scales=[(320_000.,1900.,0.20),(56_000.,1450.,0.29),(11_000.,850.,0.25),(2400.,510.,0.17),(420.,240.,0.09)];
+  let scales=[(180_000.,9000.,0.17),(38_000.,4200.,0.20),(8500.,1300.,0.28),(2800.,650.,0.20),(850.,310.,0.10),(210.,130.,0.05),(1_500_000.,8000.,(mpp/30_000.-1.).clamp(0.,1.)as f32*0.9)];
   let octaves=std::array::from_fn(|i|{
     let (s,v,w)=scales[i];let fade=((s/(mpp*1.6)-1.0)*0.55).clamp(0.,1.)as f32;
     Octave::new(s,v,w*fade,opt.seed.wrapping_add(i as u32*971))
   });
   let weight=octaves.iter().map(|o|o.weight).sum();
-  let threshold=if rainy{0.56-amount*0.24}else{0.72-amount*0.28};
+  let threshold=if rainy{0.56-amount*0.24}else{0.78-amount*0.29};
   // Extinction per physical metre; density controls actual optical depth.
-  let extinction=if rainy{0.0025}else{0.0019};
+  let extinction=if rainy{0.0025}else{0.0038};
   Self{octaves,weight,base,top,threshold,extinction:extinction*amount}
  }
  fn density(&self,x:f64,y:f64,z:f64)->f32{
   if z<=self.base||z>=self.top||self.extinction==0.{return 0.}
   let h=((z-self.base)/(self.top-self.base))as f32;
   // Condensation envelope: thin wisps at cloud base/top, denser interior.
-  let vertical=smooth(h/0.18)*smooth((1.-h)/0.28);
+  let vertical=smooth(h/0.18)*smooth((1.-h)/0.20);
   let shape=if self.weight<1e-6{0.5}else{
     self.octaves.iter().filter(|o|o.weight>0.).map(|o|o.sample(x,y,z)*o.weight).sum::<f32>()/self.weight
   };
-  vertical*smooth((shape-self.threshold)/0.17)
+  vertical*smooth((shape-self.threshold)/0.085)
  }
  /// Optical transmission from a point toward the top of the same slab.
  /// Sun path uses physical metres and local Mercator horizontal scale.
@@ -106,8 +106,8 @@ impl CloudVolume{
   let anisotropy=0.28f64;
   let phase=((1.-anisotropy*anisotropy)/(1.+anisotropy*anisotropy-2.*anisotropy*cosine).powf(1.5))as f32;
   let day=light==Lighting::Day;
-  let ambient=if day{[0.29,0.34,0.42]}else{[0.012,0.022,0.042]};
-  let direct=if day{[0.88,0.84,0.76]}else{[0.075,0.095,0.15]};
+  let ambient=if day{[0.18,0.22,0.30]}else{[0.012,0.022,0.042]};
+  let direct=if day{[1.46,1.42,1.32]}else{[0.075,0.095,0.15]};
   let mut trans=1.;let mut radiance=[0.;3];let steps=12;
   let dz=(self.top-self.base)/steps as f64;
   let step_length=(dz/tilt.cos())as f32;
@@ -151,9 +151,8 @@ fn blend(a:Atmospheric,b:Atmospheric,t:f32)->Atmospheric{Atmospheric{
 /// Fixed world footprint at detailed zooms, coarser globally aligned grid
 /// at small scale. No per-request size/halo decisions can change sample phase.
 fn cloud_stride(mpp:f64)->usize{
- // Regional views use the larger lattice to cap expensive optical-depth
- // integration; sub-pixel cloud octaves fade against that actual footprint.
- let minimum=if (9.0..=10_000.).contains(&mpp){16}else{8};
+ // Keep a bounded coarse grid; regional optical gradients can refine once.
+ let minimum=8;
  ((64./mpp).ceil()as usize).max(minimum).next_power_of_two().clamp(8,512)
 }
 fn precipitation(x:f64,y:f64,mpp:f64,opt:WeatherOptions)->f32{
@@ -179,12 +178,37 @@ pub fn apply(rect:TileRect,camera:Camera,light:Lighting,opt:WeatherOptions,rgba:
  let gx=((ox+n as i64-1-anchor_x)/stride+2)as usize;let gy=((oy+n as i64-1-anchor_y)/stride+2)as usize;
  let world=|x:i64,y:i64|[((x as f64+0.5)*mpp)-WORLD,WORLD-(y as f64+0.5)*mpp];
  let active=opt.weather!=0&&opt.intensity!=0;
- let volume=if active&&matches!(opt.weather,1|3|4){Some(CloudVolume::new(mpp*stride as f64,opt))}else{None};
+ let refine=active&&matches!(opt.weather,1|3|4)&&(20.0..=5000.).contains(&mpp);
+ let volume=if active&&matches!(opt.weather,1|3|4){Some(CloudVolume::new(mpp*stride as f64/if refine{2.}else{1.},opt))}else{None};
  let mut fields=Vec::with_capacity(gx*gy);
  for y in 0..gy{for x in 0..gx{
   let [wx,wy]=world(anchor_x+x as i64*stride,anchor_y+y as i64*stride);
   fields.push(if active{atmosphere(wx,wy,volume.as_ref(),camera,light,opt)}else{Atmospheric::default()});
  }}
+ // Globally anchored half-cell samples, evaluated only on actual optical
+ // gradients. Edge decisions depend on their shared endpoints, not request
+ // bounds, so adjacent metatiles and arbitrary halos remain exact.
+ let (fields,gx,stride)=if refine{
+  let fine=stride/2;let nx=gx*2-1;let ny=gy*2-1;
+  let mut refined=Vec::with_capacity(nx*ny);
+  for y in 0..ny{for x in 0..nx{
+   let ix=x/2;let iy=y/2;let fx=(x%2)as f32*0.5;let fy=(y%2)as f32*0.5;
+   if x%2==0&&y%2==0{refined.push(fields[iy*gx+ix]);continue}
+   let a=fields[iy*gx+ix];let b=fields[iy*gx+(ix+1).min(gx-1)];
+   let c=fields[(iy+1).min(gy-1)*gx+ix];let d=fields[(iy+1).min(gy-1)*gx+(ix+1).min(gx-1)];
+   let interpolated=blend(blend(a,b,fx),blend(c,d,fx),fy);
+   let contrast=|u:Atmospheric,v:Atmospheric| (u.trans-v.trans).abs().max((u.ground-v.ground).abs()).max((u.radiance[1]-v.radiance[1]).abs());
+   let variation=match(x%2,y%2){(1,0)=>contrast(a,b),(0,1)=>contrast(a,c),_=>0.};
+   // Always test cell interiors: faint/small clouds may be missed by all four
+   // corner rays. Edge decisions and interpolants are shared by both cells.
+   let detail=(x%2==1&&y%2==1)||variation>0.075;
+   refined.push(if detail{
+    let [wx,wy]=world(anchor_x+x as i64*fine,anchor_y+y as i64*fine);
+    atmosphere(wx,wy,volume.as_ref(),camera,light,opt)
+   }else{interpolated});
+  }}
+  (refined,nx,fine)
+ }else{(fields,gx,stride)};
  let decode:[f32;256]=std::array::from_fn(|i|{let v=i as f32/255.;if v<=0.04045{v/12.92}else{((v+0.055)/1.055).powf(2.4)}});
  let encode:[u8;4097]=std::array::from_fn(|i|{let v=i as f32/4096.;let s=if v<=0.0031308{12.92*v}else{1.055*v.powf(1./2.4)-0.055};(s*255.).round() as u8});
  let day=if light==Lighting::Day{1.}else{0.15};
@@ -253,5 +277,11 @@ pub fn apply(rect:TileRect,camera:Camera,light:Lighting,opt:WeatherOptions,rgba:
  #[test]fn modes_and_seed_affect_real_samples(){let rect=TileRect::new(17,65000,65000,1).unwrap();let orig=rendered(rect,WeatherOptions::default());let mut different=vec![];for weather in 1..=4{different.push(rendered(rect,WeatherOptions{weather,intensity:85,season:0,seed:5}))}for i in 0..different.len(){assert_ne!(orig,different[i]);for j in 0..i{assert_ne!(different[i],different[j]);}}assert_ne!(different[0],rendered(rect,WeatherOptions{weather:1,intensity:85,season:0,seed:55}));}
  #[test]fn independently_rendered_siblings_equal_metatile(){let z=18;let opt=WeatherOptions{weather:3,intensity:100,season:2,seed:99};let big=rendered(TileRect::new(z,120000,120000,2).unwrap(),opt);
  for dy in 0..2{for dx in 0..2{let small=rendered(TileRect::new(z,120000+dx,120000+dy,1).unwrap(),opt);for y in 0..256{let start=((dy as usize*256+y)*512+dx as usize*256)*4;assert_eq!(&big[start..start+1024],&small[y*1024..(y+1)*1024])}}}}
+ #[test]fn regional_refinement_halo_seam_exact(){
+  let z=10;let opt=WeatherOptions{weather:1,intensity:90,season:0,seed:5};
+  let big=rendered(TileRect::new(z,532,358,2).unwrap().with_halo(32).unwrap(),opt);
+  let small=rendered(TileRect::new(z,533,359,1).unwrap().with_halo(64).unwrap(),opt);
+  for y in 0..256{let start=((y+288)*576+288)*4;let c=((y+64)*384+64)*4;assert_eq!(&big[start..start+1024],&small[c..c+1024]);}
+ }
  #[test]fn low_zoom_cloud_field_is_nonuniform(){let r=TileRect::new(3,3,3,1).unwrap();let v=rendered(r,WeatherOptions{weather:1,intensity:100,season:0,seed:3});assert!(v.chunks_exact(4).any(|p|p!=&v[..4]));}
 }

@@ -28,8 +28,14 @@ byte-identical to input. The weather pass still runs after geometry
 lighting and before the optional synthetic sensor response.
 
 Cloud costs are bounded by globally anchored 8–512 pixel sample lattice,
-16-pixel minimum for regional z5–14 views, horizontal octave fading against
-the real lattice footprint, bounded view/sun steps, early extinction exit.
+8-pixel coarse minimum with one optional 4-pixel regional subdivision
+(at 20–5000 projected m/pixel). Each coarse cell tests its center, while
+shared edge midpoints are raymarched only for opacity, shadow or radiance
+gradients above a fixed threshold. Horizontal octave fading follows the
+actual lattice footprint; view/sun steps remain bounded with early extinction
+exit. The seven-octave density combines large weather systems, cloud fields,
+rounded smaller lobes and eroded edges. Tighter extinction transitions and
+stronger sun/ambient contrast distinguish bright sides from shadowed cores.
 The lattice anchors to absolute tile pixel indices even with halo not a
 multiple of stride, so crops and independently rendered sibling tiles match
 for identical input, scale, camera, seed and weather.
@@ -41,12 +47,17 @@ cargo run --example oblique_cloud_volume_demo -- proof [clear-Monaco-512.png] [c
 The broad demo base is synthetic, and optional actual clear Monaco 512²
 server PNG is independently replayed through this **native production weather
 function**, not a new complete server render. On the shared CPU machine
-the optimized 1024² test showed illustrative medians around 108 ms z5,
+the initial V13 optimized 1024² test showed illustrative medians around 108 ms z5,
 147 ms z8, 244 ms z10, 758 ms z12, 182 ms z16, 140 ms z18, 144 ms z20
 (no physical GPU throughput claim; shared-machine timing varied). Final native
-32 tests include true altitude variation and same-field sun integral,
+33 tests include true altitude variation and same-field sun integral,
 clear identity, no-data/partial-alpha preservation, ordinary and
-non-stride halo seam equality.
+non-stride halo seam equality and independent refined regional halos.
+The refined version costs more at regional scales (roughly 1–2 seconds on
+1024² synthetic z10 with concurrent cloud work; roughly 0.16–0.59 seconds
+on 256² native regional replay). It remains stylized and bandwidth-limited,
+not photorealistic meteorology. Detailed z18 512² replay was about 50 ms.
+Measure on deployment hardware before choosing a service latency budget.
 
 Roll the derived 3D weather cache lineage/version when integrating, so old
 2D layered weather images cannot be reused as volumetric cloud results.
