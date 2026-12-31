@@ -52,3 +52,31 @@ timings (GPU render and readback, not PNG encoding, geometry acquisition or SQL)
 checks the actual shader affects selected water pixels, and reports
 independently rendered child-vs-metatile pixel differences. This is an
 experimental visual backend, not a performance claim for untested physical GPUs.
+
+## Server route and layer editor
+
+Set `MAP_OBLIQUE_BACKEND=wgpu` on a server or in the root/example Compose
+environment; restart the renderer. `cpu` (default during the experiment)
+retains the independent CPU reference. `auto` tries a physical graphics GPU,
+then falls back to CPU reference if the global strict hardware policy is off.
+Explicit WGPU requests fail with 503 if no eligible adapter initializes;
+there is no mislabeled CPU PNG. `/tiles3d/capabilities` reports the actual
+backend, adapter, hardware flag and PBR support, and every tile returns
+`X-Map-3D-Backend` and `X-Map-3D-Cache`. Per-layer `scene3d.material`
+properties are editable in the 3D inspector and saved with the project.
+The CPU reference ignores GPU material properties; the GPU applies them to
+world-space meshes. Displacement is rejected in saved layers until a
+tessellated DEM source is wired, but native mesh API supports it directly.
+Final PNG cache identity includes backend adapter, renderer version and
+serialized saved styles, in addition to camera, light, tile and source stamp.
+
+## Verified software Vulkan sample
+
+SwiftShader CPU device, Vulkan, synthetic 12,106-triangle 1024² scene.
+Five render+readback samples each: day p50 3.12 s, night 3.79 s, overhead
+2.80 s (software and concurrent build; not physical GPU throughput). Changing
+only the water material altered 226,304 pixels. Independently rendered
+256px children compared to a single 1024px metatile differed at 67 of
+1,048,576 pixels (0.0064%, max single-channel delta 84; rasterization edge
+differences remain). Same-metatile server crops share one render; adjacent
+independently rendered metatiles are not guaranteed byte-identical.

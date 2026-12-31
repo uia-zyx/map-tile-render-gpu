@@ -81,6 +81,7 @@ fn operation(path: Option<&str>, method: &Method) -> &'static str {
     let first = p.split('/').next().unwrap_or("");
     match first {
         "tiles" => "tile",
+        "tiles3d" => "tile_3d",
         "composite" if method == &Method::POST => "composite_preview",
         "composite" => "composite",
         "metatiles" => "metatile",
@@ -139,9 +140,9 @@ pub async fn request(req: Request, next: Next) -> Response {
     let mut res = REQUEST_ID.scope(id, next.run(req)).await;
     let status = res.status();
     let partial = res.headers().get("x-map-partial").and_then(|v|v.to_str().ok())==Some("true");
-    let cache = match res.headers().get("x-map-cache").and_then(|h|h.to_str().ok()) {
-        Some("HIT") => "hit",
-        Some("MISS") => "miss",
+    let cache = match res.headers().get("x-map-cache").or_else(||res.headers().get("x-map-3d-cache")).and_then(|h|h.to_str().ok()) {
+        Some("HIT"|"hit") => "hit",
+        Some("MISS"|"rendered") => "miss",
         _ => "not_reported",
     };
     let elapsed = lifetime.start.elapsed();

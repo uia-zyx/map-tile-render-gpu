@@ -2,24 +2,63 @@
 //! cache lineage and admission are reused; the actual painter never calls the
 //! legacy 2D renderer. A project can switch modes without changing its map.
 use super::*;
-use map_tile_render_gpu::engine::{oblique_raster as r,oblique_scene::{Role,SceneStats}};
+use map_tile_render_gpu::engine::{oblique_raster as r,oblique_scene::{Role,SceneStats},oblique_pbr::{GpuPbrRenderer,MaterialKind,MaterialPalette,PbrMaterial}};
 use std::time::{Duration,Instant};
 #[derive(Deserialize)]
 #[serde(default,deny_unknown_fields)]
 pub(super) struct Params { tilt:u8,azimuth:u16,lighting:String,fallback_height:u16,layers:Option<String> }
 impl Default for Params{fn default()->Self {Self{tilt:45,azimuth:135,lighting:"day".into(),fallback_height:10,layers:None}}}
 static COLD:std::sync::OnceLock<tokio::sync::Mutex<()>>=std::sync::OnceLock::new();
-const VERSION:u8=1;
+const VERSION:u8=2;
+#[derive(Clone)]
+enum Backend{Cpu,Gpu{device:Arc<std::sync::Mutex<GpuPbrRenderer>>,identity:wgpu::AdapterInfo}}
+impl Backend{
+ fn label(&self)->&'static str{match self{
+  Self::Cpu=>"cpu-reference",Self::Gpu{identity,..}=>match (identity.backend,map_tile_render_gpu::gpu::is_hardware(identity)){
+   (wgpu::Backend::Vulkan,true)=>"wgpu-vulkan-hardware",(wgpu::Backend::Vulkan,false)=>"wgpu-vulkan-software",
+   (wgpu::Backend::Gl,true)=>"wgpu-gl-hardware",(wgpu::Backend::Gl,false)=>"wgpu-gl-software",
+   (_,true)=>"wgpu-hardware",(_,false)=>"wgpu-software"
+  }
+ }}
+ fn material_identity(&self,app:&App,ids:&[usize])->anyhow::Result<[u8;32]>{
+  use sha2::{Digest,Sha256};let mut h=Sha256::new();h.update(b"3d-engine-material-v2");h.update(self.label().as_bytes());
+  if let Self::Gpu{identity,..}=self{h.update(format!("{identity:?}").as_bytes());}
+  // Scope also includes the saved project revision; explicit material/style
+  // lineage ensures no accidental CPU/GPU or material cache aliases.
+  for i in ids{let cfg=&app.layers[*i].cfg;h.update((*i as u64).to_le_bytes());h.update(serde_json::to_vec(&cfg.style)?);}
+  Ok(h.finalize().into())
+ }
+}
+static BACKEND:tokio::sync::OnceCell<Backend>=tokio::sync::OnceCell::const_new();
+async fn backend()->ApiResult<Backend>{
+ BACKEND.get_or_try_init(||async{
+   let mode=std::env::var("MAP_OBLIQUE_BACKEND").unwrap_or_else(|_|"cpu".into());
+   if mode=="cpu"{return Ok(Backend::Cpu)}
+   if !matches!(mode.as_str(),"auto"|"wgpu"){return Err(anyhow::anyhow!("MAP_OBLIQUE_BACKEND must be cpu, auto or wgpu"))}
+   let strict=map_tile_render_gpu::gpu::hardware_required()?;
+   match GpuPbrRenderer::new(mode=="auto").await{
+    Ok(renderer)=>{let identity=renderer.adapter.clone();Ok(Backend::Gpu{device:Arc::new(std::sync::Mutex::new(renderer)),identity})},
+    Err(_) if mode=="auto"&&!strict=>{tracing::info!(target:"map_tile_render_gpu::oblique","no physical 3D graphics adapter; explicit CPU reference fallback");Ok(Backend::Cpu)},
+    Err(e)=>Err(e)
+   }
+ }).await.cloned().map_err(|_e|{tracing::warn!(target:"map_tile_render_gpu::oblique","3D GPU initialization failed");ApiError(StatusCode::SERVICE_UNAVAILABLE,"requested 3D backend unavailable".into())})
+}
+
 fn disabled()->ApiError{ApiError(StatusCode::FORBIDDEN,"Experimental 3D rendering is disabled in public viewer".into())}
 fn work_limit(e:impl ToString)->ApiError{ApiError(StatusCode::UNPROCESSABLE_ENTITY,e.to_string())}
-fn reply(bytes:Arc<Vec<u8>>,hit:bool,elapsed:Duration)->Response{
+fn reply(bytes:Arc<Vec<u8>>,hit:bool,elapsed:Duration,backend:&Backend)->Response{
  let mut response=( [(header::CONTENT_TYPE,"image/png"),(header::CACHE_CONTROL,"no-store")],(*bytes).clone()).into_response();
  response.headers_mut().insert("x-map-3d-cache",if hit{"hit"}else{"rendered"}.parse().unwrap());
- response.headers_mut().insert("x-map-3d-backend","cpu-reference".parse().unwrap());
+ response.headers_mut().insert("x-map-3d-backend",backend.label().parse().unwrap());
  if let Ok(t)=format!("oblique;dur={:.3}",elapsed.as_secs_f64()*1000.).parse(){response.headers_mut().insert("server-timing",t);}
  response
 }
-pub(super) async fn capabilities()->Json<serde_json::Value>{Json(serde_json::json!({"enabled":!request_guard::public_viewer_enabled(),"experimental":true,"renderer":"cpu-reference","projection":"ground_registered_orthographic","maxzoom":22,"tilt":[0,30,45,60],"azimuth":[0,45,90,135,180,225,270,315],"lighting":["day","night"],"tile_size":256,"height_fallback":"explicit_estimate","terrain_source":"not_yet_wired","obj_upload":false,"version":VERSION}))}
+pub(super) async fn capabilities()->ApiResult<Json<serde_json::Value>>{
+ let enabled=!request_guard::public_viewer_enabled();
+ let selected=if enabled{Some(backend().await?)}else{None};
+ let adapter=match &selected{Some(Backend::Gpu{identity,..})=>Some(serde_json::json!({"backend":format!("{:?}",identity.backend),"name":identity.name,"vendor":identity.vendor,"device_type":format!("{:?}",identity.device_type),"hardware":map_tile_render_gpu::gpu::is_hardware(identity)})),_=>None};
+ Ok(Json(serde_json::json!({"enabled":enabled,"experimental":true,"renderer":selected.as_ref().map(Backend::label).unwrap_or("disabled"),"adapter":adapter,"pbr":matches!(&selected,Some(Backend::Gpu{..})),"projection":"ground_registered_orthographic","maxzoom":22,"tilt":[0,30,45,60],"azimuth":[0,45,90,135,180,225,270,315],"lighting":["day","night"],"tile_size":256,"height_fallback":"explicit_estimate","terrain_source":"not_yet_wired","obj_upload":false,"version":VERSION})))
+}
 fn layer_ids(app:&App,p:&Params,z:u8)->ApiResult<Vec<usize>>{
  let mut ids=Vec::new();
  if let Some(raw)=p.layers.as_ref(){
@@ -34,8 +73,8 @@ fn layer_ids(app:&App,p:&Params,z:u8)->ApiResult<Vec<usize>>{
   &&!matches!(c.kind,Kind::Raster|Kind::Hillshade)&&c.vector_mbtiles.is_none()&&c.style.scene3d.as_ref().is_none_or(|s|s.role!=Role::Omit)});
  Ok(ids)
 }
-fn key(tile:Tile,ids:&[usize],camera:r::Camera,night:bool,fallback:u16,stamp:Option<[u8;32]>)->tile_cache::Key{
- tile_cache::Key::Oblique{version:VERSION,tile,layers:ids.to_vec(),tilt:camera.tilt,azimuth:camera.azimuth,night,fallback,source_stamp:stamp}
+fn key(tile:Tile,ids:&[usize],camera:r::Camera,night:bool,fallback:u16,render_stamp:[u8;32],stamp:Option<[u8;32]>)->tile_cache::Key{
+ tile_cache::Key::Oblique{version:VERSION,tile,layers:ids.to_vec(),tilt:camera.tilt,azimuth:camera.azimuth,night,fallback,render_stamp,source_stamp:stamp}
 }
 async fn cached(app:&Shared,key:&tile_cache::Key)->Option<Arc<Vec<u8>>>{
  if app.disk_write_only||app.disk_tiles.as_ref().is_some_and(|d|d.write_only()){return None}
@@ -49,15 +88,15 @@ pub(super) async fn tile(State(app):State<Shared>,AxPath((z,x,y)):AxPath<(u8,u32
  let t=Tile::new(z,x,y).map_err(bad)?;let camera=r::Camera::new(p.tilt,p.azimuth).map_err(bad)?;
  let light=match p.lighting.as_str(){"day"=>r::Lighting::Day,"night"=>r::Lighting::Night,_=>return Err(bad("invalid 3D lighting"))};
  if !(1..=300).contains(&p.fallback_height){return Err(bad("estimated building height must be 1..300 m"))}
- let start=Instant::now();let ids=layer_ids(&app,&p,z)?;
+ let start=Instant::now();let ids=layer_ids(&app,&p,z)?;let backend=backend().await?;let render_stamp=backend.material_identity(&app,&ids).map_err(fail)?;
  let policy=composite::final_source_stamp(&app,t,&ids).ok();
- let night=light==r::Lighting::Night;let cache_key=key(t,&ids,camera,night,p.fallback_height,policy.and_then(|v|v.stamp));
+ let night=light==r::Lighting::Night;let cache_key=key(t,&ids,camera,night,p.fallback_height,render_stamp,policy.and_then(|v|v.stamp));
  let current=||composite::final_source_stamp(&app,t,&ids).ok()==policy;
- if policy.is_some(){if let Some(hit)=cached(&app,&cache_key).await.filter(|_|current()){return Ok(reply(hit,true,start.elapsed()));}}
+ if policy.is_some(){if let Some(hit)=cached(&app,&cache_key).await.filter(|_|current()){return Ok(reply(hit,true,start.elapsed(),&backend));}}
  // Bound all experimental cold render work process-wide. The middleware also
  // limits queued HTTP work. Existing 2D requests have independent painters.
  let _flight=tokio::time::timeout(Duration::from_secs(30),COLD.get_or_init(||tokio::sync::Mutex::new(())).lock()).await.map_err(|_|ApiError(StatusCode::SERVICE_UNAVAILABLE,"3D renderer busy".into()))?;
- if policy.is_some(){if let Some(hit)=cached(&app,&cache_key).await.filter(|_|current()){return Ok(reply(hit,true,start.elapsed()));}}
+ if policy.is_some(){if let Some(hit)=cached(&app,&cache_key).await.filter(|_|current()){return Ok(reply(hit,true,start.elapsed(),&backend));}}
  let permit=app.permits.clone().acquire_owned().await.map_err(|_|ApiError(StatusCode::SERVICE_UNAVAILABLE,"3D renderer stopped".into()))?;
  let managed=ids.iter().any(|&i|app.layers[i].dsn.is_some()&&tegola_live::required(&app,&app.layers[i]));
  // The ordinary frozen Tegola generation may have exact-XYZ-only schedules;
@@ -90,23 +129,35 @@ pub(super) async fn tile(State(app):State<Shared>,AxPath((z,x,y)):AxPath<(u8,u32
   let prepared=if let Some((overlay,kind))=&layer.overlay{Arc::new(scene.joined_drawing(overlay,drawing_geometry_name(*kind)).map_err(fail)?)}else{scene};
   scenes.push((prepared,style,hint,(rank+1) as u32));
  }
- let disk_ticket=app.disk_tiles.as_ref().map(|d|d.generation());let fallback=p.fallback_height;
+ let disk_ticket=app.disk_tiles.as_ref().map(|d|d.generation());let fallback=p.fallback_height;let worker_backend=backend.clone();
  let outputs=tokio::task::spawn_blocking(move||->anyhow::Result<_>{
     let _permit=permit;let mut mesh=r::Mesh::default();let mut stats=SceneStats::default();
-    for (scene,style,hint,order) in scenes{scene.append_oblique_mesh(view,pad,&style,hint,fallback as f64,order,&mut mesh,&mut stats)?;}
+    let mut palette=MaterialPalette::new();
+    for (scene,style,hint,order) in scenes{
+      if let Some(opts)=&style.scene3d{
+       if let Some(mat)=opts.material{palette.insert(order,mat);}
+       else if matches!(opts.role,Role::Building|Role::Tree|Role::Ground){
+         palette.insert(order,PbrMaterial::preset(match opts.role{Role::Building=>MaterialKind::Masonry,Role::Tree=>MaterialKind::Grass,_=>MaterialKind::Ground}));
+       }
+      }
+      scene.append_oblique_mesh(view,pad,&style,hint,fallback as f64,order,&mut mesh,&mut stats)?;
+    }
     let render_started=Instant::now();let rect=r::TileRect::new(z,view.x,view.y,view.span())?;
-    let output=r::render_with_light(&mesh,rect,camera,[229,231,211],light)?;
-    let mut result=Vec::new();let size=output.size;
+    let (rgba_source,size,triangles,submitted,tested,uploaded)=match &worker_backend{
+     Backend::Cpu=>{let output=r::render_with_light(&mesh,rect,camera,[229,231,211],light)?;(output.rgba,output.size,output.triangles,None,Some(output.tested_samples),None)},
+     Backend::Gpu{device,..}=>{let output=device.lock().map_err(|_|anyhow::anyhow!("3D GPU lock poisoned"))?.render(&mesh,rect,camera,[229,231,211],light,&palette)?;(output.rgba,output.size,output.triangles,Some(output.submitted_triangles),None,Some(output.upload_bytes))}
+    };
+    let mut result=Vec::new();
     for dy in 0..u32::from(view.span()){for dx in 0..u32::from(view.span()){
-        let mut rgba=Vec::with_capacity(256*256*4);for iy in 0..256{let offset=((dy as usize*256+iy)*size+dx as usize*256)*4;rgba.extend_from_slice(&output.rgba[offset..offset+1024]);}
+        let mut rgba=Vec::with_capacity(256*256*4);for iy in 0..256{let offset=((dy as usize*256+iy)*size+dx as usize*256)*4;rgba.extend_from_slice(&rgba_source[offset..offset+1024]);}
         result.push((Tile::new(z,view.x+dx,view.y+dy)?,Arc::new(png(&rgba)?)));
     }}
-    tracing::debug!(target:"map_tile_render_gpu::oblique",elapsed_ms=render_started.elapsed().as_secs_f64()*1000.,triangles=output.triangles,tested=output.tested_samples,buildings=stats.buildings,trees=stats.trees,supplied_height=stats.supplied_height,estimated_height=stats.estimated_height,inferred_levels=stats.inferred_levels,height_capped=stats.height_capped,flat_clipped,"oblique 3D CPU render");Ok(result)
+    tracing::debug!(target:"map_tile_render_gpu::oblique",elapsed_ms=render_started.elapsed().as_secs_f64()*1000.,backend=worker_backend.label(),triangles,?submitted,?tested,?uploaded,buildings=stats.buildings,trees=stats.trees,supplied_height=stats.supplied_height,estimated_height=stats.estimated_height,inferred_levels=stats.inferred_levels,height_capped=stats.height_capped,flat_clipped,"oblique 3D render");Ok(result)
  }).await.map_err(|_|work_limit("3D worker failed"))?.map_err(|e|work_limit(e.to_string()))?;
  let result=outputs.iter().find(|(child,_)|*child==t).map(|(_,png)|png.clone()).ok_or_else(||work_limit("missing 3D tile crop"))?;
  if policy.is_some()&&current(){for(child,png) in outputs{
-    let k=key(child,&ids,camera,night,fallback,policy.and_then(|p|p.stamp));
+    let k=key(child,&ids,camera,night,fallback,render_stamp,policy.and_then(|p|p.stamp));
     app.cache.lock().unwrap().put(k.clone(),png.clone());if let (Some(d),Some(ticket))=(&app.disk_tiles,disk_ticket){d.store_with_age(&k,ticket,png,None).await;}
  }}
- Ok(reply(result,false,start.elapsed()))
+ Ok(reply(result,false,start.elapsed(),&backend))
 }
