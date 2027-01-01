@@ -1,0 +1,102 @@
+"""One-shot bootstrap unit tests, no network/DB/Docker dependencies."""
+import importlib.util
+import os
+from pathlib import Path
+import tempfile
+import types
+import unittest
+from unittest.mock import patch, Mock
+
+FAKE_IMPORTER=types.ModuleType("import")
+FAKE_STORE=types.ModuleType("example_store")
+FAKE_STORE.DEFAULT_NAME="north-caucasus-fed-district-261229.osm.pbf"
+FAKE_STORE.prepare_assets=Mock(return_value={})
+FAKE_IMPORTER.main=Mock()
+with patch.dict("sys.modules",{"import":FAKE_IMPORTER,"example_store":FAKE_STORE}):
+    spec=importlib.util.spec_from_file_location("compose_bootstrap",Path(__file__).resolve().parents[1]/"import"/"compose_bootstrap.py")
+    bootstrap=importlib.util.module_from_spec(spec);spec.loader.exec_module(bootstrap)
+
+class TestBootstrap(unittest.TestCase):
+    def setUp(self):
+        self.temp=tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root=Path(self.temp.name)
+        self.env=patch.dict(os.environ,{},clear=True);self.env.start();self.addCleanup(self.env.stop)
+        self.path=patch.object(bootstrap,"INPUT_DIR",self.root);self.path.start();self.addCleanup(self.path.stop)
+        FAKE_IMPORTER.main.reset_mock()
+        FAKE_STORE.prepare_assets.reset_mock()
+
+    def test_existing_generation_never_reads_or_downloads_pbf(self):
+        with patch.object(bootstrap,"committed_generation",return_value="a"*16),patch.object(bootstrap,"prepare_input",side_effect=AssertionError("PBF touched")) as source:
+            os.environ["IMPORT_MODE"]="replace"   # default startup isn't destructive
+            os.environ["MAP_PBF_FILE"]="missing.osm.pbf"
+            bootstrap.main([])
+            source.assert_not_called();FAKE_IMPORTER.main.assert_not_called()
+            FAKE_STORE.prepare_assets.assert_called_once()
+
+    def test_fresh_startup_sets_first_only_guard_and_verifies_after_import(self):
+        chosen=self.root/"fixture.osm.pbf"
+        with patch.object(bootstrap,"committed_generation",side_effect=[None,"b"*16]) as state,patch.object(bootstrap,"prepare_input",return_value=chosen) as source:
+            bootstrap.main([])
+            source.assert_called_once_with(allow_download=True)
+            self.assertEqual(os.environ["RMS_BOOTSTRAP_FIRST_ONLY"],"1")
+            self.assertEqual(os.environ["IMPORT_MODE"],"auto")
+            self.assertEqual(FAKE_IMPORTER.SOURCE,chosen)
+            self.assertEqual(state.call_count,2);FAKE_IMPORTER.main.assert_called_once()
+
+    def test_manual_requires_existing_file_and_does_not_apply_first_only_guard(self):
+        os.environ["RMS_BOOTSTRAP_FIRST_ONLY"]="1"
+        os.environ["IMPORT_MODE"]="append"
+        with patch.object(bootstrap,"committed_generation",side_effect=["a"*16,"b"*16]),patch.object(bootstrap,"prepare_input",return_value=self.root/"custom.osm.pbf") as source:
+            bootstrap.main(["manual"])
+            source.assert_called_once_with(allow_download=False)
+            self.assertNotIn("RMS_BOOTSTRAP_FIRST_ONLY",os.environ)
+            self.assertEqual(os.environ["IMPORT_MODE"],"append")
+
+    def test_failed_validation_never_starts_import_or_provisions_assets(self):
+        with patch.object(bootstrap,"committed_generation",side_effect=RuntimeError("mismatch")),patch.object(bootstrap,"prepare_input") as source:
+            with self.assertRaises(RuntimeError):bootstrap.main([])
+            source.assert_not_called();FAKE_IMPORTER.main.assert_not_called()
+            FAKE_STORE.prepare_assets.assert_not_called()
+
+    def test_input_resolution_pinned_and_legacy_local(self):
+        self.assertEqual(bootstrap.resolve_input_name(),FAKE_STORE.DEFAULT_NAME)
+        os.environ["RMS_LEGACY_OSM_PBF"]="./store/vector/region.osm.pbf"
+        self.assertEqual(bootstrap.resolve_input_name(),FAKE_STORE.DEFAULT_NAME)
+        (self.root/"region.osm.pbf").write_bytes(b"untouched")
+        self.assertEqual(bootstrap.resolve_input_name(),"region.osm.pbf")
+        os.environ["RMS_LEGACY_OSM_PBF"]="./store/vector/my region.osm.pbf"
+        self.assertEqual(bootstrap.resolve_input_name(),"my region.osm.pbf")
+
+    def test_custom_source_conflicts_and_invalid_names_fail_closed(self):
+        os.environ["RMS_LEGACY_OSM_PBF"]="C:/GIS/old.osm.pbf"
+        with self.assertRaises(RuntimeError):bootstrap.resolve_input_name()
+        os.environ["MAP_PBF_FILE"]="new.osm.pbf"
+        with self.assertRaises(RuntimeError):bootstrap.resolve_input_name()
+        os.environ["RMS_LEGACY_OSM_PBF"]="./store/vector/"+FAKE_STORE.DEFAULT_NAME
+        os.environ["RMS_PBF_CUSTOM_DIR"]="C:/GIS"
+        self.assertEqual(bootstrap.resolve_input_name(),"new.osm.pbf")
+        for bad in ("../bad.osm.pbf","a/b.osm.pbf","a\\b.osm.pbf","wrong.zip"):
+            os.environ["MAP_PBF_FILE"]=bad
+            with self.assertRaises(RuntimeError):bootstrap.resolve_input_name()
+
+    def test_missing_custom_file_never_downloads_default(self):
+        os.environ["MAP_PBF_FILE"]="my.osm.pbf"
+        with patch.object(FAKE_STORE,"download_default_to",create=True) as dl:
+            with self.assertRaises(RuntimeError):bootstrap.prepare_input(True)
+            dl.assert_not_called()
+
+    def test_empty_db_validation_never_overwrites_orphan_generation(self):
+        # Context-capable mock cursor; no actual database.
+        from unittest.mock import MagicMock
+        conn=MagicMock()
+        conn.cursor.return_value.__enter__.return_value.fetchone.return_value=[True]
+        fake_db=Mock();fake_db.connect.return_value=conn
+        with patch.object(FAKE_IMPORTER,"ROOT",self.root,create=True),patch.object(FAKE_IMPORTER,"psycopg2",fake_db,create=True),patch.object(FAKE_IMPORTER,"read_state",return_value=None,create=True):
+            self.assertIsNone(bootstrap.committed_generation())
+            conn.rollback.assert_called_once();conn.close.assert_called_once()
+            (self.root/"0123456789abcdef").mkdir()
+            with self.assertRaises(RuntimeError):bootstrap.committed_generation()
+            self.assertEqual(conn.close.call_count,2)
+
+if __name__=="__main__":unittest.main()

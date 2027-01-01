@@ -16,6 +16,13 @@
 !/store/*/.gitkeep
 /examples/store/*/*
 !/examples/store/*/.gitkeep
+# Reviewed small example source descriptors and static base resources only.
+!/examples/store/vector/default-source.json
+!/examples/store/vector/paper-background.geojson
+!/examples/store/style/relief-colors.txt
+!/examples/store/style/README.md
+!/examples/store/symbols/README.md
+!/examples/store/raster/README.md
 
 # Local TLS material; never version CA keys or credentials.
 **/rustmap-local-root.crt

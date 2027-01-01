@@ -291,7 +291,13 @@ with sync_playwright() as pw:
   tip=p.locator('#studio-contextual-tool-help')
   def check_help(id,name,control=None):
    row=panel.locator('[data-tool-help="'+id+'"]').first
-   row.scroll_into_view_if_needed();row.hover();tip.wait_for(timeout=10000)
+   row.scroll_into_view_if_needed();row.hover()
+   if id=='outline-width':
+    # Reproduce delayed browser scroll notification after pointerover.
+    # This visible row must still own the pointer above the sticky footer.
+    assert row.evaluate("e=>{const r=e.getBoundingClientRect();return e.contains(document.elementFromPoint(r.x+r.width/2,r.y+r.height/2))}"),'row obscured by sticky footer'
+    panel.evaluate("e=>e.dispatchEvent(new Event('scroll'))")
+   tip.wait_for(timeout=10000)
    assert name in tip.locator('.tool-help-title').inner_text() and tip.locator('figure').count()==2
    if control:assert card_desc(control),id
    p.keyboard.press('Escape');tip.wait_for(state='detached')

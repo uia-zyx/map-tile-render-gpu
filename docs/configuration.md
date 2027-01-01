@@ -3,7 +3,7 @@
 ## Быстрый запуск
 
 - Корень: `start.cmd` / `./start.sh`; `.env` создавать не обязательно. При необходимости скопируйте короткий `.env.example` в `.env`.
-- Региональный пример: в `examples/.env` укажите PBF и, при необходимости, параметры рельефа. Импорт и сервер используют одинаковые параметры БД и один store, но запускаются отдельно. `start.cmd` → Региональный пример или `python tools/start_renderer.py --example`.
+- Региональный пример: `cd examples` → `docker compose up -d --build`. Один Compose подготавливает новый регион, а существующее проверенное поколение не переимпортирует. По умолчанию точный PBF Северного Кавказа от 29.12.2026; для другого региона задайте каталог и имя файла в `.env.local`. Python на хосте не требуется.
 - Необязательный `.env.local` имеет приоритет над `.env` при запуске через launcher; переменные shell имеют приоритет над обоими. Для ручного Compose укажите оба `--env-file` только если `.env.local` существует. Не создавайте пустой файл ради запуска.
 - Расширенные справочники [корня](../.env.advanced) и [примера](../examples/config/.env.advanced) **не загружаются**. Скопируйте только нужную строку (без `#`) в `.env.local`. Не копируйте все параметры: иначе будущие улучшения defaults окажутся замаскированы старым override.
 
@@ -16,7 +16,8 @@
 Пример override для собственного локального сервера (`examples/.env.local`, не коммитить):
 
 ```dotenv
-OSM_PBF=C:/GIS/my-region.osm.pbf
+MAP_PBF_DIRECTORY=C:/GIS
+MAP_PBF_FILE=my-region.osm.pbf
 # Supply your existing DB credentials; for a NEW installation choose strong random ones.
 # POSTGRES_PASSWORD=...
 # MAP_READER_PASSWORD=...

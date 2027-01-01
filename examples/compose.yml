@@ -1,10 +1,59 @@
-# Server lifecycle only. No importer or source PBF dependency.
+# One supported regional example: validate or import once, then start the renderer.
 name: "${COMPOSE_PROJECT_NAME:-map-regional}"
 services:
   db:
     extends:
       file: ./config/compose.database.yml
       service: db
+  importer:
+    image: "${MAP_IMPORTER_IMAGE:-${COMPOSE_PROJECT_NAME:-map-regional}-importer}"
+    build:
+      context: .
+      dockerfile: import/Dockerfile
+    user: "${MAP_UID:-1000}:${MAP_GID:-1000}"
+    depends_on:
+      db:
+        condition: service_healthy
+    # Existing immutable generation is checked before any PBF lookup.
+    entrypoint: ["/usr/bin/python3", "/app/compose_bootstrap.py"]
+    env_file: [./config/importer.env]
+    environment:
+      MAP_PBF_FILE: "${MAP_PBF_FILE:-}"
+      RMS_PBF_CUSTOM_DIR: "${MAP_PBF_DIRECTORY:-}"
+      RMS_LEGACY_OSM_PBF: "${OSM_PBF:-}"
+      MAP_PG_FREE_BYTES: "${MAP_PG_FREE_BYTES:-}"
+    volumes:
+      - type: bind
+        source: "${MAP_PBF_DIRECTORY:-./store/vector}"
+        target: /data
+        bind:
+          create_host_path: true
+      - type: bind
+        source: "${DEM_DIRECTORY:-./store/raster}"
+        target: /manual-dem
+        read_only: true
+        bind:
+          create_host_path: true
+      - type: bind
+        source: "${MAP_GENERATIONS_HOST_DIR:-./store/generations}"
+        target: /generations
+        bind:
+          create_host_path: true
+      - ./import/compose_bootstrap.py:/app/compose_bootstrap.py:ro
+      - ../tools/example_store.py:/app/example_store.py:ro
+      # Explicit canonical static-asset mounts, never the whole checkout or
+      # operator .env.local. Copy only missing assets into the public store.
+      - ./store:/repo/examples/store
+      - ./presets:/repo/examples/presets:ro
+      - ./import/paper-background.geojson:/repo/examples/import/paper-background.geojson:ro
+      - ./import/relief-colors.txt:/repo/examples/import/relief-colors.txt:ro
+      - ../src/engine/material_assets:/repo/src/engine/material_assets:ro
+      - ../src/engine/scene_assets:/repo/src/engine/scene_assets:ro
+      - ./scene3d/scene_presets.json:/repo/examples/scene3d/scene_presets.json:ro
+      - ./scene3d/scene_styles.json:/repo/examples/scene3d/scene_styles.json:ro
+      - ./scene3d/style.json:/repo/examples/scene3d/style.json:ro
+    restart: "no"
+    security_opt: [no-new-privileges:true]
   renderer: &renderer-common
     image: "${MAP_WGPU_IMAGE:-${MAP_RENDER_IMAGE:-map-tile-render-gpu:wgpu-local}}"
     build:
@@ -16,6 +65,8 @@ services:
     depends_on:
       db:
         condition: service_healthy
+      importer:
+        condition: service_completed_successfully
     entrypoint: ["/bin/sh","/app/example-entrypoint.sh"]
     env_file: [./config/renderer.env]
     volumes:
@@ -192,5 +243,43 @@ services:
             - driver: nvidia
               count: all
               capabilities: [gpu]
+  # Optional explicit vector file catalog preparation; no default startup.
+  file-importer:
+    image: "${MAP_IMPORTER_IMAGE:-${COMPOSE_PROJECT_NAME:-map-regional}-importer}"
+    build:
+      context: .
+      dockerfile: import/Dockerfile
+    profiles: [files]
+    user: "${MAP_UID:-1000}:${MAP_GID:-1000}"
+    depends_on:
+      db:
+        condition: service_healthy
+    entrypoint: ["/usr/bin/python3", "/app/vector_import.py"]
+    read_only: true
+    tmpfs: ["/tmp:size=256m,mode=1777"]
+    environment:
+      HOME: /tmp
+      PGHOST: db
+      PGPORT: "5432"
+      PGDATABASE: regional
+      PGUSER: "${MAP_VECTOR_WRITER_USER:-map_vector_writer}"
+      PGPASSWORD: "${MAP_VECTOR_WRITER_PASSWORD:-}"
+      RMS_VECTOR_ADAPTER_DIR: /vector-adapters
+    volumes:
+      - ./import/vector_import.py:/app/vector_import.py:ro
+      - ../src/project:/vector-adapters:ro
+      - type: bind
+        source: "${VECTOR_IMPORT_HOST_DIR:-./store/vector}"
+        target: /files
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: "${VECTOR_IMPORT_BUNDLE_HOST_DIR:-./store/file-catalog}"
+        target: /catalog
+        bind:
+          create_host_path: false
+    restart: "no"
+    security_opt: [no-new-privileges:true]
 volumes:
   regional_database:

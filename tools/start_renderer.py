@@ -713,7 +713,7 @@ def import_region(server: Docker, importer: Docker, large_import: bool=False, im
         print("Свободно в томе PostGIS:",available,"байт (предварительная проверка, не квота).",flush=True)
         args+=["-e","MAP_PG_FREE_BYTES="+str(available)]
     try:
-        imported=importer.compose(args+["importer"],capture=False,timeout=import_seconds+300)
+        imported=importer.compose(args+["importer"]+([] if fresh_only else ["manual"]),capture=False,timeout=import_seconds+300)
     except subprocess.TimeoutExpired:
         # Stop only the uniquely named one-off that this invocation created.
         importer.cli(["stop","--time","30",name],timeout=45)
@@ -749,7 +749,7 @@ def verify_fresh_default(docker:Docker,selected:Candidate)->None:
     print("Готова базовая карта Tegola: проверены поколение источника, PBF и PNG.")
 
 
-def launch(docker: Docker, selected: Candidate) -> None:
+def launch(docker: Docker, selected: Candidate, wait_seconds: int = 300) -> None:
     prior = active_renderers(docker, selected.env)
     obsolete = prior - {selected.service}
     if obsolete:
@@ -763,10 +763,10 @@ def launch(docker: Docker, selected: Candidate) -> None:
             restore(docker, prior, selected, new_may_exist=False)
             raise
     try:
-        # Both server Compose files contain only rendering dependencies; the
-        # regional DB service is shared and the importer is never invoked here.
-        result = docker.compose(["up", "-d", "--no-build", "--wait", "--wait-timeout", "300", selected.service],
-                                selected.env, capture=False, timeout=360)
+        # The unified regional Compose owns its one-shot fresh/validated
+        # importer dependency; the launcher never invokes a separate import.
+        result = docker.compose(["up", "-d", "--no-build", "--wait", "--wait-timeout", str(wait_seconds), selected.service],
+                                selected.env, capture=False, timeout=wait_seconds+60)
         if result.returncode:
             raise LaunchError("Запуск выбранного renderer не прошёл healthcheck.")
         if active_renderers(docker, selected.env) != {selected.service}:
@@ -796,9 +796,9 @@ def main(argv: list[str] | None = None) -> int:
             return 2
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--https", action="store_true", help="опциональный HTTPS edge (локальная CA по умолчанию)")
-    p.add_argument("--example", action="store_true", help="запуск сервера регионального примера (без импорта)")
+    p.add_argument("--example", action="store_true", help="единый региональный Compose (новый регион готовится только при пустом store)")
     p.add_argument("--import-only", action="store_true", help="явный импорт региона без запуска renderer; требует --example")
-    p.add_argument("--setup", action="store_true", help="региональный пример: импорт только при пустом store, запуск renderer и проверка готовой карты Tegola")
+    p.add_argument("--setup", action="store_true", help="совместимый режим первого запуска того же регионального Compose")
     p.add_argument("--mode", choices=["auto", "cpu", "wgpu", "nvidia", "amd", "intel", "wslg-gl", "cuda"], default="auto")
     p.add_argument("--require-gpu", action="store_true", help="запрет CPU fallback в auto")
     p.add_argument("--allow-wslg", action="store_true", help="разрешить экспериментальный WSLg probe с X11 socket")
@@ -836,8 +836,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.release:
             docker.release_env=release_environment(args.release)
         if args.import_only:
-            importer = Docker(root / "examples/import/compose.yml", args.project_name)
-            if args.release:importer.release_env=docker.release_env
+            importer = docker  # explicit manual import through the same Compose
             config = importer.compose(["config", "--format", "json"], timeout=30)
             if config.returncode:
                 raise LaunchError("Compose config импортёра не прошёл проверку.")
@@ -866,24 +865,12 @@ def main(argv: list[str] | None = None) -> int:
         if config.returncode:
             raise LaunchError("Compose config не прошёл проверку.")
         resolved=json.loads(config.stdout)
-        setup_created=False
-        if args.setup and fresh_region_required(resolved):
-            if active_renderers(docker):raise LaunchError("Перед новым импортом остановите renderer: --example --stop.")
-            importer=Docker(root / "examples/import/compose.yml",args.project_name)
-            if args.release:importer.release_env=docker.release_env
-            import_config=importer.compose(["config","--format","json"],timeout=30)
-            if import_config.returncode:raise LaunchError("Compose config импортёра не прошёл проверку.")
-            resolved_import=json.loads(import_config.stdout);large_import,import_seconds=regional_limits(resolved_import)
-            # Both split Compose files must point to the exact same host store.
-            importer_mounts=resolved_import.get("services",{}).get("importer",{}).get("volumes",[])
-            server_mounts=resolved.get("services",{}).get("renderer",{}).get("volumes",[])
-            def bind_path(mounts):return next((v.get("source") for v in mounts if isinstance(v,dict) and v.get("type")=="bind" and v.get("target")=="/generations"),None)
-            if not bind_path(server_mounts) or bind_path(importer_mounts)!=bind_path(server_mounts):raise LaunchError("Импортёр и renderer указывают на разные store; автоматический импорт не начат.")
-            if args.release:pull_release_image(importer,resolved_import.get("services",{}).get("importer",{}).get("image"),"importer",args.release)
-            elif not args.skip_build and importer.compose(["build","importer"],capture=False).returncode:raise LaunchError("Сборка Docker образа импортёра не прошла.")
-            import_region(docker,importer,large_import,import_seconds,fresh_only=True)
-            if fresh_region_required(resolved):raise LaunchError("Импорт не опубликовал active generation; renderer не запущен.")
-            setup_created=True
+        setup_fresh=False
+        # This host check is only an optional first-run UI assertion. The
+        # container bootstrap, not the host filesystem, authorizes import.
+        if args.setup and local_paths:
+            try:setup_fresh=fresh_region_required(resolved)
+            except LaunchError:pass
         if args.https:
             https_url(resolved)
         mode, strict, backend = selection_from_config(resolved, args.mode, args.require_gpu)
@@ -905,8 +892,30 @@ def main(argv: list[str] | None = None) -> int:
         if args.probe_only:
             print("Только диагностика. Сервис не запускался и не останавливался:", selected.service)
             return 0
-        launch(docker, selected)
-        if setup_created and resolved.get("services",{}).get(selected.service,{}).get("environment",{}).get("MAP_TEGOLA_EXAMPLE_BOOTSTRAP")=="1":verify_fresh_default(docker,selected)
+        if args.example:
+            # Prepare the importer image for --no-build up. No host downloader,
+            # separate compose file or importer run: dependency bootstrap
+            # validates existing state before opening the input PBF.
+            importer_name=resolved.get("services",{}).get("importer",{}).get("image")
+            if not isinstance(importer_name,str) or not importer_name or any(c.isspace() for c in importer_name):
+                raise LaunchError("Compose не содержит корректного образа importer.")
+            if args.release:pull_release_image(docker,importer_name,"importer",args.release)
+            elif args.build or local_image_id(docker,importer_name) is None:
+                if args.skip_build:raise LaunchError("Локальный образ importer отсутствует; запустите без --no-build.")
+                if docker.compose(["build","importer"],capture=False).returncode:
+                    raise LaunchError("Сборка Docker образа импортёра не прошла.")
+            large_import,import_seconds=regional_limits(resolved)
+            if large_import:
+                # Preserve the explicit large-source disk preflight; startup
+                # still has one importer dependency, never a separate import.
+                db=docker.compose(["up","-d","--wait","--wait-timeout","120","db"],capture=False,timeout=150)
+                if db.returncode:raise LaunchError("PostGIS не прошёл healthcheck.")
+                available=postgres_free_bytes(docker)
+                selected=replace(selected,env={**selected.env,"MAP_PG_FREE_BYTES":str(available)})
+            launch(docker,selected,wait_seconds=import_seconds+1200)
+        else:
+            launch(docker,selected)
+        if setup_fresh and resolved.get("services",{}).get(selected.service,{}).get("environment",{}).get("MAP_TEGOLA_EXAMPLE_BOOTSTRAP")=="1":verify_fresh_default(docker,selected)
         if args.https:
             launch_https(docker, resolved, selected, args.open)
         else:

@@ -1,0 +1,14 @@
+{
+  "schema": 1,
+  "dataset": "OpenStreetMap North Caucasus Federal District",
+  "snapshot": "2026-12-29",
+  "filename": "north-caucasus-fed-district-261229.osm.pbf",
+  "url": "https://download.geofabrik.de/russia/north-caucasus-fed-district/north-caucasus-fed-district-261229.osm.pbf",
+  "publisher_checksum_url": "https://download.geofabrik.de/russia/north-caucasus-fed-district/north-caucasus-fed-district-261229.osm.pbf.md5",
+  "publisher_md5": "6156c2f84bee80193ef752e6fa86bd2a",
+  "bytes": 130332838,
+  "license": "ODbL-1.0",
+  "attribution": "© OpenStreetMap contributors; extract by Geofabrik",
+  "license_url": "https://www.openstreetmap.org/copyright",
+  "notes": "Dated archive; not committed to Git. May be removed by upstream retention. Never substitute latest. Importer records actual SHA256 of the supplied file."
+}

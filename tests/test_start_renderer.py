@@ -314,23 +314,25 @@ class LauncherTests(unittest.TestCase):
         self.assertEqual(server.active,{"renderer-nvidia","db"})
         self.assertEqual(importer.calls,[])
 
-    def test_main_import_only_uses_import_file_and_never_probes_gpu(self):
-        server=FakeDocker(active=["db"])
-        importer=FakeDocker(active=["db"])
-        old=importer.compose
+    def test_main_import_only_uses_same_compose_and_never_probes_gpu(self):
+        docker=FakeDocker(active=["db"])
+        old=docker.compose
         def compose(args,*a,**kw):
             if args[0]=="config":return result(stdout=json.dumps({"services":{"db":{},"importer":{"environment":{}}}}))
             return old(args,*a,**kw)
-        importer.compose=compose
-        with (patch.object(start,"Docker",side_effect=[server,importer]) as factory,
+        docker.compose=compose
+        with (patch.object(start,"Docker",return_value=docker) as factory,
               patch.object(start,"daemon_facts") as probe,
               patch.object(start,"choose") as choose):
             self.assertEqual(start.main(["--example","--import-only"]),0)
-        self.assertEqual([str(x.args[0].relative_to(x.args[0].parents[2] if x.args[0].parent.name == "import" else x.args[0].parents[1])) for x in factory.call_args_list],[str(Path("examples/compose.yml")),str(Path("examples/import/compose.yml"))])
+        factory.assert_called_once()
+        self.assertEqual(factory.call_args.args[0].name,"compose.yml")
+        self.assertEqual(factory.call_args.args[0].parent.name,"examples")
         probe.assert_not_called();choose.assert_not_called()
-        self.assertIn((("build","importer"),None),importer.calls)
-        self.assertTrue(any("run" in c[0] and "importer" in c[0] for c in importer.calls))
-        self.assertFalse(any("up" in c[0] for c in server.calls))
+        self.assertIn((("build","importer"),None),docker.calls)
+        run=next(c[0] for c in docker.calls if "run" in c[0] and "importer" in c[0])
+        self.assertEqual(run[-2:],("importer","manual"))
+        self.assertFalse(any("up" in c[0] and "renderer" in c[0] for c in docker.calls))
 
     def test_fresh_setup_only_empty_store_and_valid_prior_pointer(self):
         with TemporaryDirectory() as td:
@@ -353,20 +355,18 @@ class LauncherTests(unittest.TestCase):
         server.compose=lambda *a,**k:result(stdout=json.dumps({"default_project":None,"projects":[]}))
         with self.assertRaises(start.LaunchError):start.verify_fresh_default(server,start.CPU)
 
-    def test_one_command_setup_imports_then_launches_and_verifies(self):
-        server=FakeDocker(active=["db"]);importer=FakeDocker(active=["db"])
+    def test_one_command_setup_uses_unified_dependency_without_separate_import(self):
+        docker=FakeDocker(active=["db"])
         with TemporaryDirectory() as td:
             mount={"type":"bind","source":td,"target":"/generations"}
-            server_config={"services":{"renderer":{"volumes":[mount]},"renderer-cpu":{"environment":{"MAP_TEGOLA_EXAMPLE_BOOTSTRAP":"1"}}}}
-            import_config={"services":{"db":{},"importer":{"environment":{},"volumes":[mount]}}}
-            old_s=server.compose;old_i=importer.compose
-            def sc(args,*a,**kw):return result(stdout=json.dumps(server_config)) if "config" in args else old_s(args,*a,**kw)
-            def ic(args,*a,**kw):return result(stdout=json.dumps(import_config)) if "config" in args else old_i(args,*a,**kw)
-            server.compose=sc;importer.compose=ic
-            with (patch.object(start,"Docker",side_effect=[server,importer]),patch.object(start,"daemon_facts",return_value=(False,True)),patch.object(start,"fresh_region_required",side_effect=[True,False]),patch.object(start,"selection_from_config",return_value=("cpu",False,"auto")),patch.object(start,"candidates",return_value=[start.CPU]),patch.object(start,"renderer_images",return_value={"cpu":"cpu:test"}),patch.object(start,"ensure_image"),patch.object(start,"choose",return_value=start.CPU),patch.object(start,"launch") as launch,patch.object(start,"verify_fresh_default") as verify):
+            config={"services":{"renderer":{"volumes":[mount]},"renderer-cpu":{"environment":{"MAP_TEGOLA_EXAMPLE_BOOTSTRAP":"1"}},"importer":{"image":"importer:test","environment":{},"volumes":[mount]}}}
+            old=docker.compose
+            def sc(args,*a,**kw):return result(stdout=json.dumps(config)) if "config" in args else old(args,*a,**kw)
+            docker.compose=sc
+            with (patch.object(start,"Docker",return_value=docker) as factory,patch.object(start,"daemon_facts",return_value=(False,True)),patch.object(start,"fresh_region_required",return_value=True),patch.object(start,"selection_from_config",return_value=("cpu",False,"auto")),patch.object(start,"candidates",return_value=[start.CPU]),patch.object(start,"renderer_images",return_value={"cpu":"cpu:test"}),patch.object(start,"ensure_image"),patch.object(start,"local_image_id",return_value="sha256:"+"0"*64),patch.object(start,"choose",return_value=start.CPU),patch.object(start,"launch") as launch,patch.object(start,"verify_fresh_default") as verify):
                 self.assertEqual(start.main(["--example","--setup","--mode","cpu"]),0)
-            launch.assert_called_once_with(server,start.CPU);verify.assert_called_once_with(server,start.CPU)
-            self.assertTrue(any("run" in c[0] and "IMPORT_MODE=auto" in c[0] for c in importer.calls))
+            factory.assert_called_once();launch.assert_called_once_with(docker,start.CPU,wait_seconds=12000);verify.assert_called_once_with(docker,start.CPU)
+            self.assertFalse(any("run" in c[0] and "importer" in c[0] for c in docker.calls))
 
     def test_same_renderer_does_not_stop(self):
         fake=FakeDocker(active=["renderer-cpu","db"])

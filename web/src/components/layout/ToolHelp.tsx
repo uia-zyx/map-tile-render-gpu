@@ -90,17 +90,22 @@ const cardId='studio-contextual-tool-help';
 export function ToolHelp(){
  const {t,language}=useTranslation();const [mode,setMode]=useState(false),[active,setActive]=useState<HTMLElement|null>(null),[position,setPosition]=useState({left:-1000,top:-1000});
  const card=useRef<HTMLDivElement>(null),current=useRef<HTMLElement|null>(null),pending=useRef<ReturnType<typeof setTimeout>|null>(null),leave=useRef<ReturnType<typeof setTimeout>|null>(null),pinned=useRef(false),modeRef=useRef(false),suppressed=useRef<HTMLElement|null>(null),titleRestore=useRef<{el:HTMLElement;title:string}|null>(null);
+ const pendingHover=useRef<{el:HTMLElement;x:number;y:number}|null>(null);
  const entry=helpFor(active?.dataset.toolHelp),lang=language==='en'?1:0;
- function cancelTimers(){if(pending.current)clearTimeout(pending.current);if(leave.current)clearTimeout(leave.current);pending.current=leave.current=null;}
+ function cancelPending(){if(pending.current)clearTimeout(pending.current);pending.current=null;pendingHover.current=null;}
+ function cancelTimers(){cancelPending();if(leave.current)clearTimeout(leave.current);leave.current=null;}
  function restoreTitle(){const old=titleRestore.current;titleRestore.current=null;if(old&&old.el.isConnected&&!old.el.hasAttribute('title'))old.el.setAttribute('title',old.title);}
  function hide(){cancelTimers();pinned.current=false;current.current=null;restoreTitle();setActive(null);}
  function show(el:HTMLElement,pin=false){cancelTimers();if(!el.isConnected||!helpFor(el.dataset.toolHelp))return;if(current.current===el){pinned.current=pin||pinned.current;return;}restoreTitle();const titled=el.hasAttribute('title')?el:el.querySelector<HTMLElement>('[title]');const title=titled?.getAttribute('title');if(titled&&title){titleRestore.current={el:titled,title};titled.removeAttribute('title');}current.current=el;pinned.current=pin;setPosition({left:-1000,top:-1000});setActive(el);}
+ function hoverOwnsPointer(hover:{el:HTMLElement;x:number;y:number}){return hover.el.isConnected&&supported(target(document.elementFromPoint(hover.x,hover.y)))===hover.el;}
+ function scheduleHover(el:HTMLElement,x:number,y:number){cancelTimers();pendingHover.current={el,x,y};pending.current=setTimeout(()=>{const hover=pendingHover.current;if(hover&&hoverOwnsPointer(hover))show(hover.el);else cancelPending();},680);}
  function toggleMode(){const next=!modeRef.current;hide();modeRef.current=next;setMode(next);}
  useEffect(()=>{
-  const over=(e:PointerEvent)=>{if(e.pointerType==='touch'||modeRef.current)return;const el=supported(target(e.target));if(el!==suppressed.current)suppressed.current=null;if(!el||el===suppressed.current||target(e.relatedTarget)===el)return;if(el===current.current){if(leave.current)clearTimeout(leave.current);return;}cancelTimers();pending.current=setTimeout(()=>show(el),680);};
-  const out=(e:PointerEvent)=>{const el=supported(target(e.target));if(!el||target(e.relatedTarget)===el)return;if(suppressed.current===el)suppressed.current=null;if(pending.current)clearTimeout(pending.current);if(pinned.current||current.current!==el||card.current?.contains(e.relatedTarget as Node))return;leave.current=setTimeout(()=>hide(),220);};
+  const over=(e:PointerEvent)=>{if(e.pointerType==='touch'||modeRef.current)return;const el=supported(target(e.target));if(el!==suppressed.current)suppressed.current=null;if(!el||el===suppressed.current||target(e.relatedTarget)===el)return;if(el===current.current){if(leave.current)clearTimeout(leave.current);return;}scheduleHover(el,e.clientX,e.clientY);};
+  const move=(e:PointerEvent)=>{if(pendingHover.current&&e.pointerType!=='touch'){pendingHover.current.x=e.clientX;pendingHover.current.y=e.clientY;}};
+  const out=(e:PointerEvent)=>{const el=supported(target(e.target));if(!el||target(e.relatedTarget)===el)return;if(suppressed.current===el)suppressed.current=null;cancelPending();if(pinned.current||current.current!==el||card.current?.contains(e.relatedTarget as Node))return;leave.current=setTimeout(()=>hide(),220);};
   const focus=(e:FocusEvent)=>{const el=supported(target(e.target));if(el!==suppressed.current)suppressed.current=null;if(!el||el===suppressed.current||!(e.target instanceof HTMLElement&&e.target.matches(':focus-visible'))||modeRef.current)return;cancelTimers();pending.current=setTimeout(()=>show(el),420);};
-  const blur=(e:FocusEvent)=>{if(target(e.target)===suppressed.current)suppressed.current=null;if(target(e.target)===current.current&&!pinned.current)hide();else if(pending.current){clearTimeout(pending.current);pending.current=null;}};
+  const blur=(e:FocusEvent)=>{if(target(e.target)===suppressed.current)suppressed.current=null;if(target(e.target)===current.current&&!pinned.current)hide();else if(pending.current)cancelPending();};
   const down=(e:PointerEvent)=>{if(card.current?.contains(e.target as Node)||e.target instanceof Element&&e.target.closest('[data-help-toggle]'))return;const el=supported(target(e.target));if(modeRef.current&&el){e.preventDefault();e.stopPropagation();show(el,true);return;}hide();};
   const click=(e:MouseEvent)=>{if(!modeRef.current)return;const el=supported(target(e.target));if(el){e.preventDefault();e.stopImmediatePropagation();show(el,true);}};
   const key=(e:KeyboardEvent)=>{
@@ -111,10 +116,19 @@ export function ToolHelp(){
    if(!modeRef.current&&document.querySelector('[popover][data-open]')){hide();return;}
    e.preventDefault();e.stopImmediatePropagation();suppressed.current=current.current;hide();if(modeRef.current){modeRef.current=false;setMode(false);}
   };
-  const scroll=(e:Event)=>{if(!card.current?.contains(e.target as Node))hide();};
+  const scroll=(e:Event)=>{
+   if(card.current?.contains(e.target as Node))return;
+   const hover=pendingHover.current;
+   // Native scroll notifications can arrive after pointerover (including
+   // scrolling a nested inspector to a newly revealed control). Dismiss an
+   // open card, but re-arm a pending hover only while the same row still
+   // owns the real pointer. Never show a displaced/covered control.
+   hide();
+   if(hover&&hoverOwnsPointer(hover))scheduleHover(hover.el,hover.x,hover.y);
+  };
   const resize=()=>hide();
-  document.addEventListener('pointerover',over);document.addEventListener('pointerout',out);document.addEventListener('focusin',focus);document.addEventListener('focusout',blur);document.addEventListener('pointerdown',down,true);document.addEventListener('click',click,true);document.addEventListener('keydown',key,true);document.addEventListener('scroll',scroll,true);window.addEventListener('resize',resize);
-  return()=>{cancelTimers();restoreTitle();document.removeEventListener('pointerover',over);document.removeEventListener('pointerout',out);document.removeEventListener('focusin',focus);document.removeEventListener('focusout',blur);document.removeEventListener('pointerdown',down,true);document.removeEventListener('click',click,true);document.removeEventListener('keydown',key,true);document.removeEventListener('scroll',scroll,true);window.removeEventListener('resize',resize);};
+  document.addEventListener('pointerover',over);document.addEventListener('pointermove',move);document.addEventListener('pointerout',out);document.addEventListener('focusin',focus);document.addEventListener('focusout',blur);document.addEventListener('pointerdown',down,true);document.addEventListener('click',click,true);document.addEventListener('keydown',key,true);document.addEventListener('scroll',scroll,true);window.addEventListener('resize',resize);
+  return()=>{cancelTimers();restoreTitle();document.removeEventListener('pointerover',over);document.removeEventListener('pointermove',move);document.removeEventListener('pointerout',out);document.removeEventListener('focusin',focus);document.removeEventListener('focusout',blur);document.removeEventListener('pointerdown',down,true);document.removeEventListener('click',click,true);document.removeEventListener('keydown',key,true);document.removeEventListener('scroll',scroll,true);window.removeEventListener('resize',resize);};
  },[]);
  useLayoutEffect(()=>{if(!active||!entry||!card.current)return;const el=card.current;const described=active.matches('button,input,select,textarea,summary,a,[tabindex],[role=checkbox],[role=switch],[role=slider],[role=combobox]')?active:active.querySelector<HTMLElement>('button,input,select,textarea,summary,a,[tabindex],[role=checkbox],[role=switch],[role=slider],[role=combobox]')??active;const previous=described.getAttribute('aria-describedby');described.setAttribute('aria-describedby',[previous,cardId].filter(Boolean).join(' '));const positionCard=()=>{if(!active.isConnected||!active.getClientRects().length){hide();return;}const r=active.getBoundingClientRect(),b=el.getBoundingClientRect();setPosition(helpPosition(r,b.width,b.height,window.innerWidth,window.innerHeight));};positionCard();const observer=new MutationObserver(()=>{if(!active.isConnected)hide();});observer.observe(document.body,{childList:true,subtree:true});return()=>{observer.disconnect();if(described.getAttribute('aria-describedby')===[previous,cardId].filter(Boolean).join(' ')){if(previous)described.setAttribute('aria-describedby',previous);else described.removeAttribute('aria-describedby');}};},[active,entry,language]);
  const disabled=active?.matches(':disabled,[aria-disabled="true"]')||!!active?.querySelector(':disabled,[aria-disabled="true"]');

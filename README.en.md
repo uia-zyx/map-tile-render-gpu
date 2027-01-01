@@ -82,37 +82,36 @@ python3 tools/start_renderer.py --stop
 
 **Prebuilt GitHub Release images:** `python tools/start_renderer.py --release v1.2.3 --mode cpu` (example version). Add `--example` for a prepared region or select `--mode cuda` for NVIDIA. No local build; private GHCR packages require login. [Release policy and images](docs/releases.md).
 
-There is one root Compose. The regional example has two separate files: `examples/import/compose.yml` for importing, and `examples/compose.yml` for serving. Both share the same project, PostgreSQL service, named volume, network and host store. CPU, WGPU NVIDIA/DRM, WSLg and CUDA profiles are selected after hardware checks. Automatic mode can use CPU; strict GPU mode fails if a supported hardware adapter is unavailable. Do not start all GPU profiles simultaneously: renderer services share the configured port. Direct `docker compose up --build` starts the basic profile and does not perform the launcher's automatic hardware selection. Projects and PostgreSQL volumes are preserved while switching.
+There is one root Compose. The ordinary regional example uses only `examples/compose.yml`: healthy PostGIS, one-shot validated import/bootstrap, then the renderer. No host Python launcher is required. Existing valid generations are reused and no input PBF is read or redownloaded. CPU, WGPU NVIDIA/DRM, WSLg and CUDA profiles are selected after hardware checks. Automatic mode can use CPU; strict GPU mode fails if a supported hardware adapter is unavailable. Do not start all GPU profiles simultaneously: renderer services share the configured port. Direct `docker compose up --build` starts the basic profile and does not perform the launcher's automatic hardware selection. Projects and PostgreSQL volumes are preserved while switching.
 
 ## Regional example
 
 The example uses a current **complete OSM PBF snapshot**, PostgreSQL/PostGIS, Osmium Tool and the same Rust engine. New managed imports use Osmium thematic physical partitions; previously imported Flex generations and saved projects remain readable without automatic reimport. There is no fixed region.
 
-1. Put your PBF in `examples/store/vector/region.osm.pbf`, or set `OSM_PBF` in the ignored `examples/.env.local` (absolute Windows paths use forward slashes).
+1. The default pinned [Geofabrik snapshot](examples/store/vector/default-source.json) is `examples/store/vector/north-caucasus-fed-district-261229.osm.pbf`. Fresh ordinary Compose bootstrap downloads only that exact archived file if missing and the generation store is empty; it never substitutes `latest`. For another region set `MAP_PBF_DIRECTORY` and `MAP_PBF_FILE` in the ignored `examples/.env.local` (absolute Windows paths use forward slashes).
 2. The compact tracked `examples/.env` contains only essential public demo settings. Automatic and tuned defaults are loaded from `examples/config/*.env` by Compose; the commented [advanced reference](examples/config/.env.advanced) is not loaded. Keep existing custom settings in the optional ignored `.env.local`; see [configuration and migration](docs/configuration.md). Set your own strong `POSTGRES_PASSWORD` and random `MAP_READER_PASSWORD` in the ignored `.env.local`; do not commit secrets. Docker Desktop must be allowed to read the PBF directory.
 3. Use `IMPORT_MODE=auto` (default) to verify committed input/manifest, skip unchanged vector import and recover only missing verified managed assets or ANALYZE. For a new PBF, auto merges snapshots safely and retains the previous generation. Known input with changed coverage/terrain settings reports the required explicit rebuild rather than silently reimporting. `append` merges snapshots by type/ID/version; `replace` publishes a new snapshot only after complete successful preparation. Do not edit the PBF during import.
 4. Choose `DEM_MODE=auto` to retrieve real Copernicus GLO30 data for the region. Read the [Copernicus DEM license](https://documentation.dataspace.copernicus.eu/APIs/SentinelHub/Data/DEM/resources/license/License-COPDEM-30.pdf), and set `DEM_ACCEPT_COPERNICUS_LICENSE=1` only if you accept it. `manual` uses an existing local georeferenced GeoTIFF with mandatory source attribution; `off` disables terrain explicitly. Automatic terrain import fails on incomplete coverage rather than synthesizing elevations.
 
 ```dotenv
 # examples/.env.local
-OSM_PBF=C:/GIS/my-region.osm.pbf
+MAP_PBF_DIRECTORY=C:/GIS
+MAP_PBF_FILE=my-region.osm.pbf
 IMPORT_MODE=auto
 DEM_MODE=auto
 DEM_ACCEPT_COPERNICUS_LICENSE=1
 ```
 
-From the repository root:
+From the repository root (Windows, Linux or WSL):
 
 ```sh
-python3 tools/start_renderer.py --example --import-only
-python3 tools/start_renderer.py --example
-# Windows: py -3 tools/start_renderer.py --example --import-only
-#          py -3 tools/start_renderer.py --example
+cd examples
+docker compose up -d --build
 ```
 
-Studio defaults to <http://localhost:8082/> after successful preparation. The server-only invocation never starts the importer or reads the input PBF. Alternatively run `docker compose --project-directory . -f import/compose.yml run --rm --build importer` and then `docker compose up -d --build renderer` from `examples`. For a detached named import, use `docker compose --project-directory . -f import/compose.yml up -d --build` and `docker compose --project-directory . -f import/compose.yml logs -f importer`. Stop the example via `python3 tools/start_renderer.py --example --stop` before changing the region. If import fails, retain previous data, restore a known-good input/configuration and retry; do not delete volumes or use `down -v` as a repair.
+Studio defaults to <http://localhost:8082/> after successful preparation. The ordinary startup never replaces or reimports a confirmed generation. To explicitly change data, stop the renderer(s), configure the new PBF, run `docker compose run --rm -e IMPORT_MODE=append importer manual` (`replace` only when intended), then `docker compose up -d`. If preparation fails, preserve previous data; never delete volumes to repair an import. Choose the appropriate GPU profile only when hardware is available; the optional host launcher is not required for Compose startup.
 
-See [the current regional example configuration](examples/README.md) for precise import limits, manual DEM paths, storage, backup/migration and local secret handling. Files and project data reside in the example's `store` directory, while PostgreSQL uses a separate named volume. Live renderer output reflects the prepared data, not a third-party basemap.
+See [the current regional example configuration](examples/README.md) for precise import limits, manual DEM paths, storage, backup/migration and local secret handling. The [static example asset manifest](examples/store/asset-manifest.json) covers shipped 2D/3D presentation presets, SVG symbols, PBR maps, vegetation/models and provenance; `python tools/example_store.py` creates missing local copies only. Files and project data reside in the example's `store` directory, while PostgreSQL uses a separate named volume. Live renderer output reflects the prepared data, not a third-party basemap.
 
 ## Workspace guide
 

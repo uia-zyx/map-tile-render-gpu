@@ -72,10 +72,10 @@ jobs:
           classic="classic-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
           oracle="external-oracle-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
           trap 'docker rm -f "$oracle" 2>/dev/null || true; docker logs --tail 80 "$classic" || true; docker rm -f "$classic" 2>/dev/null || true; docker compose --project-directory . -f import/compose.yml logs --tail=80 db importer || true; docker compose logs --tail=80 renderer || true; docker compose --profile "*" down -v || true; docker compose --project-directory . -f import/compose.yml down -v || true' EXIT
-          python3 -m unittest -v test_direct_styles
-          docker compose --project-directory . -f import/compose.yml build importer
+          python3 -m unittest -v test_direct_styles test_compose_bootstrap
+          docker compose build importer
           docker compose build renderer
-          docker compose --project-directory . -f import/compose.yml up -d db
+          docker compose up -d --wait db
           state() { docker compose exec -T db psql -XAt -U postgres -d regional -c 'SELECT manifest FROM region_control.active'; }
           generation() { state | python3 -c 'import json,sys; print(json.load(sys.stdin)["generation"])'; }
           # Benchmark the prior released importer from immutable Git history
@@ -100,12 +100,20 @@ jobs:
             docker compose exec -T db psql -XAt -U postgres -d regional -c 'SELECT pg_database_size(current_database())' > "$RUNNER_TEMP/direct-result/legacy-db-bytes.txt"
           )
           beginning=$(date +%s%N)
-          docker compose --project-directory . -f import/compose.yml run --rm -T importer
+          # Actual one-Compose initial startup importer on the verified regional extract.
+          # Explicit local fixture avoids a network download of the optional default PBF.
+          OSM_PBF= MAP_PBF_DIRECTORY="$dir" MAP_PBF_FILE=region.osm.pbf docker compose run --rm -T importer
           elapsed=$(( ($(date +%s%N)-beginning)/1000000 ))
           echo "$elapsed" > "$RUNNER_TEMP/direct-result/direct-import-ms.txt"
           direct=$(generation)
           test "$(cat store/generations/active)" = "$direct"
           state > "$RUNNER_TEMP/direct-result/direct.json"
+          # Deliberately unavailable source. The committed SQL/store generation
+          # must boot without opening/downloading any PBF or changing the manifest.
+          OSM_PBF= MAP_PBF_DIRECTORY="$dir" MAP_PBF_FILE=missing.osm.pbf docker compose run --rm -T importer | tee "$RUNNER_TEMP/direct-result/unified-startup-skip.log"
+          grep -F 'STARTUP SKIP: committed database and generation validated; no PBF read, download or import' "$RUNNER_TEMP/direct-result/unified-startup-skip.log"
+          test "$(cat store/generations/active)" = "$direct"
+          state | cmp - "$RUNNER_TEMP/direct-result/direct.json"
           docker compose exec -T db psql -XAt -U postgres -d regional -c 'SELECT pg_database_size(current_database())' > "$RUNNER_TEMP/direct-result/direct-db-bytes.txt"
           python3 - "$RUNNER_TEMP/direct-result" <<'PY'
           import json,sys,pathlib
@@ -176,9 +184,14 @@ jobs:
             test "$(docker inspect --format '{{range .Mounts}}{{if eq .Destination "/var/lib/postgresql/data"}}{{.Name}}{{end}}{{end}}' "$original_db")" = "$original_volume"
             test "$(generation)" = "$direct"
             test "$(cat store/generations/active)" = "$direct"
-            test -z "$(docker ps -aq --filter "label=com.docker.compose.project=$COMPOSE_PROJECT_NAME" --filter "label=com.docker.compose.service=importer")"
+            test -z "$(docker ps -q --filter "label=com.docker.compose.project=$COMPOSE_PROJECT_NAME" --filter "label=com.docker.compose.service=importer")"
           }
-          docker compose up -d --no-deps renderer
+          # Exercise the actual service_completed_successfully dependency, not
+          # a renderer-only bypass. The missing input still cannot force import.
+          OSM_PBF= MAP_PBF_DIRECTORY="$dir" MAP_PBF_FILE=missing.osm.pbf docker compose up -d renderer
+          init_container=$(docker compose ps -aq importer)
+          test -n "$init_container"
+          test "$(docker inspect --format '{{.State.Status}}:{{.State.ExitCode}}' "$init_container")" = "exited:0"
           renderer_ready
           /usr/bin/python3 tests/tegola_fresh_example.py http://localhost:18084
           curl -fsS localhost:18084/api/projects/example-russian-topo/healthz > "$RUNNER_TEMP/direct-result/cache-defaults.json"

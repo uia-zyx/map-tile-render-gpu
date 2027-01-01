@@ -1,0 +1,232 @@
+#!/usr/bin/env python3
+"""One-shot Compose startup. A committed region is read-only validated, never reimported.
+
+Explicit import (manual argument) retains the existing checked staging and cutover.
+No host Python, no Docker socket, and no direct database volume access are needed.
+"""
+from __future__ import annotations
+import hashlib
+import importlib
+import json
+import os
+from pathlib import Path
+import re
+import sys
+import time
+
+# The shipped importer and static asset helper are container-local modules.
+importer = importlib.import_module("import")
+import example_store
+
+INPUT_DIR = Path("/data")
+REPO = Path("/repo")
+BOOTSTRAP_LOCK = 726592031
+MANIFEST_LIMIT = 16 * 1024**2
+
+def _safe_regular(path, max_bytes):
+    importer.regular(path, max_bytes)
+    return path
+
+def _check_tree(folder):
+    # Inspect path entries, never open PBF snapshots. The renderer rejects
+    # symlinks too; validate before authorizing a skip.
+    count = 0
+    for root, dirs, files in os.walk(folder, followlinks=False):
+        for name in dirs + files:
+            count += 1
+            if count > 10_000:
+                raise RuntimeError("Managed generation inventory too large to validate")
+            if (Path(root) / name).is_symlink():
+                raise RuntimeError("Managed generation contains a symlink; preserve store")
+
+def validate_generation(cur, state):
+    g=state["generation"]
+    folder=importer.generation_path(g)
+    if state.get("storage","postgis")!="postgis":
+        raise RuntimeError("Different source storage generation; preserve it and use its explicit maintenance path")
+    active=importer.ROOT/"active"
+    if not active.is_file() or active.is_symlink() or active.stat().st_size>32 or active.read_text().strip()!=g:
+        raise RuntimeError("Database and active pointer differ; preserve existing generation")
+    importer.verified_auto_state(cur,state,folder,allow_legacy_layout=True)
+    _check_tree(folder)
+    digest=_safe_regular(folder/"source.sha256",1024).read_text().strip()
+    if not re.fullmatch(r"[a-f0-9]{64}",digest) or state["snapshot"]["sha256"]!=digest:
+        raise RuntimeError("Managed source digest metadata differs")
+    source=json.loads(_safe_regular(folder/"source.json",MANIFEST_LIMIT).read_text())
+    registry=json.loads(_safe_regular(folder/"dem-registry.json",MANIFEST_LIMIT).read_text())
+    if source.get("sha256")!=digest or not isinstance(registry,list):
+        raise RuntimeError("Managed source/DEM provenance differs")
+    ledger=state.get("artifacts")
+    config=folder/"style"/"config.json"
+    legacy=not (folder/"style").is_dir() and (folder/"config.json").is_file()
+    if legacy:
+        if ledger is not None:
+            raise RuntimeError("Legacy layout conflicts with committed artifact ledger; preserve generation")
+        config=folder/"config.json"
+    style=json.loads(_safe_regular(config,MANIFEST_LIMIT).read_text())
+    if not isinstance(style.get("layers"),list) or not style["layers"]:
+        raise RuntimeError("Missing or invalid renderer style")
+    tables=style["catalog"]["sources"][0]["tables"]
+    if {t["table"] for t in tables}!={"planet_osm_polygon","planet_osm_line","planet_osm_point"} or any(
+        t["schema"]!=importer.schemas(g)[3] for t in tables):
+        raise RuntimeError("Renderer style does not select the committed generation")
+    # Verify derived artifacts without re-reading the committed OSM snapshot,
+    # regenerating terrain, or opening the input PBF. Older manifests have no
+    # artifact ledger and remain readable after metadata/inventory checks.
+    expected=importer.artifact_paths(state["terrain"])
+    if ledger is not None:
+        if not isinstance(ledger,dict) or set(ledger)!=set(expected):
+            raise RuntimeError("Managed artifact ledger differs")
+        deadline=time.monotonic()+900
+        for name,limit in expected.items():
+            entry=ledger[name]
+            if not isinstance(entry,dict) or type(entry.get("bytes")) is not int or entry["bytes"]<=0 or not isinstance(entry.get("sha256"),str) or not re.fullmatch(r"[a-f0-9]{64}",entry["sha256"]):
+                raise RuntimeError("Invalid managed artifact ledger")
+            importer.validate_artifact(folder/name,name,limit,ledger,deadline)
+    elif not legacy:
+        for name,limit in expected.items():
+            _safe_regular(folder/name,limit)
+    password=os.environ["MAP_READER_PASSWORD"]
+    cur.execute("SELECT rolname,rolsuper,rolcreaterole,rolcreatedb,rolreplication FROM pg_roles WHERE rolname='region_reader'")
+    role=cur.fetchone()
+    if not role or any(role[1:]):
+        raise RuntimeError("Managed read-only database role missing or privileged; explicit repair required")
+    # Probe the configured password without calling the importer role-creation
+    # routine. Startup validation must never change existing privileges.
+    reader=importer.psycopg2.connect(user="region_reader",password=password,connect_timeout=15)
+    try:
+        with reader.cursor() as probe:
+            probe.execute("SELECT 1")
+            if probe.fetchone()[0]!=1:raise RuntimeError("Managed reader probe failed")
+    finally:reader.close()
+    schema=importer.schemas(g)[3]
+    cur.execute("SELECT has_schema_privilege('region_reader',%s,'USAGE'),has_schema_privilege('region_reader',%s,'CREATE')",(schema,schema))
+    usage,create=cur.fetchone()
+    if not usage or create:
+        raise RuntimeError("Managed read-only schema privilege differs")
+    for table in ("planet_osm_polygon","planet_osm_line","planet_osm_point"):
+        relation=schema+"."+table
+        cur.execute("""SELECT has_table_privilege('region_reader',%s,'SELECT'),
+                       has_table_privilege('region_reader',%s,'INSERT,UPDATE,DELETE,TRUNCATE')""",(relation,relation))
+        read,write=cur.fetchone()
+        if not read or write:
+            raise RuntimeError("Managed read-only relation privilege differs")
+    return g
+
+def committed_generation():
+    """Return a fully validated existing generation, or None for a truly empty store."""
+    root=importer.ROOT
+    if not root.is_dir() or root.is_symlink() or not os.access(root,os.W_OK):
+        raise RuntimeError("Generation store missing or not writable; set MAP_UID/MAP_GID to the owner")
+    conn=importer.psycopg2.connect("",connect_timeout=15)
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT pg_try_advisory_lock(%s)",(BOOTSTRAP_LOCK,))
+            if not cur.fetchone()[0]:
+                raise RuntimeError("Another importer is active; wait for its completion")
+            # read_state validates the control marker and staged list. Its
+            # temporary first-time control tables are rolled back before the
+            # actual importer takes its own lock and commits them.
+            state=importer.read_state(cur)
+            if state is None:
+                if any(p.name not in (".gitkeep",".keep") for p in root.iterdir()):
+                    raise RuntimeError("Database is empty but generation store is not; preserve both and inspect")
+                conn.rollback()
+                return None
+            g=validate_generation(cur,state)
+            conn.rollback()
+            return g
+    finally:
+        # Release advisory lock deterministically before starting import.main.
+        conn.close()
+
+def _basename(name):
+    if not isinstance(name,str) or not name.endswith(".osm.pbf") or len(name)>240 or name in (".","..") or "/" in name or "\\" in name or "\x00" in name:
+        raise RuntimeError("MAP_PBF_FILE must be a basename ending in .osm.pbf")
+    return name
+
+def resolve_input_name():
+    explicit=os.environ.get("MAP_PBF_FILE","").strip()
+    legacy=os.environ.get("RMS_LEGACY_OSM_PBF","").strip().replace("\\","/")
+    default_legacy={"","./store/vector/region.osm.pbf","store/vector/region.osm.pbf",
+                    "./store/vector/"+example_store.DEFAULT_NAME,"store/vector/"+example_store.DEFAULT_NAME}
+    if explicit:
+        name=_basename(explicit)
+        # Tracked defaults may coexist with a new explicit override. Two
+        # different operator-selected paths must not silently pick one.
+        if legacy not in default_legacy and (os.environ.get("RMS_PBF_CUSTOM_DIR","") or legacy not in ("./store/vector/"+name,"store/vector/"+name)):
+            raise RuntimeError("Conflicting custom OSM_PBF and MAP_PBF_FILE; remove the legacy override")
+        return name
+    if os.environ.get("RMS_PBF_CUSTOM_DIR",""):
+        raise RuntimeError("Set MAP_PBF_FILE when using MAP_PBF_DIRECTORY")
+    if legacy:
+        prefix=next((p for p in ("./store/vector/","store/vector/") if legacy.startswith(p)),None)
+        if prefix is None:
+            raise RuntimeError("For a custom host OSM_PBF set MAP_PBF_DIRECTORY and MAP_PBF_FILE")
+        name=_basename(legacy[len(prefix):])
+        # Preserve the old example's default file, but if absent use the
+        # reviewed immutable default rather than an arbitrary latest URL.
+        if name=="region.osm.pbf" and not (INPUT_DIR/name).exists() and not (INPUT_DIR/name).is_symlink():
+            return example_store.DEFAULT_NAME
+        return name
+    # Keep a user-provided legacy default when it already exists.
+    if (INPUT_DIR/"region.osm.pbf").exists() or (INPUT_DIR/"region.osm.pbf").is_symlink():return "region.osm.pbf"
+    return example_store.DEFAULT_NAME
+
+def prepare_input(allow_download):
+    if not INPUT_DIR.is_dir() or INPUT_DIR.is_symlink():
+        raise RuntimeError("PBF directory is missing or invalid")
+    source=INPUT_DIR/resolve_input_name()
+    if source.is_symlink():
+        raise RuntimeError("PBF symlink is not allowed")
+    if not source.exists():
+        if not allow_download or source.name!=example_store.DEFAULT_NAME:
+            raise RuntimeError("Selected PBF is missing; place it in MAP_PBF_DIRECTORY")
+        example_store.download_default_to(source)
+    if not source.is_file() or source.is_symlink():
+        raise RuntimeError("PBF must be a regular file")
+    if source.name==example_store.DEFAULT_NAME:
+        # Even a manually placed or race-winner pinned filename is checked
+        # against the published exact byte count and checksum.
+        if source.stat().st_size!=example_store.DEFAULT_BYTES:
+            raise RuntimeError("Pinned PBF size mismatch; existing file preserved")
+        digest=hashlib.md5(usedforsecurity=False)
+        with source.open("rb") as f:
+            while block:=f.read(1024*1024):digest.update(block)
+        if digest.hexdigest()!=example_store.DEFAULT_MD5:
+            raise RuntimeError("Pinned PBF checksum mismatch; existing file preserved")
+    return source
+
+def main(argv=None):
+    argv=list(sys.argv[1:] if argv is None else argv)
+    if argv not in ([],["manual"]):
+        raise RuntimeError("Usage: importer [manual]; use explicit IMPORT_MODE=append/replace for maintenance")
+    manual=argv==["manual"]
+    old=committed_generation()
+    stats=example_store.prepare_assets(REPO)
+    print("Static example assets:",stats,flush=True)
+    if old is not None and not manual:
+        print("STARTUP SKIP: committed database and generation validated; no PBF read, download or import",flush=True)
+        return
+    # Automatic startup on an empty store may download only the pinned source.
+    # An existing generation is imported into only by the explicit manual command.
+    source=prepare_input(allow_download=old is None and not manual)
+    importer.SOURCE=source
+    if not manual:
+        os.environ["IMPORT_MODE"]="auto"
+        os.environ["RMS_BOOTSTRAP_FIRST_ONLY"]="1"
+    else:
+        os.environ.pop("RMS_BOOTSTRAP_FIRST_ONLY",None)
+        print("Explicit import requested; stop all renderers before cutover",flush=True)
+    importer.main()
+    if committed_generation() is None:
+        raise RuntimeError("Importer did not publish a validated generation")
+    print("STARTUP READY: validated regional generation",flush=True)
+
+if __name__=="__main__":
+    try:main()
+    except Exception as exc:
+        # Existing importer error contract: no SQL/credential dumps, preserve
+        # the previous active pointer and stop dependent renderer startup.
+        print("Example startup failed:",type(exc).__name__,str(exc),file=sys.stderr)
+        sys.exit(1)

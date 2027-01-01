@@ -211,7 +211,7 @@ def source_payload(snapshot,bbox,profile="flex"):
             "actual_node_bbox":snapshot["actual_node_bbox"],"selected_render_bbox":bbox,
             "import_method":"Osmium Tool 1.18.0 / PostGIS (thematic physical partitions)" if profile=="osmium" else "osm2pgsql 2.1.1 Flex / PostGIS (direct three tables)"}
 
-def verified_auto_state(cur,state,folder):
+def verified_auto_state(cur,state,folder,allow_legacy_layout=False):
     # A missing/damaged disk manifest, unexpected relation, or symlink is an
     # interrupted/modified generation. Never infer provenance from remaining files.
     if not folder.is_dir() or folder.is_symlink():raise RuntimeError("AUTO: active generation folder missing; preserve database and inspect store")
@@ -225,7 +225,7 @@ def verified_auto_state(cur,state,folder):
         raise RuntimeError("AUTO: managed SQL inventory differs; preserve generation; inspect database")
     if state.get("settings",{}).get("import_profile")=="osmium":
         osmium_thematic.validate_inventory(cur,schemas(state["generation"])[3],state["inventory"])
-    if not (folder/"style").is_dir() and (folder/"config.json").exists():
+    if not allow_legacy_layout and not (folder/"style").is_dir() and (folder/"config.json").exists():
         raise RuntimeError("AUTO: legacy generation layout requires explicit migration; preserve files")
     for kind in ("style","vector","raster"):
         directory=folder/kind
@@ -505,6 +505,11 @@ def main():
                 if not cur.fetchone()[0]:
                     raise ValueError("New imports use Osmium; remove OSM_IMPORT_PROFILE=flex and OSM_NODE_STORE=postgres (use auto)")
             old=read_state(cur)
+            # One-shot Compose startup authorizes only the first import. A
+            # concurrent cutover after its initial empty-store check must
+            # never turn the startup request into an automatic append.
+            if os.environ.get("RMS_BOOTSTRAP_FIRST_ONLY")=="1" and old is not None:
+                raise RuntimeError("A generation became active during startup; retry startup without reimport")
             print("New generation import profile:",profile,flush=True)
             if not automatic:conn.commit()
             if automatic:

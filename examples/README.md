@@ -2,111 +2,74 @@
 
 > Отдельный пример экспериментальных 3D PNG-тайлов и синтетических спутниковых эффектов на реальных данных Monaco: [scene3d](scene3d/README.md). Он запускается независимо и не требует PostGIS/Tegola.
 
-Пример имеет два независимых Compose: `import/compose.yml` (PostgreSQL/PostGIS + Osmium Tool) и `compose.yml` (тот же PostGIS + Rust renderer). Геоданные не привязаны к конкретному городу. Выберите свой **текущий полный OSM PBF** (не дифф .osc, не история, не векторный тайл MVT).
+Для обычного регионального примера достаточно **одного `examples/compose.yml`**: PostgreSQL/PostGIS, одноразовая подготовка/импорт Osmium и Rust renderer запускаются в правильном порядке. Python на хосте не нужен. Геоданные не привязаны к конкретному городу; для собственного региона используйте полный OSM PBF (не .osc, не история, не MVT).
 
 > Экспериментальный выбор хранилища исходных данных: PostGIS (по умолчанию), [ClickHouse и пространственный GeoParquet + DuckDB](import/storage/README.md). Альтернативы используют отдельное поколение и Compose-профили; существующие проекты не перезаписываются.
 
 > **Единственный путь нового управляемого импорта — [Osmium Tool → тематические физические таблицы PostGIS](import/OSMIUM.md).** Старые поколения Flex и проекты остаются доступными без повторного импорта; для явной миграции удалите устаревшие OSM_IMPORT_PROFILE=flex и OSM_NODE_STORE=postgres. Неполные relations отображаются в отчёте, исходный PBF сохраняется.
 
-## Быстрый запуск
+## Быстрый запуск: один Compose
 
-`.env` уже готов: положите свой OSM PBF в `store/vector/region.osm.pbf`. В нём только путь PBF, импорт, рельеф, порт/рендер, необязательный поиск и известные демонстрационные пароли. Остальные настройки уже заданы в общих файлах `config/renderer.env`, `config/postgres.env`, `config/importer.env`, автоматически подключаемых через `env_file` и рассчитываются по ресурсам автоматически; подробный справочник [`.env.advanced`](config/.env.advanced) не загружается. PostgreSQL не публикует порт, renderer привязан к localhost. Для собственных паролей, ключа AI, другого пути или режима создайте игнорируемый `.env.local`; не записывайте секреты в отслеживаемый `.env`. Запуск через скрипт автоматически подключит `.env.local`, только если файл существует. При обновлении сохраните свои прежние значения в `.env.local`; не перезаписывайте изменённый `.env` или уже существующий `.env.local`. [Настройка и миграция](../docs/configuration.md).
+Из папки `examples`, на Windows PowerShell, Linux или WSL:
+
+```sh
+docker compose up -d --build
+```
+
+Откройте **http://localhost:8082/** после готовности сервисов. На чистом store одноразовый importer сначала подготавливает недостающие статические ресурсы, проверяет/загружает входной PBF, импортирует его в тематические таблицы PostGIS и публикует валидное поколение; renderer запускается после успешной подготовки. На уже импортированном региональном примере исходный PBF больше не требуется: существующее проверенное поколение используется без скачивания, переимпорта и перезаписи данных. Неполное/повреждённое состояние не считается пустым. Для диагностики:
+
+```sh
+docker compose ps -a
+docker compose logs -f importer
+```
+
+По умолчанию используется архив **North Caucasus Federal District от 29.12.2026**, `store/vector/north-caucasus-fed-district-261229.osm.pbf`. [Метаданные источника и контрольная сумма](store/vector/default-source.json). При первом чистом запуске, когда именно этот файл отсутствует, загружается точный [архив Geofabrik](https://download.geofabrik.de/russia/north-caucasus-fed-district/north-caucasus-fed-district-261229.osm.pbf) (130 332 838 байт, MD5 `6156c2f84bee80193ef752e6fa86bd2a`). Замены на `latest` нет; если архив более недоступен, положите оригинальный файл самостоятельно. Существующий пользовательский PBF не заменяется. Опциональный прежний локальный `OSM_PBF` учитывается для файлов в каталоге `store/vector`; для произвольного региона/пути используйте новый явный каталог и имя файла.
+
+В коротком `examples/.env` — основные публичные настройки; служебные значения подключаются через `config/*.env`. Для собственного региона или секретов используйте игнорируемый `.env.local`:
 
 ```dotenv
-# Windows Docker Desktop: абсолютный путь с прямыми слешами
-OSM_PBF=C:/GIS/my-region.osm.pbf
-# Linux: OSM_PBF=/srv/gis/my-region.osm.pbf
+# Windows Docker Desktop: абсолютный каталог с прямыми слешами
+MAP_PBF_DIRECTORY=C:/GIS
+MAP_PBF_FILE=my-region.osm.pbf
+# Linux: MAP_PBF_DIRECTORY=/srv/gis
 IMPORT_MODE=auto
 DEM_MODE=auto
+# Только после ознакомления с лицензией Copernicus:
 DEM_ACCEPT_COPERNICUS_LICENSE=1
 ```
 
-В `POSTGRES_PASSWORD` задайте собственный сильный пароль; для `MAP_READER_PASSWORD` используйте случайные 20–128 символов из букв, цифр, `_`, `-`. Уникальные рабочие пароли не входят в репозиторий. Замените демонстрационные до первого запуска, особенно на многопользовательской машине. `OSM_SHA256` опционально фиксирует контрольную сумму исходного PBF; фактический SHA256 всегда проверяется и записывается. Windows Docker Desktop должен иметь доступ к диску/каталогу с PBF. Пример не создаёт отсутствующие пути автоматически.
-
-### Один запуск нового примера
-
-Из корня репозитория:
+Для ручного Compose с локальными overrides:
 
 ```sh
-python tools/start_renderer.py --example --setup --open
+docker compose --env-file .env --env-file .env.local up -d --build
 ```
 
-После изменения кода или `git pull` добавьте `--build`, чтобы не использовать прежний локальный образ:
+Включайте второй `--env-file` только если файл существует. Не перезаписывайте старые значения `.env` или `.env.local`. Для новой установки задайте собственный сильный `POSTGRES_PASSWORD`, а `MAP_READER_PASSWORD` — случайные 20–128 символов из букв, цифр, `_`, `-`. Для существующей установки оставьте действующие пароли. PostgreSQL не публикуется, renderer привязан к localhost. `OSM_SHA256` опционально фиксирует контрольную сумму входного файла; фактический SHA256 записывается импортёром. [Настройка и миграция](../docs/configuration.md).
+
+### GPU и обновление
 
 ```sh
-python tools/start_renderer.py --example --setup --build --open
+# CUDA
+docker compose --profile gpu-cuda up -d --build renderer-cuda
+# NVIDIA WGPU
+docker compose --profile gpu-nvidia up -d --build renderer-nvidia
+# Явный CPU
+docker compose --profile cpu up -d --build renderer-cpu
 ```
 
-Это обычная сборка с BuildKit, не `--no-cache`: зависимости, постоянный Cargo target, Go build cache и npm cache переиспользуются. Оптимизации Rust release (thin LTO) сохранены. Изменение Studio не пересобирает Rust; изменение серверного кода пересобирает нужный Rust crate, но не npm и не Tegola. Не очищайте builder cache между небольшими исправлениями.
+Выберите один renderer, так как используется общий порт. Перед сменой режима остановите прежний сервис; существующее поколение и база остаются. `--build` использует BuildKit и кэши зависимостей Rust, Go и npm. Не используйте `--no-cache` или `down -v` ради обычного обновления. Необязательный launcher сохраняет проверки GPU и управление подготовленной картой, но для стандартного запуска он не нужен.
 
-**Уже импортированный регион, без Python.** Из `examples` достаточно выполнить одну команду Docker Compose:
+### Явный импорт или смена региона
+
+Обычный `docker compose up` не переимпортирует готовую карту даже при изменении настройки PBF. Только при осознанном добавлении/замене данных остановите renderer, задайте нужный PBF и запустите явный импорт:
 
 ```sh
-docker compose up -d --build renderer-cpu
+docker compose --profile '*' stop renderer renderer-cpu renderer-nvidia renderer-drm renderer-wslg renderer-cuda
+docker compose run --rm -e IMPORT_MODE=append importer manual
+docker compose up -d
 ```
 
-Для явно выбранного GPU замените имя сервиса на `renderer-cuda`, `renderer-nvidia` или `renderer-drm`; одновременно должен работать только один renderer. При смене режима сначала остановите прежний сервис. Команда не подключает PBF и не повторяет импорт. Для первого импорта по-прежнему используйте безопасный setup launcher либо отдельную команду импортёра ниже: объединение обоих Compose без такой проверки может запустить новый импорт и требует наличие исходного файла даже при готовом поколении.
-
-Launcher импортирует PBF только если каталог поколений действительно пуст, проверяет публикацию `active`, автоматически выбирает renderer и проверяет готовую базовую карту Tegola. Существующее поколение не импортируется повторно. Повреждённый или неоднозначный store не перезаписывается; используйте явный импорт после проверки. Для старого сохранённого проекта без доступного поколения нужен отдельный осознанный выбор. Два Compose и их ручные команды также остаются доступными.
-
-### 1. Импорт данных — только при необходимости
-
-Из папки `examples` (один и тот же `.env` для обоих файлов):
-
-```sh
-docker compose --project-directory . -f import/compose.yml run --rm --build importer
-```
-
-Команда завершается после импорта, PostGIS остаётся запущенным. Для фоновой
-загрузки (например, через графический интерфейс Docker Desktop):
-
-```sh
-docker compose --project-directory . -f import/compose.yml up -d --build
-docker compose --project-directory . -f import/compose.yml logs -f importer
-```
-
-Дождитесь `Ready generation` или `SKIP: verified input already present` и
-успешного завершения importer. Импортёр не запускает сервер.
-
-### 2. Сервер — запускается независимо, без PBF
-
-Из корня репозитория запустите `start.cmd` (Windows) или `./start.sh` (Linux/WSL), выберите **Региональный пример**, затем нужный рендер. Готовые образы используются повторно; импорт не запускается. Прямой Compose остаётся доступен:
-
-```sh
-# Собрать только нужный образ один раз (взаимоисключающие варианты):
-docker compose build renderer-cpu
-docker compose build renderer-cuda
-# Запустить нужный уже собранный образ (старый renderer предварительно остановить):
-docker compose up -d --no-build renderer-cpu
-# или docker compose up -d --no-build renderer-cuda
-```
-
-Выберите только один renderer, поскольку все профили используют один порт. Лучше переключать с помощью меню или launcher: они останавливают только прежний renderer после проверки нового. Разные теги CPU/WGPU/CUDA не заменяют друг друга.
-Обычный запуск сервера больше не имеет зависимости от importer и не
-открывает входной PBF, не запускает загрузку DEM и не пересобирает БД.
-Если активное поколение ещё не подготовлено, сервер завершается с сообщением
-`No validated active regional generation`. После успешного импорта можно
-сменить местоположение исходного PBF; управляемый снимок остаётся в store.
-
-Из корня репозитория можно использовать launcher (проверяет GPU отдельно
-и автоматически подключает `.env.local`, если файл существует):
-
-```sh
-python tools/start_renderer.py --example --import-only
-python tools/start_renderer.py --example
-# явный аппаратный CUDA, без тихого отката на CPU:
-python tools/start_renderer.py --example --mode cuda
-```
-
-Studio: http://localhost:8082/. Оба Compose используют один проект
-`map-regional` (или заданный `COMPOSE_PROJECT_NAME`), тот же контейнер db,
-именованный том PostgreSQL `regional_database`, сеть и host store. Не
-меняйте имя проекта между двумя командами. Предупреждение Compose об
-«orphan» другого файла нормально; не используйте `--remove-orphans`,
-`COMPOSE_REMOVE_ORPHANS=true` или `down -v`. Ни один из двух запусков
-не удаляет другой контейнер, том или карту. Если используете `.env.local`
-с plain Compose, добавьте `--env-file .env --env-file .env.local` перед
-`run` / `up` в обеих командах.
+Для замены вместо добавления укажите `IMPORT_MODE=replace`. Новый регион публикуется только после подготовки; старая карта и пользовательские данные не удаляются при ошибке. Рельеф реальный только при наличии допустимого источника и принятии условий лицензии; по умолчанию `DEM_ACCEPT_COPERNICUS_LICENSE=0`, поэтому векторный импорт может завершиться без DEM с явной причиной в manifest. Синтетический рельеф не подставляется.
 
 ### Готовая карта Tegola после запуска
 
@@ -160,6 +123,10 @@ docker compose up -d --no-deps --force-recreate renderer
 `1`. При использовании старой версии Compose можно явно задать
 `MAP_EXAMPLE_SEED_PRESETS=1` перед пересозданием renderer. Корневой
 `compose.yml` без регионального примера не изменён.
+
+### Готовые региональные 3D проекты и галерея
+
+В обычном региональном примере после проверенной подготовки доступны отдельные редактируемые проекты `scene-natural` (рельеф и объёмная природа), `scene-aerial` (синтетический спутниковый вид), `scene-cartographic`, `scene-night`, `scene-terrain`. Выберите проект, переключитесь на **3D PNG** и откройте настройки камеры → **Готовые примеры рендера**: 69 рецептов, из которых 58 не требуют спутниковой подложки, а 11 гибридных используют только явно подключённые реальные геопривязанные снимки. В **Галерея примера 3D → Сгенерировать примеры текущего региона** сервер последовательно рендерит четыре варианта оформления одного и того же текущего географического тайла (четыре реальные PNG-картинки, не четыре разных участка). Это не статические картинки Monaco и не наблюдение спутника. Отдельный `scene3d` Compose не требуется; те же встроенные PBR-материалы, деревья, модели и погодные профили доступны из обычного примера. Реальный DEM используется, только когда он действительно импортирован; для загрузки Copernicus необходима явная `DEM_ACCEPT_COPERNICUS_LICENSE=1` после чтения лицензии.
 
 ## Быстрая работа PostgreSQL без повторного импорта
 
@@ -245,9 +212,9 @@ Compose при изменении конфигурации пересоздас�
 
 ```sh
 docker compose --profile '*' stop renderer renderer-cpu renderer-nvidia renderer-drm renderer-wslg renderer-cuda
-# отредактируйте OSM_PBF и IMPORT_MODE в .env
-docker compose --project-directory . -f import/compose.yml run --rm --build importer
-docker compose up -d --build renderer
+# Укажите MAP_PBF_DIRECTORY / MAP_PBF_FILE в .env.local
+docker compose run --rm -e IMPORT_MODE=append importer manual
+docker compose up -d
 ```
 
 Если импорт новой карты завершился ошибкой, верните предыдущий PBF и параметры, запустите снова. При принудительном завершении контейнера в момент загрузки может остаться незавершённое поколение; импорт остановится с явным сообщением, старые данные сохранятся. Не запускайте `down -v` для исправления ошибки. Создайте отдельный `COMPOSE_PROJECT_NAME`, если хотите независимое хранилище, и смените порт при необходимости. Операторские пользовательские данные не удаляются.
@@ -274,7 +241,8 @@ Produced using Copernicus WorldDEM-30 © DLR e.V. 2010–2014 and © Airbus Defe
 Размер полного PBF ограничивается **явным ресурсным бюджетом**, а не широтой/долготой. Обычный пример сохраняет 2 ГиБ и обычный запуск Compose. Для файлов большего размера настройте игнорируемый `.env.local` и используйте launcher:
 
 ```dotenv
-OSM_PBF=./store/vector/planet-latest.osm.pbf
+MAP_PBF_DIRECTORY=./store/vector
+MAP_PBF_FILE=planet-latest.osm.pbf
 OSM_MAX_PBF_GIB=128
 OSM_INSPECT_TIMEOUT_SECS=14400
 OSM_JOB_TIMEOUT_SECS=172800
@@ -308,18 +276,18 @@ python tools/start_renderer.py --example
 ```text
 examples/
   .env                      # короткие публичные настройки
-  compose.yml                # только server и GPU-профили
+  compose.yml                # db + одноразовый importer + server и GPU-профили
   config/                    # рабочие env_file, общая DB-конфигурация, .env.advanced
-  import/                    # отдельный Compose, Dockerfile, импорт, шаблоны
+  import/                    # Dockerfile, импорт, шаблоны; прежний тех. Compose
   scripts/                   # entrypoint, служебные скрипты
   sql/                       # обслуживающий SQL
   tests/                     # проверки и SQL probes
   .env.local                # необязательные секреты и переопределения (gitignored)
   store/
-    style/                  # собственные конфиги/стили, только чтение в renderer
+    style/                  # статические пресеты/палитры/PBR/модели и свои стили, read-only
     raster/                 # ваши GeoTIFF/снимки/локальный DEM (только чтение)
-    vector/                 # входной region.osm.pbf / GeoJSON (только чтение)
-    symbols/                # общие загруженные SVG/PNG/JPEG
+    vector/                 # north-caucasus-fed-district-261229.osm.pbf / GeoJSON (только чтение)
+    symbols/                # исходные SVG, нормализованные built-ins, свои символы
     projects/               # проекты, active.json/draft.json, assets, .patterns
     generations/
       active                # атомарный указатель текущего поколения
@@ -337,7 +305,9 @@ examples/
         vector/heights.geojson
 ```
 
-Импортёр пишет только `store/generations`; renderer читает его без права изменения и сохраняет проекты и общие символы в отдельные writable каталоги. Для собственных файлов в доверенном серверном конфиге используйте пути `/app/store/vector/…`, `/app/store/raster/…`, `/app/store/style/…`; проектные загрузки из Studio продолжают сохраняться внутри соответствующего проекта. Рабочие файлы, пользовательские данные и секреты игнорируются Git. Docker не создаёт отсутствующие bind-пути; каталоги уже находятся в репозитории. На Linux выставьте `MAP_UID=$(id -u)`, `MAP_GID=$(id -g)` в shell или в `.env.local`, чтобы importer/renderer работали от владельца каталога (по умолчанию 1000:1000). Windows Docker Desktop — используйте штатный доступ к папке с репозиторием. Автоматического chown/chmod, удаления пользовательских каталогов и слияния старых томов нет. Для ручного Compose с локальными overrides используйте одинаковые `--env-file .env --env-file .env.local` в обеих командах (импорт и сервер).
+Статические ресурсы описаны в [store/asset-manifest.json](store/asset-manifest.json). Команда `python tools/example_store.py` из корня заполняет недостающие файлы из текущей версии Git (2D/3D пресеты, SVG, CC0 PBR-материалы, деревья/трава/модели и лицензии); обычный Compose bootstrap делает то же автоматически без Python на хосте. Ресурсы уже встроены в renderer, копии служат для просмотра и редактирования, не заменяя встроенные ассеты. `python tools/example_store.py --check` только проверяет копии, `python tools/example_store.py --download-osm` отдельно загружает недостающий датированный файл без импорта. Существующие файлы остаются неизменными. Никаких фиктивных геоданных или рельефа в store: реальные DEM, контуры и региональная конфигурация создаются импортом и не отслеживаются Git.
+
+Импортёр пишет только `store/generations`; renderer читает его без права изменения и сохраняет проекты и общие символы в отдельные writable каталоги. Для собственных файлов в доверенном серверном конфиге используйте пути `/app/store/vector/…`, `/app/store/raster/…`, `/app/store/style/…`; проектные загрузки из Studio продолжают сохраняться внутри соответствующего проекта. Рабочие файлы, пользовательские данные и секреты игнорируются Git. Docker не создаёт отсутствующие bind-пути; каталоги уже находятся в репозитории. На Linux выставьте `MAP_UID=$(id -u)`, `MAP_GID=$(id -g)` в shell или в `.env.local`, чтобы importer/renderer работали от владельца каталога (по умолчанию 1000:1000). Windows Docker Desktop — используйте штатный доступ к папке с репозиторием. Автоматического chown/chmod, удаления пользовательских каталогов и слияния старых томов нет. Для ручного Compose с локальными overrides используйте одинаковые `--env-file .env --env-file .env.local` при каждом запуске.
 
 **Обновление старой версии:** остановите renderer и importer, сохраните копию старых томов и БД. Скопируйте содержимое прежнего `regional_generations` в пустой `store/generations` с указателем active и всеми файлами; старый формат поколения ещё читается. Перенесите содержимое `regional_projects` отдельно в пустой `store/projects`; старые общие паттерны из `store/projects/.patterns` можно скопировать в пустой `store/symbols` (вложенные проектные .patterns остаются в проектах). Не удаляйте старый том до проверки фактической карты. Используйте прежние пароли из локальной конфигурации, а не новые публичные defaults. Если существующий DB указывает на поколение, отсутствующее в host store, импорт остановится с явной ошибкой. Для отдельной новой региональной карты используйте отдельное Compose project name и отдельные пустые bind-папки через `MAP_GENERATIONS_HOST_DIR`, `MAP_PROJECTS_HOST_DIR`, `MAP_SYMBOLS_HOST_DIR`; каталоги должны существовать заранее. PostgreSQL сохраняется в прежнем named volume и не копируется в store.
 
@@ -567,9 +537,8 @@ OSM PBF Geofabrik (ODbL). Скачивание выполняется на се�
 а сам файл сохраняется в `<project>/online-downloads/` внутри корневой
 папки проектов. Для стандартного локального Compose это
 `examples/store/projects/<project>/online-downloads/<file>.osm.pbf`.
-Укажите **абсолютный** путь к нему в `OSM_PBF` и показанную сумму в
-`OSM_SHA256` в `examples/.env.local` и запустите явную команду импортера:
-`docker compose --env-file .env --env-file .env.local --project-directory . -f import/compose.yml run --rm --build importer`
+Укажите **абсолютный каталог** этого файла в `MAP_PBF_DIRECTORY`, имя в `MAP_PBF_FILE` и показанную сумму в `OSM_SHA256` в `examples/.env.local`. Остановите renderer и запустите явную команду импортера:
+`docker compose --env-file .env --env-file .env.local run --rm -e IMPORT_MODE=append importer manual`
 из `examples` (включайте второй `--env-file`, только если файл существует).
 Скачивание само по себе **не меняет** активное поколение или данные PostGIS.
 Лимит региональных загрузок: 2 GiB в папке проекта суммарно, максимум

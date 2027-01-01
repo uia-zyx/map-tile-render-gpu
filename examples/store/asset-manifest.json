@@ -1,0 +1,13 @@
+{
+  "schema": 1,
+  "description": "Static repository assets copied into example store without replacing operator files. Regional data, user projects and caches are deliberately excluded.",
+  "assets": [
+    {"source": "examples/import/paper-background.geojson", "destination": "vector/paper-background.geojson", "license": "project MIT; cartographic background, not geographic observations"},
+    {"source": "examples/import/relief-colors.txt", "destination": "style/relief-colors.txt", "license": "project MIT; elevation color palette"},
+    {"source": "examples/presets", "destination": "style/presets", "files": ["russian-topo.json", "osm-overview.json", "usgs-civil.json", "european-topo.json", "historical-civil-catalog.json", "README.md"], "license": "project MIT; alias-based reusable styles, not standalone region configs"},
+    {"source": "examples/presets/symbols", "destination": "symbols/originals", "patterns": ["*.svg", "manifest.json"], "license": "project-owned civilian icon and pattern artwork; see source manifest"},
+    {"source": "src/engine/material_assets", "destination": "style/assets/materials", "patterns": ["*.jpg", "*.png", "manifest.json"], "license": "Poly Haven CC0-1.0; exact bundled runtime derivatives and source/provenance manifest"},
+    {"source": "src/engine/scene_assets", "destination": "style/assets/models", "patterns": ["*.json", "*.png", "*.md"], "license": "CC0 assets and project-generated derivatives; see provenance.json, leaf_cutout_provenance.json and nature-license.md"},
+    {"source": "examples/scene3d", "destination": "style/presets-3d", "files": ["scene_presets.json", "scene_styles.json", "style.json"], "license": "project MIT; synthetic scene presentation and effects only"}
+  ]
+}

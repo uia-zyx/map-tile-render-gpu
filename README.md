@@ -73,22 +73,20 @@ CPU — независимый путь рендера. wgpu используе�
 
 ## Запуск
 
-Необходимы Docker Compose 2.24.4+ и Python 3.10+. В корне один `compose.yml`.
-Региональный пример использует два файла: `examples/import/compose.yml`
-для импорта и `examples/compose.yml` для независимого запуска сервера.
+Необходим Docker Compose 2.24.4+; Python 3.10+ только для необязательного launcher. В корне один `compose.yml`. Обычный региональный пример использует **один `examples/compose.yml`**: PostGIS, одноразовая проверка/импорт и renderer. Готовое поколение используется без повторного скачивания и импорта.
 CPU, WGPU NVIDIA/DRM, WSLg и CUDA выбираются из серверных профилей. Для автоматической проверки
 устройств и безопасного переключения используйте launcher; не запускайте
 все профили одновременно, так как рендереры используют общий порт.
 
 Linux / WSL2:
 
-**Самый простой запуск:** Windows — двойной щелчок по `start.cmd`; Linux/WSL — `./start.sh`. Выберите основную карту или готовый регион, затем Авто, CPU, WGPU или CUDA. Нужны Docker и Python 3.10+; браузер открывается только после успешной проверки сервера. Уже собранные образы используются без пересборки. Импорт региона выполняется отдельно, только при необходимости.
+**Самый простой запуск:** Windows — двойной щелчок по `start.cmd`; Linux/WSL — `./start.sh`. Выберите основную карту или готовый регион, затем Авто, CPU, WGPU или CUDA. Нужны Docker и Python 3.10+; браузер открывается только после успешной проверки сервера. Уже собранные образы используются без пересборки. Подготовка нового региона в обычном Compose выполняется автоматически; существующее поколение сохраняется.
 
 ```sh
 python3 tools/start_renderer.py
-# Региональный пример — предварительно заполните examples/.env:
-python3 tools/start_renderer.py --example --import-only
-python3 tools/start_renderer.py --example
+# Региональный пример — точный архив Северного Кавказа 29.12.2026 или свой OSM_PBF:
+cd examples
+docker compose up -d --build
 ```
 
 Короткий `examples/.env` содержит только основные параметры. Служебные defaults подключаются через `examples/config/*.env`. Расширенные настройки хранятся в [справочнике](examples/config/.env.advanced), который не загружается автоматически. Свои значения и секреты можно указать в необязательном `.env.local`; [настройка и безопасное обновление](docs/configuration.md).
@@ -97,8 +95,8 @@ Windows PowerShell:
 
 ```powershell
 py -3 tools/start_renderer.py
-py -3 tools/start_renderer.py --example --import-only
-py -3 tools/start_renderer.py --example
+cd examples
+docker compose up -d --build
 ```
 
 Откройте **http://localhost:8080/studio**. Справочник внутри — **/docs**. Порт настраивается через `MAP_PORT`.

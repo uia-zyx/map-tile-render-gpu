@@ -342,6 +342,8 @@ jobs:
         run: |
           /usr/bin/python3 -m unittest discover -s tests -p test_start_renderer.py -q
           /usr/bin/python3 -m unittest discover -s tests -p test_docker_incremental.py -q
+          /usr/bin/python3 -m unittest discover -s tests -p test_example_store.py -q
+          /usr/bin/python3 examples/tests/test_compose_bootstrap.py
           /usr/bin/python3 -m unittest discover -s tests -p test_release_docker.py -q
           /usr/bin/python3 tools/release_docker.py context-check
           /usr/bin/python3 tests/compose_profiles_smoke.py docker compose

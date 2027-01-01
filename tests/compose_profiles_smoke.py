@@ -86,7 +86,7 @@ print("Compose CLI:",subprocess.check_output([*cli,"version","--short"],text=Tru
 def validate(root_dir,example):
     file=root_dir/"compose.yml"
     default=config(file)["services"]
-    expected={"renderer","db"} if example else {"renderer"}
+    expected={"renderer","db","importer"} if example else {"renderer"}
     assert active_service_names(file)==expected
     assert environment(default["renderer"])["MAP_RENDERER"]=="auto"
     assert environment(default["renderer"])["MAP_SOURCE_REVISION"]=="compose-proof"
@@ -133,7 +133,7 @@ def validate(root_dir,example):
     else:
         expected_cuda=set()
         assert not example
-    assert set(all_services)==expected|profiles.keys()|expected_cuda
+    assert set(all_services)==expected|profiles.keys()|expected_cuda|({"file-importer"} if example else set())
     for service,profile in profiles.items():
         renderer=all_services[service]
         assert renderer["profiles"]==[profile]
@@ -147,7 +147,7 @@ def validate(root_dir,example):
         assert environment(renderer)["MAP_MVT_ENABLE"]=="1"
         assert not renderer.get("privileged",False)
         if example:
-            assert set(renderer["depends_on"])=={"db"} and renderer["depends_on"]["db"]["condition"]=="service_healthy"
+            assert set(renderer["depends_on"])=={"db","importer"} and renderer["depends_on"]["db"]["condition"]=="service_healthy" and renderer["depends_on"]["importer"]["condition"]=="service_completed_successfully"
         assert any(v["target"]=="/app/projects" for v in renderer["volumes"])
     for service,spec in all_services.items():
         if not service.startswith("renderer"):continue
@@ -165,7 +165,7 @@ def validate(root_dir,example):
             assert bool(mount.get("read_only",False))==ro and not mount["bind"].get("create_host_path",False)
         if example:
             assert "/data/source.osm.pbf" not in mounts and "/manual-dem" not in mounts
-            assert set(spec["depends_on"])=={"db"} and spec["depends_on"]["db"]["condition"]=="service_healthy"
+            assert set(spec["depends_on"])=={"db","importer"} and spec["depends_on"]["db"]["condition"]=="service_healthy" and spec["depends_on"]["importer"]["condition"]=="service_completed_successfully"
             mount=mounts["/generations"]
             assert mount["type"]=="bind" and Path(mount["source"])==root_dir/"store/generations"
             assert mount["read_only"] and not mount["bind"].get("create_host_path",False)
@@ -281,6 +281,29 @@ def validate(root_dir,example):
         import_config=config(import_file)
         imported=import_config["services"]
         serving=config(file)
+        # One public Compose starts db, one-shot import/validation and renderer.
+        startup=serving["services"]["importer"]
+        assert startup["entrypoint"]==["/usr/bin/python3","/app/compose_bootstrap.py"]
+        assert startup["depends_on"]["db"]["condition"]=="service_healthy"
+        assert startup["restart"]=="no"
+        startup_mounts={v["target"]:v for v in startup["volumes"]}
+        assert "/data/source.osm.pbf" not in startup_mounts
+        assert Path(startup_mounts["/data"]["source"])==root_dir/"store/vector"
+        assert not startup_mounts["/data"].get("read_only",False)
+        assert startup_mounts["/generations"]["source"]==next(v["source"] for v in default["renderer"]["volumes"] if v["target"]=="/generations")
+        assert all_services["file-importer"]["profiles"]==["files"]
+        assert active_service_names(file,"--profile","files")==expected|{"file-importer"}
+        old_dir=env.get("MAP_PBF_DIRECTORY");old_file=env.get("MAP_PBF_FILE")
+        try:
+            env["MAP_PBF_DIRECTORY"]="C:/GIS with spaces"
+            env["MAP_PBF_FILE"]="regional sample.osm.pbf"
+            custom=config(file)["services"]["importer"]
+            assert environment(custom)["MAP_PBF_FILE"]=="regional sample.osm.pbf"
+            assert next(v["source"] for v in custom["volumes"] if v["target"]=="/data").replace("\\","/").endswith("GIS with spaces")
+        finally:
+            for k,v in (("MAP_PBF_DIRECTORY",old_dir),("MAP_PBF_FILE",old_file)):
+                if v is None:env.pop(k,None)
+                else:env[k]=v
         assert set(imported)=={"db","importer"} and active_service_names(import_file)=={"db","importer"}
         assert imported["db"]==default["db"]
         assert str(default["db"]["shm_size"]) in ("201326592", "192m", "192M")
@@ -334,7 +357,7 @@ def validate(root_dir,example):
         assert environment(imported["importer"])["OSM_NODE_STORE"]=="auto"
         assert environment(default["renderer"])["MAP_AI_ENABLE"]=="0"
         assert environment(default["renderer"])["MAP_CPU_THREADS"]=="3"
-    print(("Regional split import/server" if example else "Root")+": profile and cache/role/opt-in checks PASS")
+    print(("Regional unified bootstrap/server" if example else "Root")+": profile and cache/role/opt-in checks PASS")
 
 assert sorted(p.relative_to(root).as_posix() for p in root.glob("compose*.yml"))==["compose.yml"]
 assert sorted(p.relative_to(root).as_posix() for p in (root/"examples").glob("compose*.yml"))==["examples/compose.yml"]
