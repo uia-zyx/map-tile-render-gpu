@@ -234,13 +234,14 @@ pub(super) async fn tile(State(app):State<Shared>,AxPath((z,x,y)):AxPath<(u8,u32
  let light_options=if !light.is_legacy()&&matches!(backend,Backend::Cpu)&&light_options.quality==0{LightingOptions{quality:1,..light_options}}else{light_options};
  let extra_halo=f64::from(sensor.required_halo(z).max(if light_options.quality!=0||light.solar().water_haze>0.{32}else{0}));
  let material_stamp=backend.material_identity(&app,&ids).map_err(fail)?;
+ let full_source=ids.iter().any(|&i|app.layers[i].cfg.style.scene3d.as_ref().is_some_and(|s|s.source_detail));
  let dem=tokio::task::spawn_blocking({let project=app.project_slug.clone();let choice=p.dem.clone();move||terrain::select_oblique_dem(project.as_deref(),choice.as_deref())}).await.map_err(|e|fail(e.into()))?.map_err(|_|bad("invalid or unavailable 3D DEM selector"))?;
  checkpoint()?;
  let terrain_kind=if dem.is_some(){"dem"}else{"flat"};
  let terrain_surface=dem.as_ref().map(terrain::ObliqueDem::surface_kind).unwrap_or("none");
  let terrain_grounding=dem.as_ref().map(terrain::ObliqueDem::grounding_mode).unwrap_or("flat");
  if real_imagery&&dem.is_none(){return Err(work_limit("3D georeferenced imagery requires a measured DEM"));}
- let render_stamp={use sha2::{Digest,Sha256};let mut h=Sha256::new();h.update(b"physical-dem-v2-flat-preview");h.update(material_stamp);if !light.is_legacy(){h.update(b"solar-directional-water-haze-v1");h.update(p.lighting.as_bytes());}if raytrace{h.update(b"cpu-bvh-photoscan-pbr-v3-foliage-transmission");if light==r::Lighting::Night{h.update(b"ray-night-direct-tint-v1");}h.update([p.shadow,p.shadow_softness,p.ambient]);h.update(p.ray_relief.to_le_bytes());}if real_imagery{h.update(imagery.stamp(&app).map_err(fail)?);if p.imagery_roofs{h.update(b"roof-source-projection-v1");}}
+ let render_stamp={use sha2::{Digest,Sha256};let mut h=Sha256::new();h.update(b"physical-dem-v2-flat-preview");h.update(material_stamp);if full_source{h.update(b"coarse-canopy-v1-source-reserved-single-tile");}if !light.is_legacy(){h.update(b"solar-directional-water-haze-v1");h.update(p.lighting.as_bytes());}if raytrace{h.update(b"cpu-bvh-photoscan-pbr-v3-foliage-transmission");if light==r::Lighting::Night{h.update(b"ray-night-direct-tint-v1");}h.update([p.shadow,p.shadow_softness,p.ambient]);h.update(p.ray_relief.to_le_bytes());}if real_imagery{h.update(imagery.stamp(&app).map_err(fail)?);if p.imagery_roofs{h.update(b"roof-source-projection-v1");}}
  if geometry_relief_cm>0{h.update(b"supplied-roof-pinned-geometry-relief-v1");h.update([geometry_relief_cm]);h.update(include_bytes!("../../engine/material_assets/roof_tiles-height-ao.png"));h.update(include_bytes!("../../engine/material_assets/concrete_wall_005-height-ao.png"));}
  update_terrain_stamp(&mut h,dem.as_ref().map(|d|&d.identity));if sensor.mode!=0{h.update(b"synthetic-optical-v5");h.update(sensor.bytes());}h.update(aa_samples.to_le_bytes());if light_options.quality!=0{h.update(b"geometry-lighting-v1");h.update(light_options.bytes());}if weather.active(){h.update(b"volumetric-cloud-v9-continuous-lod-warp");h.update(weather.bytes());h.update([cloud_type as u8]);}let result:[u8;32]=h.finalize().into();result};
  let policy=if imagery.versioned(){composite::final_source_stamp(&app,t,&ids).ok()}else{None};
@@ -267,7 +268,7 @@ pub(super) async fn tile(State(app):State<Shared>,AxPath((z,x,y)):AxPath<(u8,u32
  // The ordinary frozen Tegola generation may have exact-XYZ-only schedules;
  // do not manufacture a metatile query that its declared coverage cannot serve.
  // Local immutable vectors use 2x2 geographic tiles, encoding all four crops.
- let view=if policy.is_some()&&z>0&&!managed&&!(raytrace&&aa_samples==4){Tile::metatile(z,x&!1,y&!1,2).map_err(bad)?}else{t};
+ let view=if policy.is_some()&&z>0&&!managed&&!(full_source&&z<=15)&&!(raytrace&&aa_samples==4){Tile::metatile(z,x&!1,y&!1,2).map_err(bad)?}else{t};
  let bounds=view.bounds();let max_lat_scale=r::mercator_height(r::MAX_HEIGHT_M,bounds[1].abs().max(bounds[3].abs())+10_000.);
  let profile=if let Some(d)=&dem{Some(terrain::oblique_dem_profile(d).await?)}else{None};
  checkpoint()?;
@@ -303,6 +304,7 @@ pub(super) async fn tile(State(app):State<Shared>,AxPath((z,x,y)):AxPath<(u8,u32
              if let Some(appearance)=&mut opts.building_appearance{appearance.facade_windows=false;appearance.roof_texture=false;}
              // Keep every mapped model and placement. Select cheaper existing
              // model LOD where representable, never suppress measured positions.
+             if opts.source_detail&&opts.assets.as_ref().is_some_and(|a|a.asset==map_tile_render_gpu::engine::scene_assets::Asset::ForestMix&&a.placement==map_tile_render_gpu::engine::scene_assets::Placement::Scatter&&z<a.min_zoom){opts.assets=None;}
              if let Some(assets)=&mut opts.assets{assets.detail_zoom=22;}
           }&reduced_style}else{style};
           if let Some(opts)=&style.scene3d{
@@ -316,8 +318,8 @@ pub(super) async fn tile(State(app):State<Shared>,AxPath((z,x,y)):AxPath<(u8,u32
         Ok((mesh,stats,palette,terrain_faces))
     };
     let ((mut mesh,stats,palette,terrain_faces),detail_profile)=match build_mesh(false){
-      Ok(v)=>(v,if flat_preview{"flat-vector-preview"}else{"full"}),
-      Err(e) if geometry_relief_cm==0&&!flat_preview&&e.to_string().contains("3D triangle budget exceeded")=>{
+      Ok(v)=>{let detail=if flat_preview{"flat-vector-preview"}else if v.1.canopy_plain_fallback!=0{"reduced-decoration"}else{"full"};(v,detail)},
+      Err(e) if geometry_relief_cm==0&&!flat_preview&&(e.to_string().contains("3D triangle budget exceeded")||e.to_string().contains("DEM overlay clipping budget exceeded"))=>{
         tracing::debug!(target:"map_tile_render_gpu::oblique","retry with reduced illustrative mesh decoration");
         (build_mesh(true)?,"reduced-decoration")
       },
@@ -355,7 +357,7 @@ pub(super) async fn tile(State(app):State<Shared>,AxPath((z,x,y)):AxPath<(u8,u32
         let mut rgba=Vec::with_capacity(256*256*4);for iy in 0..256{let offset=((dy as usize*256+iy)*size+dx as usize*256)*4;rgba.extend_from_slice(&rgba_source[offset..offset+1024]);}
         result.push((Tile::new(z,view.x+dx,view.y+dy)?,Arc::new(png(&rgba)?)));
     }}
-    tracing::debug!(target:"map_tile_render_gpu::oblique",elapsed_ms=render_started.elapsed().as_secs_f64()*1000.,backend=worker_backend.label(),triangles,?submitted,?tested,?uploaded,buildings=stats.buildings,trees=stats.trees,supplied_height=stats.supplied_height,estimated_height=stats.estimated_height,inferred_levels=stats.inferred_levels,height_capped=stats.height_capped,terrain_faces,terrain_skipped=stats.terrain_skipped,road_width_tagged=stats.road_width_tagged,road_width_lanes=stats.road_width_lanes,road_width_estimated=stats.road_width_estimated,road_marking_segments=stats.road_marking_segments,asset_instances=stats.asset_instances,flat_clipped,actual_samples,visibility_culled_features=stats.visibility_culled_features,visibility_culled_assets=stats.visibility_culled_assets,shadow_only_buildings=stats.shadow_only_buildings,geometry_relief_faces=relief_report.source_faces,geometry_relief_added=relief_report.added_triangles,detail_profile,"oblique 3D render");Ok((result,actual_samples,detail_profile,relief_report))
+    tracing::debug!(target:"map_tile_render_gpu::oblique",elapsed_ms=render_started.elapsed().as_secs_f64()*1000.,backend=worker_backend.label(),triangles,?submitted,?tested,?uploaded,buildings=stats.buildings,trees=stats.trees,supplied_height=stats.supplied_height,estimated_height=stats.estimated_height,inferred_levels=stats.inferred_levels,height_capped=stats.height_capped,terrain_faces,terrain_skipped=stats.terrain_skipped,road_width_tagged=stats.road_width_tagged,road_width_lanes=stats.road_width_lanes,road_width_estimated=stats.road_width_estimated,road_marking_segments=stats.road_marking_segments,asset_instances=stats.asset_instances,canopy_aggregated=stats.canopy_aggregated,canopy_plain_fallback=stats.canopy_plain_fallback,flat_clipped,actual_samples,visibility_culled_features=stats.visibility_culled_features,visibility_culled_assets=stats.visibility_culled_assets,shadow_only_buildings=stats.shadow_only_buildings,geometry_relief_faces=relief_report.source_faces,geometry_relief_added=relief_report.added_triangles,detail_profile,"oblique 3D render");Ok((result,actual_samples,detail_profile,relief_report))
  }).await;
  checkpoint()?;
  let (outputs,actual_samples,detail_profile,relief_report)=worker.map_err(|_|work_limit("3D worker failed"))?.map_err(|e|work_limit(e.to_string()))?;

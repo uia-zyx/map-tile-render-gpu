@@ -36,6 +36,12 @@ const LARGE_MAX_WIRE:i64=64*1024*1024;
 const LARGE_MAX_RESERVATION_MIB:usize=512;
 const LARGE_TOTAL_RESERVATION_MIB:usize=1024;
 const MIB:usize=1024*1024;
+// Original 3D detail is not subject to the 2D feature-count target. A
+// memory-derived sentinel, existing wire limit and actual decoded geometry
+// limits remain hard bounds; the portal never returns a truncated scene.
+const DETAIL_MAX_FEATURES:i64=(LARGE_MAX_RESERVATION_MIB*MIB/1024) as i64;
+const DETAIL_PAGE_ROWS:i32=256;
+const DETAIL_QUERY_TIMEOUT:Duration=Duration::from_secs(60);
 pub struct LargeTileBudget{_header:tokio::sync::OwnedSemaphorePermit,_extra:Option<tokio::sync::OwnedSemaphorePermit>}
 fn large_pool()->Arc<tokio::sync::Semaphore>{
     static POOL:OnceLock<Arc<tokio::sync::Semaphore>>=OnceLock::new();
@@ -53,6 +59,20 @@ fn large_budget(total:usize,n:usize,header:tokio::sync::OwnedSemaphorePermit)->R
     // before seeing its first row. Header reservation covers that interval.
     let extra=if mib>64{Some(large_reserve(mib-64)?)}else{None};
     Ok(Arc::new(LargeTileBudget{_header:header,_extra:extra}))
+}
+fn detail_budget(total:usize,n:usize,mut header:tokio::sync::OwnedSemaphorePermit)->Result<Arc<LargeTileBudget>>{
+    let estimated=total.checked_mul(16).and_then(|v|v.checked_add(n.checked_mul(1024)?))
+        .ok_or_else(||anyhow::Error::new(SourceFailure(SourceFailureKind::FeatureBudget)))?;
+    let mib=estimated.div_ceil(MIB).max(1);
+    // Keep an actual per-scene reservation until all layers finish. The
+    // initial 64 MiB permit covers the first admitted protocol page; trim
+    // the unused portion instead of exhausting the scene on many tiny layers.
+    if mib<64{
+        let retained=header.split(mib).context("invalid original detail reservation")?;
+        drop(header);
+        return Ok(Arc::new(LargeTileBudget{_header:retained,_extra:None}));
+    }
+    large_budget(total,n,header)
 }
 const MAX_RASTER_SIZE: u32 = 2048;
 const MAX_RASTER_TEMP_BYTES: usize = 256 * 1024 * 1024;
@@ -862,6 +882,13 @@ pub async fn postgis_composite_render_data(dsn:&str,table:&TableRef,bbox:[f64;4]
     let large=std::env::var("MAP_POSTGIS_LARGE_RENDER").map_or(true,|v|v=="1");
     postgis_geojson_impl_mode(dsn,&relation,&table.geometry_column,bbox,Some((table,filter)),zoom,simplify_m,None,min_bbox_area_m2,tight_bbox,binary_geometry_enabled(),large).await
 }
+/// Original 3D optical detail, restricted to an already authorized catalog
+/// leaf. Preserve the full requested halo, filter and native coordinates;
+/// only the existing hard resource admission can reject the complete result.
+pub async fn postgis_oblique_detail_data(dsn:&str,table:&TableRef,bbox:[f64;4],filter:Option<&FilterExpr>)->Result<PostgisTileData>{
+    let relation=format!("{}.{}",table.schema,table.table);
+    postgis_geojson_impl_mode_snapshot(dsn,&relation,&table.geometry_column,bbox,Some((table,filter)),None,None,None,None,None,true,false,false,true).await
+}
 pub async fn postgis_composite_configured_data(dsn:&str,table:&str,geom:&str,bbox:[f64;4],tight_bbox:Option<[f64;4]>,zoom:Option<(&crate::geometry::FeatureZoom,u8)>)->Result<PostgisTileData>{
     postgis_geojson_impl(dsn,table,geom,bbox,None,zoom,None,None,None,tight_bbox,false).await
 }
@@ -899,7 +926,7 @@ async fn postgis_geojson_impl_mode(
     binary_transport:bool,
     large_transport:bool,
 ) -> Result<PostgisTileData> {
-    postgis_geojson_impl_mode_snapshot(dsn,table,geometry_column,bbox,catalog_filter,zoom,simplify_m,group_filters,min_bbox_area_m2,tight_bbox,binary_transport,large_transport,false).await
+    postgis_geojson_impl_mode_snapshot(dsn,table,geometry_column,bbox,catalog_filter,zoom,simplify_m,group_filters,min_bbox_area_m2,tight_bbox,binary_transport,large_transport,false,false).await
 }
 
 #[derive(Debug)]
@@ -918,7 +945,7 @@ pub(crate) async fn postgis_snapshot_data(dsn:&str,table:&TableRef,bbox:[f64;4],
     ensure!(bbox[2]-bbox[0]<=20.&&bbox[3]-bbox[1]<=20.,"embedded snapshot AOI exceeds 20 degrees on an axis");
     ensure!(!table.schema.starts_with("pg_")&&!matches!(table.schema.as_str(),"pg_catalog"|"information_schema"),"system schemas cannot be exposed");
     let relation=format!("{}.{}",table.schema,table.table);
-    postgis_geojson_impl_mode_snapshot(dsn,&relation,&table.geometry_column,bbox,Some((table,filter)),None,None,None,None,None,true,false,true).await
+    postgis_geojson_impl_mode_snapshot(dsn,&relation,&table.geometry_column,bbox,Some((table,filter)),None,None,None,None,None,true,false,true,false).await
 }
 async fn postgis_geojson_impl_mode_snapshot(
     dsn: &str,
@@ -934,6 +961,7 @@ async fn postgis_geojson_impl_mode_snapshot(
     binary_transport:bool,
     large_transport:bool,
     sdk_snapshot:bool,
+    detail_transport:bool,
 ) -> Result<PostgisTileData> {
     use crate::source_failure::{driver_failure,DriverPhase,SourceFailure,SourceFailureKind};
     validate_bbox(bbox, true)?;
@@ -948,14 +976,16 @@ async fn postgis_geojson_impl_mode_snapshot(
     let (schema, table, geom) = table_parts(table, geometry_column)?;
     // Bound the entire read path to the historical connect + query budgets.
     // Retry a stale reused socket only if BEGIN failed before any SELECT.
-    let deadline=tokio::time::Instant::now()+if group_filters.is_some(){std::time::Duration::from_secs(3)}else{crate::pg_pool::QUERY_TIMEOUT*2};
+    ensure!(!detail_transport||(catalog_filter.is_some()&&group_filters.is_none()&&zoom.is_none()&&simplify_m.is_none()&&min_bbox_area_m2.is_none()&&tight_bbox.is_none()&&binary_transport&&!sdk_snapshot&&!large_transport),"invalid original 3D detail query");
+    let query_budget=if detail_transport{DETAIL_QUERY_TIMEOUT}else{crate::pg_pool::QUERY_TIMEOUT};
+    let deadline=tokio::time::Instant::now()+if group_filters.is_some(){Duration::from_secs(3)}else{query_budget+crate::pg_pool::QUERY_TIMEOUT};
     for attempt in 0..2 {
     let connect_stage=crate::observability::Stage::start("postgis_connect");
     let mut lease=if sdk_snapshot{crate::pg_pool::acquire_unpooled_snapshot(dsn,deadline).await?}else{crate::pg_pool::acquire(dsn,deadline).await?};
     let reused=lease.reused();
     connect_stage.finish(if reused {"reused"} else {"ok"});
     let mut reconnect_begin=false;
-    let query_deadline=deadline.min(tokio::time::Instant::now()+crate::pg_pool::QUERY_TIMEOUT);
+    let query_deadline=deadline.min(tokio::time::Instant::now()+query_budget);
     let outcome=tokio::time::timeout_at(query_deadline,async{
         let metadata_stage=crate::observability::Stage::start("postgis_metadata");
         let builder=lease.client().build_transaction().read_only(true);
@@ -1071,7 +1101,19 @@ async fn postgis_geojson_impl_mode_snapshot(
         // This fast path is strictly a render transport, never an inspector or
         // a catalog permission shortcut. Unsupported geometries/budgets retry
         // the unchanged SQL within the original read-only deadline.
-        if binary_transport && large_transport && catalog_filter.is_some() && group_filters.is_none(){
+        if detail_transport{
+            // Metadata inspection sets the normal 10s limit. The bounded
+            // optical query may finish its entire result rather than abort
+            // merely because the cartographic tile limit was reached.
+            tx.batch_execute("SET LOCAL statement_timeout = '55s';")
+                .await.map_err(|e|driver_failure(e,DriverPhase::Metadata,"PostGIS detail transaction configuration failed"))?;
+            let sql=spatial_query_transport_mode(&schema,&table,&geom,(!predicate.is_empty()).then_some(predicate.as_str()),None,None,properties,None,true,true,None);
+            let max_features=DETAIL_MAX_FEATURES+1;
+            let mut detail_params=params.clone();detail_params[6]=&max_features;detail_params[7]=&LARGE_MAX_WIRE;
+            let data=read_detail_binary(&tx,&sql,&detail_params,srid).await?;
+            tx.commit().await.map_err(|e|driver_failure(e,DriverPhase::Query,"PostGIS detail transaction completion failed"))?;
+            return Ok(data);
+        }else if binary_transport && large_transport && catalog_filter.is_some() && group_filters.is_none(){
             let binary_sql=spatial_query_transport_mode(&schema,&table,&geom,(!predicate.is_empty()).then_some(predicate.as_str()),simplify_parameter,None,properties,min_bbox_parameter,true,true,exact_bounds_parameter);
             let max_features=LARGE_MAX_FEATURES+1;
             let mut large_params=params.clone();large_params[6]=&max_features;large_params[7]=&LARGE_MAX_WIRE;
@@ -1267,6 +1309,67 @@ async fn read_large_binary(tx:&tokio_postgres::Transaction<'_>,sql:&str,params:&
     if bytes.len()>MAX_TILE_BYTES{return Ok(None);}
     tracing::debug!(target:crate::observability::TARGET,request_id=crate::observability::request_id(),transport=if cacheable{"wkb"}else{"wkb_large"},payload_bytes=payload,decoded_bytes=bytes.len(),features=count,vertices=points,cacheable,query_ms=start.elapsed().saturating_sub(decode_time).as_secs_f64()*1000.,decode_ms=decode_time.as_secs_f64()*1000.,"postgis_transport");
     Ok(Some(PostgisTileData{geojson,bytes,native_srid:srid,cacheable,large_budget:if cacheable{None}else{Some(guard)}}))
+}
+
+/// Read one exact, byte-admitted SQL result in bounded protocol pages.
+/// No independent spatial subqueries (which duplicate crossing features),
+/// OFFSET ordering, partial scenes, clipped geometry or rounded JSON
+/// fallback. A single portal preserves the transaction's complete selection.
+async fn read_detail_binary(tx:&tokio_postgres::Transaction<'_>,sql:&str,params:&[&(dyn ToSql+Sync)],srid:i32)->Result<PostgisTileData>{
+    use crate::source_failure::{driver_failure,DriverPhase};
+    let header=large_reserve(64)?;
+    let reject=|message:&str|anyhow::Error::new(SourceFailure(SourceFailureKind::FeatureBudget)).context(message.to_owned());
+    let stage=crate::observability::Stage::start("postgis_detail_pages");
+    let query_error=|e|driver_failure(e,DriverPhase::Query,"PostGIS original detail page failed");
+    let statement=tx.prepare(sql).await.map_err(query_error)?;
+    let portal=tx.bind(&statement,params).await.map_err(query_error)?;
+    let mut page=tx.query_portal(&portal,DETAIL_PAGE_ROWS).await.map_err(query_error)?;
+    let first=page.first().context("missing original detail statistics")?;
+    let count:i64=first.try_get(0).context("invalid original detail count")?;
+    let total:i64=first.try_get(1).context("invalid original detail byte count")?;
+    ensure!(count>=0&&total>=0,"invalid original detail statistics");
+    if count>DETAIL_MAX_FEATURES||total>LARGE_MAX_WIRE{
+        return Err(reject(&format!("original 3D source exceeds hard memory-derived row or wire bound ({count} rows, {total} bytes)")));
+    }
+    let guard=detail_budget(total as usize,count as usize,header)?;
+    let expected=(count as usize).max(1);
+    let mut features=Vec::with_capacity(count as usize);
+    let mut rows_seen=0usize;let mut page_count=0usize;let mut wire=0usize;let mut points=0usize;let mut parts=0usize;
+    loop{
+        let complete=page.len()<DETAIL_PAGE_ROWS as usize;
+        page_count+=1;
+        for row in page.drain(..){
+            rows_seen=rows_seen.checked_add(1).ok_or_else(||reject("original 3D row count overflow"))?;
+            ensure!(rows_seen<=expected&&row.try_get::<_,i64>(0)?==count&&row.try_get::<_,i64>(1)?==total,"inconsistent original detail page statistics");
+            if count==0{
+                ensure!(row.try_get::<_,Option<Vec<u8>>>(2)?.is_none()&&row.try_get::<_,Option<String>>(3)?.is_none(),"unexpected original detail empty payload");
+                continue;
+            }
+            let wkb:Vec<u8>=row.try_get(2).context("source contains unsupported original non-2D or nonstandard geometry")?;
+            let props:String=row.try_get(3).context("missing original detail properties")?;
+            let membership:Vec<bool>=row.try_get(4)?;
+            ensure!(membership.is_empty(),"unexpected original detail membership");
+            wire=wire.checked_add(wkb.len()).and_then(|n|n.checked_add(props.len())).and_then(|n|n.checked_add(64))
+                .ok_or_else(||reject("original 3D wire size overflow"))?;
+            ensure!(wire<=total as usize&&wire<=LARGE_MAX_WIRE as usize,"original detail page exceeds admitted wire bytes");
+            let (geometry,vertices,components)=crate::postgis_wkb::decode_exact(&wkb).context("invalid or unsupported original detail geometry")?;
+            points=points.checked_add(vertices).ok_or_else(||reject("original 3D vertex count overflow"))?;
+            parts=parts.checked_add(components).ok_or_else(||reject("original 3D component count overflow"))?;
+            if points>4_000_000||parts>DETAIL_MAX_FEATURES as usize*2{return Err(reject("original 3D source exceeds hard vertex/component work budget"));}
+            let properties:geojson::JsonObject=serde_json::from_str(&props).context("invalid original detail properties")?;
+            features.push(geojson::Feature{bbox:None,geometry:Some(geometry),id:None,properties:Some(properties),foreign_members:None});
+        }
+        if complete||rows_seen==expected{break;}
+        page=tx.query_portal(&portal,DETAIL_PAGE_ROWS).await.map_err(query_error)?;
+    }
+    ensure!(rows_seen==expected&&features.len()==count as usize&&wire==total as usize,"incomplete original detail page result");
+    let geojson=GeoJson::FeatureCollection(geojson::FeatureCollection{bbox:None,features,foreign_members:None});
+    // All original-detail sources retain their actual memory reservation
+    // through scene rendering; neither their decoded JSON nor wire data is
+    // entered into the existing ordinary render cache.
+    stage.finish("ok");
+    tracing::debug!(target:crate::observability::TARGET,request_id=crate::observability::request_id(),transport="wkb_original_detail_portal",features=count,wire_bytes=wire,vertices=points,components=parts,pages=page_count,"postgis_transport");
+    Ok(PostgisTileData{geojson,bytes:Vec::new(),native_srid:srid,cacheable:false,large_budget:Some(guard)})
 }
 
 fn raster_args(
@@ -1999,6 +2102,61 @@ mod tests {
         assert_eq!(err.downcast_ref::<SourceFailure>().unwrap().0,SourceFailureKind::FeatureBudget);
         assert!(err.to_string().contains("compact feature/byte budget"),"{err}");
         eprintln!("LARGE ORDINARY PATHOLOGICAL COUNT REJECTED without partial data");
+    }
+
+    #[tokio::test]
+    async fn postgis_oblique_detail_pages_real_fixture_if_configured(){
+        let Ok(dsn)=std::env::var("MAP_TILE_TEST_POSTGIS_DSN") else{eprintln!("skipping: configured PostGIS required");return;};
+        let table=|name:&str|TableRef{id:name.into(),schema:"map_tile_test".into(),table:name.into(),geometry_column:"geom".into()};
+        let filter=FilterExpr::Lte{column:"id".into(),value:serde_json::json!(25001)};
+        let line=table("wkb_dense_lines");
+        let bbox=[37.59,55.69,37.61,55.71];
+        let mut data=postgis_oblique_detail_data(&dsn,&line,bbox,Some(&filter)).await.unwrap();
+        assert!(!data.cacheable&&data.bytes.is_empty()&&data.large_budget.is_some());
+        let GeoJson::FeatureCollection(c)=&mut data.geojson else{panic!("collection required")};
+        c.features.sort_by_key(|f|f.property("id").unwrap().as_i64().unwrap());
+        assert_eq!(c.features.len(),25001);
+        let (client,connection)=tokio_postgres::connect(&dsn,NoTls).await.unwrap();
+        let driver=tokio::spawn(async move{let _=connection.await;});
+        let rows=client.query("SELECT id,ST_AsBinary(ST_Transform(geom,4326),'NDR') FROM map_tile_test.wkb_dense_lines WHERE id<=25001 ORDER BY id",&[]).await.unwrap();
+        for (f,row) in c.features.iter().zip(&rows){
+            let id:i64=row.get(0);let wkb:Vec<u8>=row.get(1);
+            assert_eq!(f.property("id").and_then(serde_json::Value::as_i64),Some(id));
+            assert_eq!(f.geometry.as_ref().unwrap(),&crate::postgis_wkb::decode_exact(&wkb).unwrap().0,"original coordinate bits retained across pages");
+            let geojson::Value::LineString(points)=&f.geometry.as_ref().unwrap().value else{panic!("line required")};
+            assert!(points.last().unwrap()[0]>bbox[2],"crossing geometry must not be clipped");
+        }
+        let scene=crate::geometry::Scene::new_reserved(data.geojson,data.large_budget).unwrap();
+        assert_eq!(scene.metadata().feature_count,25001);assert_eq!(scene.metadata().line_parts,25001);
+        drop(scene);drop(rows);
+        // Existing 100k ordinary target is not a new artificial optical
+        // source target. All small admitted points must survive.
+        let dense=table("wkb_dense");
+        let data=postgis_oblique_detail_data(&dsn,&dense,[37.,55.,38.,56.],None).await.unwrap();
+        let GeoJson::FeatureCollection(c)=&data.geojson else{panic!("collection required")};
+        assert_eq!(c.features.len(),100001);
+        let mut ids=c.features.iter().map(|f|f.property("id").unwrap().as_i64().unwrap()).collect::<Vec<_>>();ids.sort_unstable();
+        assert_eq!(ids,(1..=100001).collect::<Vec<_>>());
+        drop(data);
+        // The real projected polygon fixture exercises the building-like
+        // payload rather than only Points. Positive filter is exact, and
+        // all 25k native polygon geometries survive source preparation.
+        let polygon=table("overview_perf_polygon");
+        let range=FilterExpr::And{children:vec![FilterExpr::Gt{column:"id".into(),value:serde_json::json!(0)},filter]};
+        let data=postgis_oblique_detail_data(&dsn,&polygon,[3.5,-1.,3.8,-0.8],Some(&range)).await.unwrap();
+        let GeoJson::FeatureCollection(c)=&data.geojson else{panic!("collection required")};
+        let mut ids=c.features.iter().map(|f|f.property("id").unwrap().as_i64().unwrap()).collect::<Vec<_>>();ids.sort_unstable();
+        assert_eq!(ids,(1..=25001).collect::<Vec<_>>());
+        let scene=crate::geometry::Scene::new_reserved(data.geojson,data.large_budget).unwrap();
+        assert_eq!(scene.metadata().feature_count,25001);assert_eq!(scene.metadata().polygon_parts,25001);
+        drop(scene);
+        let data=postgis_oblique_detail_data(&dsn,&dense,[-1.,-1.,1.,1.],None).await.unwrap();
+        assert!(matches!(data.geojson,GeoJson::FeatureCollection(ref c) if c.features.is_empty()));
+        drop(data);
+        let unsupported=table("wkb_z");
+        assert!(postgis_oblique_detail_data(&dsn,&unsupported,[-1.,-1.,2.,2.],None).await.is_err(),"non-2D original detail must never flatten or disappear");
+        driver.abort();
+        eprintln!("ORIGINAL 3D DETAIL PORTAL PASS 25001 whole crossing lines, 100001 exact points, 25001 projected polygons, empty and unsupported source verified");
     }
 
     #[tokio::test]

@@ -407,6 +407,27 @@ pub(super) async fn fetch_oblique_vector(app:&Shared,idx:usize,bbox:[f64;4],view
         return Err(SourceRenderFailure::Fatal(super::ApiErrorData::typed(axum::http::StatusCode::UNPROCESSABLE_ENTITY,"Original 3D source detail requires direct SQL, not a cartographic Tegola generation","3d_source_detail_requires_direct",false).at("tegola_source",Some(&layer.cfg.id))));
     }
     let zoom=if detail{None}else{style.feature_zoom.as_ref().map(|r|(r,view.z))};
+    if detail&&layer.cfg.source_store.is_none(){
+        if let (Some(binding),Some(dsn))=(layer.catalog_leaf.as_ref(),layer.dsn.as_deref()){
+            // Optical detail is a whole-feature acquisition, not an ordinary
+            // 2D paint read (which would cap at 20k or narrow/simplify its
+            // envelope). The catalog binding preserves its authorized filter.
+            let started=Instant::now();let cache=&app.source_cache;
+            cache.queries.fetch_add(1,Ordering::Relaxed);
+            let mut data=sources::postgis_oblique_detail_data(dsn,&binding.table,bbox,binding.filter.as_ref()).await.map_err(|e|{
+                cache.failures.fetch_add(1,Ordering::Relaxed);
+                super::observability::layer_stage("postgis_source",&layer.cfg.id,idx,started.elapsed(),"original_detail_error");
+                super::observability::source_failed(&layer.cfg.id,idx,super::observability::source_error(&e));
+                SourceRenderFailure::Fatal(fail(e).at("postgis_source",Some(&layer.cfg.id)))
+            })?;
+            cache.completed.fetch_add(1,Ordering::Relaxed);
+            if super::admission::client_cancelled(){return Err(cancelled());}
+            canonicalize(&mut data.geojson);
+            let reservation=data.large_budget.take().ok_or_else(||SourceRenderFailure::Fatal(fail(anyhow::anyhow!("original detail source missing reservation"))))?;
+            super::observability::layer_stage("postgis_source",&layer.cfg.id,idx,started.elapsed(),"original_detail_pages");
+            return Ok((FetchedVector::reserved(data.geojson,reservation),false));
+        }
+    }
     if layer.cfg.source_store.is_some()||!super::tegola_live::required(app,layer){
         return fetch_vector_diagnostic_with_tile(app,idx,bbox,zoom,None,false,Some(memo),Some(view),None,None).await.map(|raw|(raw,false));
     }

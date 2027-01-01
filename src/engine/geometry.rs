@@ -1468,9 +1468,13 @@ impl Scene {
         });
         let mut compound_work=0usize;
         let m=r::metres_per_pixel(tile.z);let mut visible:Vec<_>=self.tree.locate_in_envelope_intersecting(&AABB::from_corners([a,b],[c,d])).filter(|item|item.visible_at(style,tile.z)).collect();
-        anyhow::ensure!(visible.len()<=20_000,"3D source part budget; zoom in");
+        // Full-source optical geometry has already passed source memory,
+        // component and Scene::new_internal vertex admission. The mesh,
+        // terrain clipping, asset and raster-work limits still apply.
+        // Do not impose a second arbitrary 20k count on admitted parts.
+        anyhow::ensure!(options.source_detail||visible.len()<=20_000,"3D source part budget; zoom in");
         visible.sort_unstable_by_key(|i|i.order);
-        let mut terrain_work=0u64;let mut asset_budget=PlacementBudget::default();
+        let mut terrain_work=0u64;let mut asset_budget=PlacementBudget::default();let mut canopy_work=0usize;
         let ground=|p:[f64;2]|terrain.and_then(|dem|dem.sample_ground(p[0],p[1]));
         let ground_sampler=terrain.map(|_|&ground as &dyn Fn([f64;2])->Option<f64>);
         use super::oblique_terrain::Contribution;
@@ -1569,7 +1573,15 @@ impl Scene {
                         if is_part{stats.building_parts+=1;}
                         stats.buildings+=1;
                     }
-                    else {for p in tri.chunks_exact(3){mesh.triangle([[p[0][0],p[0][1],0.],[p[1][0],p[1][1],0.],[p[2][0],p[2][1],0.]],color,order,false)?;}stats.surfaces+=1;}
+                    else {
+                        let coarse=options.source_detail&&options.assets.as_ref().is_some_and(|v|v.asset==super::scene_assets::Asset::ForestMix&&v.placement==Placement::Scatter&&tile.z<v.min_zoom);
+                        let painted=if coarse{super::scene_assets::paint_coarse_canopy(tri,[a,b,c,d],tile.z,color,order,mesh,&mut canopy_work)?}else{false};
+                        if painted{stats.canopy_aggregated+=1;}else{
+                            if coarse{stats.canopy_plain_fallback+=1;}
+                            for p in tri.chunks_exact(3){mesh.triangle([[p[0][0],p[0][1],0.],[p[1][0],p[1][1],0.],[p[2][0],p[2][1],0.]],color,order,false)?;}
+                        }
+                        stats.surfaces+=1;
+                    }
                 },
                 Shape::Line(points) if paint.width>0.&&paint.stroke[3]>0.=>{
                     let color=options.color.unwrap_or_else(||rgb(paint.stroke));

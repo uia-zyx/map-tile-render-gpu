@@ -1650,6 +1650,33 @@
         "exposure": 0,
         "saturation": 100
       }
+    },
+    {
+      "id": "81-night-deep-grain",
+      "title": "Deep night — sensor grain",
+      "title_ru": "Глубокая ночь — шум сенсора",
+      "description": "A deliberately dark optical simulation with low ambient light, contrast and adjustable detector noise. It is not an observation of illuminated windows or real traffic.",
+      "description_ru": "Тёмная имитация оптической съёмки: слабое рассеянное освещение, контраст и настраиваемый сенсорный шум. Не наблюдение освещённых окон или реального транспорта.",
+      "project_style": "scene-night",
+      "mode": "png",
+      "requires_imagery": false,
+      "experimental": false,
+      "gallery_opt_in": true,
+      "params": {
+        "tilt": 30,
+        "lighting": "night",
+        "sensor": "optical",
+        "gsd_cm": 70,
+        "ambient": 12,
+        "light_quality": 1,
+        "blur": 2,
+        "haze": 0,
+        "noise": 12,
+        "noise_kind": 2,
+        "exposure": -85,
+        "contrast": 125,
+        "saturation": 80
+      }
     }
   ]
 }

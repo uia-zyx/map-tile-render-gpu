@@ -47,7 +47,7 @@ impl SceneStyle {
  }
 }
 #[derive(Default,Debug,Serialize)]
-pub struct SceneStats { pub supplied_height:usize, pub inferred_levels:usize,pub estimated_height:usize,pub height_capped:usize,pub buildings:usize,pub trees:usize,pub surfaces:usize,pub roads:usize,pub road_width_tagged:usize,pub road_width_lanes:usize,pub road_width_estimated:usize,pub road_width_authored:usize,pub road_marking_segments:usize,pub terrain_skipped:usize,pub asset_instances:usize,pub visibility_culled_features:usize,pub visibility_culled_assets:usize,pub shadow_only_buildings:usize,pub building_parts:usize,pub building_raised_parts:usize,pub compound_parents_suppressed:usize,pub invalid_building_dimensions:usize }
+pub struct SceneStats { pub supplied_height:usize, pub inferred_levels:usize,pub estimated_height:usize,pub height_capped:usize,pub buildings:usize,pub trees:usize,pub surfaces:usize,pub roads:usize,pub road_width_tagged:usize,pub road_width_lanes:usize,pub road_width_estimated:usize,pub road_width_authored:usize,pub road_marking_segments:usize,pub terrain_skipped:usize,pub asset_instances:usize,pub canopy_aggregated:usize,pub canopy_plain_fallback:usize,pub visibility_culled_features:usize,pub visibility_culled_assets:usize,pub shadow_only_buildings:usize,pub building_parts:usize,pub building_raised_parts:usize,pub compound_parents_suppressed:usize,pub invalid_building_dimensions:usize }
 
 #[cfg(test)]
 mod tests {
@@ -93,6 +93,18 @@ mod tests {
   }
   assert!(serde_json::to_value(SceneStyle::default()).unwrap().get("source_detail").is_none());
   assert!(serde_json::from_value::<SceneStyle>(serde_json::to_value(building).unwrap()).unwrap().source_detail);
+ }
+ #[test]fn complete_optical_source_accepts_more_than_old_twenty_thousand_parts(){
+  use geojson::{Feature,FeatureCollection,Geometry,GeoJson,Value};
+  let feature=Feature{bbox:None,geometry:Some(Geometry::new(Value::Polygon(vec![vec![vec![0.0001,0.0001],vec![0.0002,0.0001],vec![0.0001,0.0002],vec![0.0001,0.0001]]]))),id:None,properties:None,foreign_members:None};
+  let scene=Scene::new(GeoJson::FeatureCollection(FeatureCollection{bbox:None,features:vec![feature;20_001],foreign_members:None})).unwrap();
+  let tile=Tile::new(13,1<<12,(1<<12)-1).unwrap();
+  let style=Style{fill:[0.3,0.5,0.2,1.],scene3d:Some(SceneStyle{role:Role::Ground,source_detail:true,..Default::default()}),..Default::default()};
+  let mut stats=SceneStats::default();let mut mesh=Mesh::default();
+  scene.append_oblique_mesh(tile,32.,&style,false,10.,1,&mut mesh,&mut stats).unwrap();
+  assert_eq!(stats.surfaces,20_001);assert_eq!(mesh.triangles().len(),20_001);
+  let mut manual=style;manual.scene3d.as_mut().unwrap().source_detail=false;
+  assert!(scene.append_oblique_mesh(tile,32.,&manual,false,10.,1,&mut Mesh::default(),&mut SceneStats::default()).unwrap_err().to_string().contains("source part budget"));
  }
  #[test]fn s3db_parts_ground_coverage_and_real_raised_volume(){
    use crate::engine::oblique_raster::Mesh;

@@ -1396,7 +1396,7 @@ pub(super) async fn seed_example_presets(store: ProjectStore, base: Shared) -> R
     // For an attested regional example, pre-create all nine existing
     // cartographic families in addition to the comprehensive 3D catalog.
     // Generic/external catalogues keep the historical four seed contract.
-    let scenes=builtin::regional_scene_drafts(&service.base,true);
+    let scenes=builtin::regional_scene_drafts(&service.base,true,true);
     let managed_region=scenes.as_ref().is_ok_and(|drafts|!drafts.is_empty());
     let presets=if managed_region{&builtin::Preset::ALL[..]}else{&builtin::Preset::LEGACY[..]};
     for &preset in presets {
@@ -1465,14 +1465,19 @@ pub(super) async fn seed_example_presets(store: ProjectStore, base: Shared) -> R
     // Refresh only an exact, never-edited previous stock scene. Comparing
     // the whole draft protects custom source/paint/visibility/range edits,
     // even when an operator kept the original project title.
-    let legacy=builtin::regional_scene_drafts(&service.base,false).unwrap_or_default();
+    let legacy=builtin::regional_scene_drafts(&service.base,false,false).unwrap_or_default();
+    let previous=builtin::regional_scene_drafts(&service.base,true,false).unwrap_or_default();
     match scenes {
         Ok(drafts)=>for (key,draft) in drafts {
             if let Some((existing,revision))=service.store.read_active_revision(&key)?{
-                let unchanged_first=revision.as_deref().is_some_and(|r|r.starts_with("1-"))&&legacy.iter().find(|(id,_)|id==&key).is_some_and(|(_,old)|matches!((serde_json::to_value(old),serde_json::to_value(&existing)),(Ok(a),Ok(b)) if a==b));
-                if unchanged_first {
+                let matches_stock=|catalog:&[(String,ProjectDraft)]|catalog.iter().find(|(id,_)|id==&key).is_some_and(|(_,old)|matches!((serde_json::to_value(old),serde_json::to_value(&existing)),(Ok(a),Ok(b)) if a==b));
+                // The preceding automatic source-detail upgrade created rev2.
+                // No later or non-identical user draft is changed.
+                let unchanged_first=revision.as_deref().is_some_and(|r|r.starts_with("1-"))&&matches_stock(&legacy);
+                let unchanged_previous=revision.as_deref().is_some_and(|r|r.starts_with("1-")||r.starts_with("2-"))&&matches_stock(&previous);
+                if unchanged_first||unchanged_previous {
                     match service.activate_checked(&key,draft,false,None,revision,None).await {
-                        Ok(_)=>tracing::info!(target:"map_tile_render_gpu::live_projects",project=%key,"stock optical source detail upgraded"),
+                        Ok(_)=>tracing::info!(target:"map_tile_render_gpu::live_projects",project=%key,"stock optical source detail and natural coverage upgraded"),
                         Err(_)=>tracing::warn!(target:"map_tile_render_gpu::live_projects",project=%key,"stock scene upgrade skipped; existing project retained"),
                     }
                 }

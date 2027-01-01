@@ -64,7 +64,7 @@ fn source_detail_policy(id:&str,scene:&mut SceneStyle){
         scene.source_detail=true;
     }
 }
-pub(super) fn drafts(base:&Shared,source_detail:bool)->Result<Vec<(String,ProjectDraft)>>{
+pub(super) fn drafts(base:&Shared,source_detail:bool,enable_nature:bool)->Result<Vec<(String,ProjectDraft)>>{
     // Match the exact active regional attestation and original configured
     // geometry types. Arbitrary user catalog aliases never enter this seed.
     let generation=|id:&str,table:&str|base.ids.get(id).and_then(|i|base.layers.get(*i)).and_then(|layer|{
@@ -87,7 +87,7 @@ pub(super) fn drafts(base:&Shared,source_detail:bool)->Result<Vec<(String,Projec
         draft.direct_sql=true;
         if let Some(view)=&mut draft.view {view.zoom=view.zoom.clamp(14,17);}
         for node in &mut draft.nodes{
-            let ProjectNode::Layer{id,style,..}=node else{continue};
+            let ProjectNode::Layer{id,style,visible,..}=node else{continue};
             let Some(layer)=base.ids.get(id).and_then(|i|base.layers.get(*i)) else{continue};
             if matches!(layer.cfg.kind,Kind::Raster|Kind::Hillshade){continue}
             // Only the two native paper GeoJSON layers and attested OSM
@@ -104,6 +104,10 @@ pub(super) fn drafts(base:&Shared,source_detail:bool)->Result<Vec<(String,Projec
             }
             let mut scene=scene;
             if source_detail{source_detail_policy(id,&mut scene);}
+            // Physical natural polygons (bare rock, sand, shoreline, etc.)
+            // are optional in cartographic presets but belong to the stock
+            // synthetic optical scene. Do not edit the base map configuration.
+            if enable_nature&&scene.source_detail&&id=="natural-areas"{*visible=true;}
             style.scene3d=Some(scene);
         }
         draft.validate()?;

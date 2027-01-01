@@ -12,8 +12,12 @@ from regional_sources import sha
 class ReadyProjectTests(unittest.TestCase):
  def test_camera_presets_ray_and_imagery(self):
     empty=catalog();full=catalog('real-imagery');items=full['items'];ids={i['id'] for i in items}
-    self.assertEqual(len(ids),len(items));self.assertEqual(len(items),80)
+    self.assertEqual(len(ids),len(items));self.assertEqual(len(items),81)
     self.assertEqual(len(profiles()),16)
+    deep=next(i for i in items if i['id']=='81-night-deep-grain')
+    night=next(i for i in items if i['id']=='02-3d-night')
+    self.assertEqual(night['mode'],'both');self.assertEqual(deep['mode'],'png');self.assertTrue(deep['gallery_opt_in'])
+    self.assertEqual(deep['params']['lighting'],'night');self.assertLess(deep['params']['exposure'],-50);self.assertGreater(deep['params']['noise'],0)
     self.assertTrue(all(not i['available'] for i in empty['items'] if i['requires_imagery']))
     self.assertTrue(all(i['available'] and i['params']['imagery']=='real-imagery' for i in items if i['requires_imagery']))
     for i in [i for i in items if i['params'].get('renderer')=='raytrace']:
@@ -30,7 +34,7 @@ class ReadyProjectTests(unittest.TestCase):
         self.assertEqual(set(item['colors']),expected)
         self.assertNotEqual(item['colors']['land'],item['colors']['water'])
         self.assertNotEqual(item['colors']['urban'],item['colors']['forest'])
-    linked={i['project_style']:i for i in catalog()['items'] if i['id'][:2].isdigit() and int(i['id'][:2])>=70}
+    linked={i['project_style']:i for i in catalog()['items'] if i['id'][:2].isdigit() and 70<=int(i['id'][:2])<=80}
     self.assertEqual(set(linked),{p['id'] for p in new})
     self.assertTrue(all(i['available'] and not i['requires_imagery'] and i['gallery_opt_in'] for i in linked.values()))
     self.assertEqual(linked['scene-silver']['params']['sensor'],'pan')
@@ -38,7 +42,7 @@ class ReadyProjectTests(unittest.TestCase):
     self.assertEqual(linked['scene-autumn']['params']['season'],'autumn')
     self.assertEqual(linked['scene-spring']['params']['season'],'spring')
     self.assertEqual(linked['scene-ruby']['params']['sensor'],'none')
-    self.assertEqual(sum(i['available'] for i in catalog()['items']),69)
+    self.assertEqual(sum(i['available'] for i in catalog()['items']),70)
 
  def test_group_order_and_style_definitions(self):
     ids=['land','sea','forest','major-roads','streams','buildings','trees','lamps','real-imagery']

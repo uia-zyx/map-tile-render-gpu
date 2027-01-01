@@ -186,6 +186,7 @@ jobs:
           cargo test --locked pg_pool::tests::actual_reset_and_reuse_if_configured -- --nocapture
           cargo test --locked sources::tests::postgis_wkb_transport_real_fixture_if_configured -- --nocapture
           cargo test --locked sources::tests::postgis_large_ordinary_real_fixture_if_configured -- --nocapture
+          cargo test --locked sources::tests::postgis_oblique_detail_pages_real_fixture_if_configured -- --nocapture
           cargo test --locked sources::tests::postgis_bbox_plan_real_fixture_if_configured -- --nocapture
           cargo test --locked sources::tests::postgis_coarse_extent_real_fixture_if_configured -- --nocapture
           cargo test --locked catalog::tests::metadata_and_preview_real_readonly_fixture_if_configured -- --nocapture

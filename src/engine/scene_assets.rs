@@ -137,6 +137,60 @@ fn cluster_slots(asset:Asset,z:u8,density:f64)->u8{
  }
 }
 
+/// At overview scales a real crown is smaller than the sensor footprint.
+/// Paint a deterministic aggregate woodland canopy field on the exact OSM
+/// forest polygon, not invented oversized individual tree meshes. Cell
+/// colors mix two world-aligned scales; no color change outside source rings
+/// (including holes). The mosaic adds no new topography or observed data.
+const CANOPY_WORK_LIMIT:usize=60_000;
+const CANOPY_TRIANGLE_LIMIT:usize=16_384;
+fn clip_canopy_rect(input:&[[f64;2]],bounds:[f64;4])->Vec<[f64;2]>{
+ let mut poly=input.to_vec();let mut temp=Vec::with_capacity(8);
+ for (axis,limit,increasing) in [(0,bounds[0],true),(0,bounds[2],false),(1,bounds[1],true),(1,bounds[3],false)]{
+  if poly.is_empty(){break}
+  let inside=|p:[f64;2]|if increasing{p[axis]>=limit}else{p[axis]<=limit};
+  let mut last=*poly.last().unwrap();
+  for current in poly.iter().copied(){
+   if inside(last)!=inside(current){let t=(limit-last[axis])/(current[axis]-last[axis]);let mut p=[last[0]+t*(current[0]-last[0]),last[1]+t*(current[1]-last[1])];p[axis]=limit;temp.push(p);}
+   if inside(current){temp.push(current)}last=current;
+  }
+  std::mem::swap(&mut poly,&mut temp);temp.clear();
+ }
+ poly
+}
+pub(super) fn paint_coarse_canopy(tri:&[[f64;2]],bounds:[f64;4],z:u8,base:[u8;3],order:u32,mesh:&mut Mesh,work:&mut usize)->anyhow::Result<bool>{
+ let step=r::metres_per_pixel(z)*6.;
+ let mut out=Vec::new();
+ for face in tri.chunks_exact(3){
+  let clipped=clip_canopy_rect(face,bounds);if clipped.len()<3{continue}
+  let lo=|axis:usize|clipped.iter().map(|p|p[axis]).fold(f64::INFINITY,f64::min);
+  let hi=|axis:usize|clipped.iter().map(|p|p[axis]).fold(f64::NEG_INFINITY,f64::max);
+  let x0=(lo(0)/step).floor() as i64;let x1=(hi(0)/step).floor() as i64;
+  let y0=(lo(1)/step).floor() as i64;let y1=(hi(1)/step).floor() as i64;
+  let candidates=((x1-x0+1) as usize).saturating_mul((y1-y0+1) as usize);
+  *work=work.saturating_add(candidates);if *work>CANOPY_WORK_LIMIT{return Ok(false)}
+  for y in y0..=y1{for x in x0..=x1{
+   let rect=[x as f64*step,y as f64*step,(x+1) as f64*step,(y+1) as f64*step];
+   let poly=clip_canopy_rect(&clipped,rect);if poly.len()<3{continue}
+   let coarse=unit(cell_hash(x.div_euclid(4),y.div_euclid(4),0x38a9));
+   let fine=unit(cell_hash(x,y,0x1e80));
+   // Muted natural tonal variation, deliberately under the range of
+   // observed multispectral reflectance (no NDVI/forest inventory claim).
+   let factor=0.76+0.29*coarse+0.29*fine;
+   let color=base.map(|v|(f64::from(v)*factor).round().clamp(0.,255.)as u8);
+   for i in 1..poly.len()-1{
+    let [a,b,c]=[poly[0],poly[i],poly[i+1]];
+    if ((b[0]-a[0])*(c[1]-a[1])-(b[1]-a[1])*(c[0]-a[0])).abs()<1e-10{continue}
+    if out.len()>=CANOPY_TRIANGLE_LIMIT||mesh.triangles().len().saturating_add(out.len())>=r::MAX_TRIANGLES{return Ok(false)}
+    out.push(Triangle{vertices:[[a[0],a[1],0.],[b[0],b[1],0.],[c[0],c[1],0.]],color,order,lit:false,shadow:false});
+   }
+  }}
+ }
+ // Transactional decoration: never leave a partially painted polygon if
+ // a budget is reached. The caller retains its full original surface.
+ for t in out{mesh.add(t)?;}Ok(true)
+}
+
 /// Tight query window for model placements, rather than maximum 300m building
 /// padding: camera shift (<=tan 60°), cast-shadow displacement, model width.
 pub fn asset_pad(opts:&AssetPlacement,z:u8,northing:f64)->f64{
@@ -483,4 +537,21 @@ mod tests{
   assert!(width(&n,0)<width(&n,1));assert!(width(&e,0)>width(&e,1));
  }
 
+}
+
+#[cfg(test)]mod coarse_canopy_tests{
+ use super::*;
+ fn rect(b:[f64;4])->Vec<[f64;2]>{let [a,b,c,d]=b;vec![[a,b],[c,b],[c,d],[a,b],[c,d],[a,d]]}
+ #[test]fn exact_source_polygon_canopy_hole_and_budget_at_overview_zooms(){
+  for z in [11,13,14]{
+   let step=r::metres_per_pixel(z)*6.;let size=step*4.;
+   let mut tri=Vec::new();for b in [[0.,0.,size,step],[0.,3.*step,size,size],[0.,step,step,3.*step],[3.*step,step,size,3.*step]]{tri.extend(rect(b));}
+   let mut mesh=Mesh::default();let mut work=0;
+   assert!(paint_coarse_canopy(&tri,[0.,0.,size,size],z,[55,95,58],1,&mut mesh,&mut work).unwrap());
+   let mut area=0.;let mut colors=HashSet::new();
+   for t in mesh.triangles(){let[a,b,c]=t.vertices;area+=((b[0]-a[0])*(c[1]-a[1])-(b[1]-a[1])*(c[0]-a[0])).abs()/2.;let x=(a[0]+b[0]+c[0])/3.;let y=(a[1]+b[1]+c[1])/3.;assert!(!(x>step&&x<3.*step&&y>step&&y<3.*step));assert!(x>=0.&&x<=size&&y>=0.&&y<=size);colors.insert(t.color);}
+   assert!((area-12.*step*step).abs()<step*step*1e-8);assert!(colors.len()>3);assert!(work<CANOPY_WORK_LIMIT);
+   let mut exhausted=CANOPY_WORK_LIMIT;let count=mesh.triangles().len();assert!(!paint_coarse_canopy(&tri,[0.,0.,size,size],z,[55,95,58],1,&mut mesh,&mut exhausted).unwrap());assert_eq!(mesh.triangles().len(),count);
+  }
+ }
 }
