@@ -53,8 +53,17 @@ jobs:
           test -n "$original_volume"
           original_network=$(docker inspect --format '{{range $k,$v := .NetworkSettings.Networks}}{{$k}}{{end}}' "$original_db")
           test -n "$original_network"
-          # The import-only source path no longer exists. Server Compose and
-          # launcher must not bind, read, recreate or invoke an importer.
+          # The input PBF no longer exists. The unified startup validator
+          # must exit successfully without source reads, downloads or import.
+          startup_skip() {
+            local cid
+            cid=$(docker compose ps -aq importer)
+            test -n "$cid"
+            test "$(docker inspect --format '{{.State.Status}}:{{.State.ExitCode}}' "$cid")" = "exited:0"
+            docker compose logs --no-color importer | grep -F 'STARTUP SKIP: committed database and generation validated; no PBF read, download or import' >/dev/null
+            test -z "$(docker ps -q --filter "label=com.docker.compose.project=$COMPOSE_PROJECT_NAME" --filter "label=com.docker.compose.service=importer")"
+          }
+          state > "$RUNNER_TEMP/region-startup-before.json"
           mv "$dir/first.osm.pbf" "$dir/first.saved.osm.pbf"
           test ! -e "$OSM_PBF"
           docker compose up -d --no-build renderer
@@ -63,15 +72,17 @@ jobs:
           test "$(docker compose ps -q db)" = "$original_db"
           test "$(docker inspect --format '{{range .Mounts}}{{if eq .Destination "/var/lib/postgresql/data"}}{{.Name}}{{end}}{{end}}' "$(docker compose ps -q db)")" = "$original_volume"
           test "$(docker inspect --format '{{range $k,$v := .NetworkSettings.Networks}}{{$k}}{{end}}' "$(docker compose ps -q db)")" = "$original_network"
-          test -z "$(docker ps -aq --filter "label=com.docker.compose.project=$COMPOSE_PROJECT_NAME" --filter "label=com.docker.compose.service=importer")"
+          startup_skip
+          state | cmp - "$RUNNER_TEMP/region-startup-before.json"
           test "$(generation)" = "$first"
           # Repeated server start remains a serve-only operation.
           docker compose up -d --no-build renderer
           test "$(docker compose ps -q db)" = "$original_db"
           test "$(generation)" = "$first"
           test ! -e "$OSM_PBF"
-          test -z "$(docker ps -aq --filter "label=com.docker.compose.project=$COMPOSE_PROJECT_NAME" --filter "label=com.docker.compose.service=importer")"
-          echo "Split Compose reused exact database container, volume and network; server started and restarted without input PBF or importer."
+          startup_skip
+          state | cmp - "$RUNNER_TEMP/region-startup-before.json"
+          echo "Unified Compose reused the exact database container, volume, network and manifest; one-shot startup validated and exited 0 without input PBF or import."
           test "$(cat store/generations/active)" = "$first"
           test -s "store/generations/$first/vector/source.osm.pbf"
           test -s "store/generations/$first/vector/contours.geojson"
@@ -249,11 +260,13 @@ jobs:
           cmp "$RUNNER_TEMP/region-result/first.png" "$RUNNER_TEMP/region-result/replaced.png"
           # Exact configured regional CPU launcher switches services only.
           before_switch=$(generation)
+          state > "$RUNNER_TEMP/region-switch-before.json"
           mv "$dir/first.osm.pbf" "$dir/first.saved.osm.pbf"
           /usr/bin/python3 ../tools/start_renderer.py --example --mode cpu --skip-build --project-name "$COMPOSE_PROJECT_NAME"
           test "$(generation)" = "$before_switch"
           test ! -e "$OSM_PBF"
-          test -z "$(docker ps -aq --filter "label=com.docker.compose.project=$COMPOSE_PROJECT_NAME" --filter "label=com.docker.compose.service=importer")"
+          startup_skip
+          state | cmp - "$RUNNER_TEMP/region-switch-before.json"
           mv "$dir/first.saved.osm.pbf" "$dir/first.osm.pbf"
           docker compose --profile '*' ps --services --status running | grep -x renderer-cpu
           test "$(docker compose exec -T renderer-cpu cat /app/projects/.host-store-smoke)" = persisted

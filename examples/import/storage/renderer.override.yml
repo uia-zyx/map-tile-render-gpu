@@ -8,7 +8,12 @@ x-alt-env: &alt-env
   MAP_CLICKHOUSE_READ_USER: storage_reader
   MAP_CLICKHOUSE_READ_PASSWORD: "${MAP_CLICKHOUSE_READ_PASSWORD:-}"
 services:
+  # Unified default Compose also defines the PostgreSQL one-shot importer.
+  # Disable it together with its database in alternative-storage serving.
+  # The explicit files profile still has its required PostgreSQL database.
   db:
+    profiles: [postgis, files]
+  importer:
     profiles: [postgis]
   renderer:
     depends_on: !reset {}

@@ -122,7 +122,17 @@ jobs:
             renderer=(docker compose -f compose.yml -f import/storage/renderer.override.yml --profile cpu)
             if [ "$mode" = clickhouse ]; then renderer+=(--profile clickhouse); fi
             "${importer[@]}" config --quiet
-            for profile in cpu gpu-nvidia gpu-drm gpu-wslg gpu-cuda; do
+            for profile in cpu gpu-nvidia gpu-drm gpu-wslg gpu-cuda clickhouse; do
+              docker compose -f compose.yml -f import/storage/renderer.override.yml --profile "$profile" config --quiet
+              services=$(docker compose -f compose.yml -f import/storage/renderer.override.yml --profile "$profile" config --services)
+              if grep -Eq '^(db|importer|file-importer)$' <<<"$services"; then
+                echo "PostgreSQL services unexpectedly enabled by alternative renderer profile $profile" >&2
+                exit 1
+              fi
+            done
+            # Explicit maintenance profiles retain their required database
+            # dependencies; alternative serving itself must not start them.
+            for profile in postgis files; do
               docker compose -f compose.yml -f import/storage/renderer.override.yml --profile "$profile" config --quiet
             done
             docker image inspect "$MAP_STORAGE_IMPORTER_IMAGE" >/dev/null
@@ -143,7 +153,12 @@ jobs:
               grep -Fq 'Osmium strict rejected 1 incomplete relations' "$root/strict-refusal.txt"
               test "$(cat "$MAP_GENERATIONS_HOST_DIR/active")" = "$rev"
             fi
-            test -z "$(docker ps -aq --filter "label=com.docker.compose.project=$COMPOSE_PROJECT_NAME" --filter "label=com.docker.compose.service=db")"
+            no_postgis() {
+              for service in db importer file-importer; do
+                test -z "$(docker ps -aq --filter "label=com.docker.compose.project=$COMPOSE_PROJECT_NAME" --filter "label=com.docker.compose.service=$service")"
+              done
+            }
+            no_postgis
             mv "$OSM_PBF" "$OSM_PBF.saved"
             test ! -e "$OSM_PBF"
             if [ "$mode" = geoparquet ]; then
@@ -167,6 +182,7 @@ jobs:
             fi
             for i in {1..120}; do curl -fsS --max-time 3 "http://127.0.0.1:$MAP_EXAMPLE_PORT/healthz" >/dev/null && break; sleep 2; done
             curl -fsS --max-time 3 "http://127.0.0.1:$MAP_EXAMPLE_PORT/healthz" >/dev/null
+            no_postgis
             /usr/bin/python3 "$helper" http "http://127.0.0.1:$MAP_EXAMPLE_PORT" "$mode" "$rev" "$root/$mode/http"
             # Serving is independent of the source PBF and the published store is read-only.
             docker compose -f compose.yml -f import/storage/renderer.override.yml --profile cpu exec -T renderer-cpu sh -c '! touch /generations/ci-write-denied'

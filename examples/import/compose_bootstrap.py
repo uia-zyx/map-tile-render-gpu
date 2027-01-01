@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""One-shot Compose startup. A committed region is read-only validated, never reimported.
+"""One-shot Compose startup. Reuse unchanged committed data; switch only to a selected local PBF.
 
 Explicit import (manual argument) retains the existing checked staging and cutover.
 No host Python, no Docker socket, and no direct database volume access are needed.
@@ -12,6 +12,7 @@ import os
 from pathlib import Path
 import re
 import sys
+import tempfile
 import time
 
 # The shipped importer and static asset helper are container-local modules.
@@ -39,13 +40,13 @@ def _check_tree(folder):
             if (Path(root) / name).is_symlink():
                 raise RuntimeError("Managed generation contains a symlink; preserve store")
 
-def validate_generation(cur, state):
+def validate_generation(cur, state,check_active_pointer=True):
     g=state["generation"]
     folder=importer.generation_path(g)
     if state.get("storage","postgis")!="postgis":
         raise RuntimeError("Different source storage generation; preserve it and use its explicit maintenance path")
     active=importer.ROOT/"active"
-    if not active.is_file() or active.is_symlink() or active.stat().st_size>32 or active.read_text().strip()!=g:
+    if check_active_pointer and (not active.is_file() or active.is_symlink() or active.stat().st_size>32 or active.read_text().strip()!=g):
         raise RuntimeError("Database and active pointer differ; preserve existing generation")
     importer.verified_auto_state(cur,state,folder,allow_legacy_layout=True)
     _check_tree(folder)
@@ -197,6 +198,108 @@ def prepare_input(allow_download):
             raise RuntimeError("Pinned PBF checksum mismatch; existing file preserved")
     return source
 
+# This cache is only a local input identity hint, not generation attestation.
+# An unrecognized or missing hint triggers a bounded SHA256, never reimport
+# based on the filename alone. A missing original file never blocks reuse.
+def input_identity(path):
+    if path.is_symlink() or not path.is_file():
+        raise RuntimeError("Selected PBF must be a regular non-symlink file")
+    st=path.stat(follow_symlinks=False)
+    return {"name":path.name,"size":st.st_size,"mtime_ns":st.st_mtime_ns,
+            "ctime_ns":st.st_ctime_ns,"inode":st.st_ino,"device":st.st_dev}
+
+def selected_source(old):
+    # Only an explicit MAP_PBF_FILE opts in to automatic region switching.
+    # Older OSM_PBF configurations and a lost original remain startup-safe.
+    if not os.environ.get("MAP_PBF_FILE","").strip():
+        return None,None,False,None
+    source=INPUT_DIR/resolve_input_name()
+    if not source.exists() and not source.is_symlink():
+        print("Selected PBF absent; using existing validated region",flush=True)
+        return None,None,False,None
+    identity=input_identity(source)
+    folder=importer.generation_path(old)
+    digest=(folder/"source.sha256").read_text().strip()
+    marker=folder/"compose-input.json"
+    try:
+        if not marker.is_symlink() and marker.is_file() and marker.stat().st_size<=4096:
+            info=json.loads(marker.read_text())
+            if info=={"input":identity,"sha256":digest}:
+                expected=os.environ.get("OSM_SHA256","").strip().lower()
+                if expected and expected!=digest:raise RuntimeError("Selected PBF SHA256 mismatch")
+                return None,None,False,None
+    except (OSError,ValueError,TypeError):
+        pass
+    # The native importer will enforce its own identical size/time limits.
+    max_pbf=importer.bounded_int(os.environ.get("OSM_MAX_PBF_GIB","2"),"OSM_MAX_PBF_GIB",1,importer.MAX_PBF_GIB)*importer.GIB
+    secs=importer.bounded_int(os.environ.get("OSM_JOB_TIMEOUT_SECS",str(importer.DEFAULT_JOB_SECS)),"OSM_JOB_TIMEOUT_SECS",60,importer.MAX_JOB_SECS)
+    importer.regular(source,max_pbf)
+    actual=importer.sha256(source,time.monotonic()+secs)
+    if input_identity(source)!=identity:
+        raise RuntimeError("Selected PBF changed during verification")
+    expected=os.environ.get("OSM_SHA256","").strip().lower()
+    if expected and expected!=actual:raise RuntimeError("Selected PBF SHA256 mismatch")
+    if actual==digest:
+        remember_input(old,source,identity)
+        return None,None,True,None
+    # Pin the checked input across the subsequent native scan and copy.
+    return source,actual,True,identity
+
+def remember_input(g,source,identity):
+    try:
+        if input_identity(source)!=identity:
+            # A concurrent local file edit may not be marked as verified.
+            return
+    except (OSError,RuntimeError):
+        return
+    folder=importer.generation_path(g)
+    digest=(folder/"source.sha256").read_text().strip()
+    marker=folder/"compose-input.json"
+    # A missing hint only costs another SHA256 on the next explicit startup;
+    # neither hint write failure nor a changed source can invalidate the import.
+    tmp=None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w",dir=folder,prefix=".compose-input-",delete=False) as out:
+            tmp=Path(out.name)
+            json.dump({"input":identity,"sha256":digest},out)
+        os.replace(tmp,marker)
+    except OSError:
+        print("Input identity hint unavailable; will verify on next selection",flush=True)
+    finally:
+        if tmp is not None and tmp.exists():tmp.unlink()
+
+
+def reactivate_previous(expected,digest):
+    """Reuse a previously committed selection, with DB-attested history."""
+    conn=importer.psycopg2.connect("",connect_timeout=15)
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT pg_try_advisory_lock(%s)",(BOOTSTRAP_LOCK,))
+            if not cur.fetchone()[0]:raise RuntimeError("Another importer is active")
+            current=importer.read_state(cur)
+            if current is None or current["generation"]!=expected:
+                raise RuntimeError("Active region changed during selection; retry startup")
+            cur.execute("SELECT to_regclass('region_control.compose_history')")
+            if not cur.fetchone()[0]:return None
+            cur.execute("""SELECT manifest FROM region_control.compose_history
+                           WHERE manifest->'snapshot'->>'sha256'=%s
+                           AND generation<>%s ORDER BY generation LIMIT 2""",(digest,expected))
+            candidates=cur.fetchall()
+            if not candidates:return None
+            if len(candidates)!=1:
+                raise RuntimeError("Ambiguous previously prepared region; explicit repair required")
+            state=candidates[0][0]
+            g=validate_generation(cur,state,check_active_pointer=False)
+            if state["snapshot"]["sha256"]!=digest:raise RuntimeError("Stored source digest differs")
+            cur.execute("""INSERT INTO region_control.compose_history(generation,manifest) VALUES(%s,%s)
+                           ON CONFLICT(generation) DO UPDATE SET manifest=EXCLUDED.manifest""",(expected,importer.Json(current)))
+            cur.execute("UPDATE region_control.active SET manifest=%s WHERE singleton",(importer.Json(state),))
+            conn.commit()
+            importer.publish_pointer(g)
+            return g
+    finally:conn.close()
+
+
 def main(argv=None):
     argv=list(sys.argv[1:] if argv is None else argv)
     if argv not in ([],["manual"]):
@@ -205,22 +308,46 @@ def main(argv=None):
     old=committed_generation()
     stats=example_store.prepare_assets(REPO)
     print("Static example assets:",stats,flush=True)
+    selected=None
     if old is not None and not manual:
-        print("STARTUP SKIP: committed database and generation validated; no PBF read, download or import",flush=True)
-        return
-    # Automatic startup on an empty store may download only the pinned source.
-    # An existing generation is imported into only by the explicit manual command.
+        selected,checked,read_pbf,checked_identity=selected_source(old)
+        if selected is None:
+            suffix="selected PBF matches; no download or import" if read_pbf else "no PBF read, download or import"
+            print("STARTUP SKIP: committed database and generation validated; "+suffix,flush=True)
+            return
+        print("New selected PBF; checking prepared regions, previous data and projects preserved",flush=True)
+        os.environ["OSM_SHA256"]=checked
+    # No download when an active region exists; an explicit local selection
+    # can switch it, and an unavailable source remains a read-only startup.
     source=prepare_input(allow_download=old is None and not manual)
+    if selected is not None and source!=selected:
+        raise RuntimeError("Selected PBF changed during preparation")
+    identity=input_identity(source)
+    if selected is not None:
+        if identity!=checked_identity:raise RuntimeError("Selected PBF changed after verification")
+        reused=reactivate_previous(old,checked)
+        if reused is not None:
+            if committed_generation()!=reused:raise RuntimeError("Selected stored region failed final validation")
+            remember_input(reused,source,identity)
+            print("STARTUP REUSE: previously committed selected PBF; no download or import",flush=True)
+            return
+        print("Staging an independent region; previous data and projects preserved",flush=True)
     importer.SOURCE=source
+    os.environ.pop("RMS_BOOTSTRAP_EXPECTED_GENERATION",None)
+    os.environ.pop("RMS_BOOTSTRAP_FIRST_ONLY",None)
     if not manual:
         os.environ["IMPORT_MODE"]="auto"
-        os.environ["RMS_BOOTSTRAP_FIRST_ONLY"]="1"
+        if old is None:
+            os.environ["RMS_BOOTSTRAP_FIRST_ONLY"]="1"
+        else:
+            os.environ["RMS_BOOTSTRAP_EXPECTED_GENERATION"]=old
     else:
-        os.environ.pop("RMS_BOOTSTRAP_FIRST_ONLY",None)
         print("Explicit import requested; stop all renderers before cutover",flush=True)
     importer.main()
-    if committed_generation() is None:
+    g=committed_generation()
+    if g is None:
         raise RuntimeError("Importer did not publish a validated generation")
+    if not manual:remember_input(g,source,identity)
     print("STARTUP READY: validated regional generation",flush=True)
 
 if __name__=="__main__":

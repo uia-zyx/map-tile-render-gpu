@@ -1,5 +1,7 @@
 """One-shot bootstrap unit tests, no network/DB/Docker dependencies."""
 import importlib.util
+import hashlib
+import json
 import os
 from pathlib import Path
 import tempfile
@@ -23,6 +25,7 @@ class TestBootstrap(unittest.TestCase):
         self.root=Path(self.temp.name)
         self.env=patch.dict(os.environ,{},clear=True);self.env.start();self.addCleanup(self.env.stop)
         self.path=patch.object(bootstrap,"INPUT_DIR",self.root);self.path.start();self.addCleanup(self.path.stop)
+        self.history=patch.object(bootstrap,"reactivate_previous",return_value=None);self.reactivate=self.history.start();self.addCleanup(self.history.stop)
         FAKE_IMPORTER.main.reset_mock()
         FAKE_STORE.prepare_assets.reset_mock()
 
@@ -36,22 +39,92 @@ class TestBootstrap(unittest.TestCase):
 
     def test_fresh_startup_sets_first_only_guard_and_verifies_after_import(self):
         chosen=self.root/"fixture.osm.pbf"
-        with patch.object(bootstrap,"committed_generation",side_effect=[None,"b"*16]) as state,patch.object(bootstrap,"prepare_input",return_value=chosen) as source:
+        chosen.write_bytes(b"fixture")
+        with patch.object(bootstrap,"committed_generation",side_effect=[None,"b"*16]) as state,patch.object(bootstrap,"prepare_input",return_value=chosen) as source,patch.object(bootstrap,"remember_input") as remember:
             bootstrap.main([])
             source.assert_called_once_with(allow_download=True)
             self.assertEqual(os.environ["RMS_BOOTSTRAP_FIRST_ONLY"],"1")
             self.assertEqual(os.environ["IMPORT_MODE"],"auto")
             self.assertEqual(FAKE_IMPORTER.SOURCE,chosen)
             self.assertEqual(state.call_count,2);FAKE_IMPORTER.main.assert_called_once()
+            remember.assert_called_once()
 
     def test_manual_requires_existing_file_and_does_not_apply_first_only_guard(self):
         os.environ["RMS_BOOTSTRAP_FIRST_ONLY"]="1"
         os.environ["IMPORT_MODE"]="append"
+        (self.root/"custom.osm.pbf").write_bytes(b"fixture")
         with patch.object(bootstrap,"committed_generation",side_effect=["a"*16,"b"*16]),patch.object(bootstrap,"prepare_input",return_value=self.root/"custom.osm.pbf") as source:
             bootstrap.main(["manual"])
             source.assert_called_once_with(allow_download=False)
             self.assertNotIn("RMS_BOOTSTRAP_FIRST_ONLY",os.environ)
             self.assertEqual(os.environ["IMPORT_MODE"],"append")
+
+    def _active(self,content=b"old"):
+        folder=self.root/"active-data"
+        folder.mkdir()
+        (folder/"source.sha256").write_text(hashlib.sha256(content).hexdigest())
+        fake=patch.object(FAKE_IMPORTER,"generation_path",return_value=folder,create=True);fake.start();self.addCleanup(fake.stop)
+        for k,v in {"MAX_PBF_GIB":1024,"GIB":2**30,"DEFAULT_JOB_SECS":10800,"MAX_JOB_SECS":86400,
+                    "bounded_int":lambda v,*_:int(v),"regular":lambda p,_:p.stat().st_size,
+                    "sha256":lambda p,_:hashlib.sha256(p.read_bytes()).hexdigest()}.items():
+            fake=patch.object(FAKE_IMPORTER,k,v,create=True);fake.start();self.addCleanup(fake.stop)
+        return folder
+
+    def test_explicit_selected_file_change_is_guarded_replacement(self):
+        self._active()
+        chosen=self.root/"new-region.osm.pbf";chosen.write_bytes(b"new")
+        os.environ["MAP_PBF_FILE"]=chosen.name
+        with patch.object(bootstrap,"committed_generation",side_effect=["a"*16,"b"*16]),patch.object(bootstrap,"remember_input") as remember:
+            bootstrap.main([])
+            self.assertEqual(os.environ["RMS_BOOTSTRAP_EXPECTED_GENERATION"],"a"*16)
+            self.assertNotIn("RMS_BOOTSTRAP_FIRST_ONLY",os.environ)
+            self.assertEqual(os.environ["OSM_SHA256"],hashlib.sha256(b"new").hexdigest())
+            self.assertEqual(os.environ["IMPORT_MODE"],"auto")
+            self.assertEqual(FAKE_IMPORTER.SOURCE,chosen)
+            FAKE_IMPORTER.main.assert_called_once();remember.assert_called_once()
+
+    def test_same_digest_under_new_filename_is_not_reimported(self):
+        folder=self._active()
+        chosen=self.root/"renamed.osm.pbf";chosen.write_bytes(b"old")
+        os.environ["MAP_PBF_FILE"]=chosen.name
+        with patch.object(bootstrap,"committed_generation",return_value="a"*16):
+            bootstrap.main([])
+            self.assertTrue((folder/"compose-input.json").exists())
+            with patch.object(FAKE_IMPORTER,"sha256",side_effect=AssertionError("unchanged input read")):
+                bootstrap.main([])
+            FAKE_IMPORTER.main.assert_not_called()
+
+    def test_changed_existing_file_identity_rechecks_hash(self):
+        folder=self._active()
+        chosen=self.root/"same.osm.pbf";chosen.write_bytes(b"old")
+        os.environ["MAP_PBF_FILE"]=chosen.name
+        with patch.object(bootstrap,"committed_generation",return_value="a"*16):
+            bootstrap.main([])
+        chosen.write_bytes(b"replacement")
+        with patch.object(bootstrap,"committed_generation",side_effect=["a"*16,"b"*16]),patch.object(bootstrap,"remember_input"):
+            bootstrap.main([])
+        FAKE_IMPORTER.main.assert_called_once()
+        self.assertEqual(os.environ["OSM_SHA256"],hashlib.sha256(b"replacement").hexdigest())
+
+    def test_prepared_region_is_reused_without_import(self):
+        self._active()
+        chosen=self.root/"previous.osm.pbf";chosen.write_bytes(b"previous")
+        os.environ["MAP_PBF_FILE"]=chosen.name
+        self.reactivate.return_value="b"*16
+        with patch.object(bootstrap,"committed_generation",side_effect=["a"*16,"b"*16]),patch.object(bootstrap,"remember_input") as remember:
+            bootstrap.main([])
+            FAKE_IMPORTER.main.assert_not_called()
+            self.reactivate.assert_called_once_with("a"*16,hashlib.sha256(b"previous").hexdigest())
+            remember.assert_called_once()
+
+    def test_bad_selected_checksum_fails_before_import(self):
+        self._active()
+        chosen=self.root/"new.osm.pbf";chosen.write_bytes(b"new")
+        os.environ["MAP_PBF_FILE"]=chosen.name
+        os.environ["OSM_SHA256"]="0"*64
+        with patch.object(bootstrap,"committed_generation",return_value="a"*16):
+            with self.assertRaises(RuntimeError):bootstrap.main([])
+        FAKE_IMPORTER.main.assert_not_called()
 
     def test_failed_validation_never_starts_import_or_provisions_assets(self):
         with patch.object(bootstrap,"committed_generation",side_effect=RuntimeError("mismatch")),patch.object(bootstrap,"prepare_input") as source:

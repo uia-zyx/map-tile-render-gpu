@@ -48,6 +48,17 @@ except (OSError,ValueError,TypeError,KeyError,AttributeError):
 PY
 then invalid "committed manifest or provenance is missing or inconsistent"
 fi
+# An explicitly selected new region has its own seeded project store.
+# Keep the prior project's root, revisions and data unmodified.
+project_scope=$(/usr/bin/python3 -c 'import json,sys; p=json.load(open(sys.argv[1])); print(p.get("example_project_scope",""))' "/generations/$g/manifest.json")
+if [ -n "$project_scope" ]; then
+  [ "$project_scope" = "$g" ] || invalid "invalid regional project scope"
+  project_parent="${MAP_PROJECTS_DIR:-/app/projects}/.regions"
+  project_root="$project_parent/$g"
+  [ ! -L "$project_parent" ] && [ ! -L "$project_root" ] || invalid "regional project store symlink"
+  mkdir -p "$project_root"
+  export MAP_PROJECTS_DIR="$project_root"
+fi
 export MAP_CONFIG
 # Validated full snapshots are immutable under the read-only region_reader;
 # the active pointer is rechecked before final PNG cache lookup/admission.

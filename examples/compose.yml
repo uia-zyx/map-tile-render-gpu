@@ -67,6 +67,7 @@ services:
         condition: service_healthy
       importer:
         condition: service_completed_successfully
+        restart: true
     entrypoint: ["/bin/sh","/app/example-entrypoint.sh"]
     env_file: [./config/renderer.env]
     volumes:

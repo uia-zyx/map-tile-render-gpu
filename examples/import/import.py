@@ -433,7 +433,10 @@ def main():
     profile="osmium"
     legacy_profile_requested=os.environ.get("OSM_IMPORT_PROFILE","osmium")=="flex"
     automatic=requested_mode=='auto'
-    mode='append' if automatic else requested_mode
+    expected_generation=os.environ.get('RMS_BOOTSTRAP_EXPECTED_GENERATION','')
+    if expected_generation and (not automatic or not re.fullmatch(r'[a-f0-9]{16}',expected_generation)):
+        raise ValueError('Invalid Compose region selection guard')
+    mode=('replace' if expected_generation else 'append') if automatic else requested_mode
     analyze_target=bounded_int(os.environ.get("REGION_PG_ANALYZE_STATISTICS_TARGET","250"),"REGION_PG_ANALYZE_STATISTICS_TARGET",100,1000)
     phase_start=time.monotonic();timings={}
     def phase(name):
@@ -510,10 +513,12 @@ def main():
             # never turn the startup request into an automatic append.
             if os.environ.get("RMS_BOOTSTRAP_FIRST_ONLY")=="1" and old is not None:
                 raise RuntimeError("A generation became active during startup; retry startup without reimport")
+            if expected_generation and (old is None or old["generation"]!=expected_generation):
+                raise RuntimeError("Active region changed during selection; retry startup")
             print("New generation import profile:",profile,flush=True)
             if not automatic:conn.commit()
             if automatic:
-                if old:verified_auto_state(cur,old,generation_path(old["generation"]))
+                if old:verified_auto_state(cur,old,generation_path(old["generation"]),allow_legacy_layout=bool(expected_generation))
                 recorded=next((v for v in old["inputs"] if v["sha256"]==digest and v["pbf_bytes"]==size),None) if old else None
                 if recorded is not None and (override is not None or recorded["bbox_basis"] in ("PBF header region (actual node extent verified)","osmium actual node extent (header absent)")):
                     source=dict(recorded);source["expected_sha256_verified"]=bool(expected_sha)
@@ -533,7 +538,8 @@ def main():
             if old:
                 old_path=generation_path(old["generation"])
                 snapshot_missing=None
-                if automatic:old_snapshot,snapshot_missing=auto_snapshot_path(old_path,source,old,max_pbf,deadline)
+                if expected_generation:old_snapshot=None # replacement uses only the newly selected source
+                elif automatic:old_snapshot,snapshot_missing=auto_snapshot_path(old_path,source,old,max_pbf,deadline)
                 else:
                     old_snapshot=snapshot_path(old_path,max_pbf)
                     if sha256(old_snapshot,deadline)!=old["snapshot"]["sha256"]:raise RuntimeError("Stored managed snapshot digest mismatch")
@@ -553,7 +559,7 @@ def main():
                     settings.get(k)==old["settings"].get(k)
                     for k in settings if k not in ("render_mode","import_profile","osmium_error_policy"))
                 same_bbox=(override is None or old.get("bbox")==override) and (override is not None or old.get("bbox_basis")!="explicit REGION_BBOX")
-                if automatic and old.get("render_mode")=="direct" and same_extent and same_reuse_settings and same_bbox:
+                if automatic and not expected_generation and old.get("render_mode")=="direct" and same_extent and same_reuse_settings and same_bbox:
                     if input_fingerprint!=fingerprint():raise RuntimeError("AUTO: input changed before reconciliation")
                     auto_reconcile(old_path,old,settings,manual,snapshot_missing,max_pbf,reserve,deadline)
                     ensure_auto_reader(cur,old["generation"],password,old_profile);conn.commit()
@@ -565,7 +571,7 @@ def main():
                     return
                 if legacy_profile_requested or node_mode=="postgres":
                     raise ValueError("New imports use Osmium; remove OSM_IMPORT_PROFILE=flex and OSM_NODE_STORE=postgres (use auto). Existing generation preserved")
-                if automatic and known:
+                if automatic and not expected_generation and known:
                     raise RuntimeError("AUTO: this PBF is already present but coverage/terrain settings or managed format changed; no geometry reimport performed. Use explicit IMPORT_MODE=append/replace to rebuild; active generation preserved")
                 if automatic:ensure_reader(cur,password);conn.commit()
                 if not automatic and same_extent and same_settings and (mode=="append" or old.get("render_mode")=="direct") and (mode=="append" or len(old["inputs"])==1) and same_bbox and old.get("resources",{}).get("node_store","postgres")==old_selected_store:
@@ -577,7 +583,8 @@ def main():
                 raise ValueError("New imports use Osmium; remove OSM_IMPORT_PROFILE=flex and OSM_NODE_STORE=postgres (use auto). Existing data preserved")
             if (max_pbf>PBF_MAX_BYTES or node_mode=="flat") and pg_available is None:
                 raise ValueError("Large/flat-node import requires launcher PostgreSQL free-space preflight; run tools/start_renderer.py --example")
-            if automatic:print("AUTO: new input; safe append staging, prior generation preserved",flush=True)
+            if expected_generation:print("AUTO: selected region replacement; prior generation preserved",flush=True)
+            elif automatic:print("AUTO: new input; safe append staging, prior generation preserved",flush=True)
             folder.mkdir(mode=0o755)
             active_committed=False;created=False
             try:
@@ -674,10 +681,18 @@ def main():
                 osmium_thematic.validate_inventory(cur,schemas(g)[3],managed_inventory)
                 phase("reader_and_validation")
                 state={"render_mode":"direct","stage_seconds":timings,"generation":g,"inputs":inputs,"snapshot":snapshot,"bbox":bbox,"selected_input_union_bbox":source_union,"resources":{"pbf_limit_bytes":max_pbf,"node_store":node_store,"flat_nodes_estimate_bytes":flat_estimate,"pg_required_estimate_bytes":pg_required,"pg_measured_free_bytes":pg_available,"job_timeout_secs":job_seconds},"bbox_basis":"explicit REGION_BBOX" if override is not None else "union of input selected extents","settings":settings,"terrain":terrain,"merge":merge_stats,"inventory":managed_inventory}
+                if expected_generation or (old and old.get("example_project_scope")):state["example_project_scope"]=g
                 state["artifacts"]=artifact_records(folder,terrain,deadline)
                 osmium_details["style_routes"]=osmium_thematic.style_routes(json.loads((HERE/"config.json").read_text()))
                 state["osmium"]=osmium_details
                 write_json(folder/"manifest.json",state)
+                if expected_generation:
+                    # Only a successfully committed Compose selection is
+                    # reusable. Failed stages never register historical data.
+                    cur.execute("""CREATE TABLE IF NOT EXISTS region_control.compose_history(
+                        generation text PRIMARY KEY, manifest jsonb NOT NULL)""")
+                    cur.execute("""INSERT INTO region_control.compose_history(generation,manifest) VALUES(%s,%s)
+                        ON CONFLICT(generation) DO UPDATE SET manifest=EXCLUDED.manifest""",(old["generation"],Json(old)))
                 cur.execute("INSERT INTO region_control.active VALUES (true,%s,%s) ON CONFLICT(singleton) DO UPDATE SET magic=EXCLUDED.magic,manifest=EXCLUDED.manifest",(MAGIC,Json(state)))
                 cur.execute("DELETE FROM region_control.staged WHERE generation=%s",(g,))
                 conn.commit();active_committed=True
@@ -686,7 +701,12 @@ def main():
                 print("Ready generation",g,"mode","direct","bounds",bbox,"terrain",terrain.get("coverage_fraction"),"stage_seconds",json.dumps(timings),flush=True)
                 # Retire only old managed data. A stale renderer should be
                 # stopped before importing; launcher does so.
-                if old and not automatic and old.get("settings",{}).get("import_profile","flex")=="osmium":cleanup_generation(conn,old["generation"],old["inventory"])
+                if old and not automatic and old.get("settings",{}).get("import_profile","flex")=="osmium":
+                    if cleanup_generation(conn,old["generation"],old["inventory"]):
+                        cur.execute("SELECT to_regclass('region_control.compose_history')")
+                        if cur.fetchone()[0]:
+                            cur.execute("DELETE FROM region_control.compose_history WHERE generation=%s",(old["generation"],))
+                        conn.commit()
                 elif old:print("Previous active generation preserved",old["generation"],flush=True)
             except BaseException:
                 conn.rollback()
