@@ -162,6 +162,143 @@ impl<'a>Bvh<'a>{
   }Ok(best)
  }
 }
+// Local direct lamp illumination: this is a bounded first-bounce diffuse
+// approximation from the *existing marked lamp head faces*, not observed
+// lighting, invented light positions, GI, or a volumetric beam renderer.
+pub const STREET_LIGHT_MIN_ZOOM:u8=18;
+pub const STREET_LIGHT_REACH_M:f64=18.;
+const LAMP_CELL:usize=32;
+const MAX_LAMP_CELL_REFERENCES:usize=1_000_000;
+const LAMP_NEIGHBORS:usize=4;
+const LAMP_POWER:f64=32.;
+
+/// Geographic source/DEM visibility must cover offscreen emitters and
+/// blockers within the projected sphere, but the output tile stays unchanged.
+pub fn street_light_margin_px(z:u8,north:f64,camera:Camera)->f64{
+ if z<STREET_LIGHT_MIN_ZOOM{return 0.}
+ super::oblique_raster::mercator_height(STREET_LIGHT_REACH_M+1.,north)/metres_per_pixel(z)/f64::from(camera.tilt).to_radians().cos()
+}
+#[derive(Clone,Copy,Debug)]struct Lamp {center:V,scale:f64}
+#[derive(Default,Debug)]pub struct StreetLightMetrics {pub lamps:usize,pub receiver_rays:u64,pub visibility_rays:u64,pub illuminated_pixels:u64,pub tested_work:u64}
+struct LampIndex {lamps:Vec<Lamp>,cells:Vec<Vec<usize>>,width:usize}
+fn union_root(parent:&mut[usize],mut n:usize)->usize{
+ while parent[n]!=n{parent[n]=parent[parent[n]];n=parent[n];}n
+}
+fn lamp_centers(mesh:&Mesh)->Vec<Lamp>{
+ use std::collections::BTreeMap;
+ use super::building_material::NightEmission;
+ // The pinned head aperture consists of four connected actual triangles.
+ // Group their unique vertices (or duplicate identical fixtures) with the
+ // same world-coordinate key, independent of source/triangle insertion order.
+ let mut vertices=BTreeMap::<[i64;3],usize>::new();let mut parent=Vec::new();
+ for (i,t) in mesh.triangles().iter().enumerate(){
+  if t.shadow||!mesh.material_surface(i).is_some_and(|s|s.night_emission==NightEmission::StreetLamp){continue}
+  let ids=t.vertices.map(|v|{
+   let q=v.map(|x|(x*10_000.).round() as i64);
+   *vertices.entry(q).or_insert_with(||{let n=parent.len();parent.push(n);n})
+  });
+  let first=union_root(&mut parent,ids[0]);
+  for id in ids.into_iter().skip(1){let other=union_root(&mut parent,id);let root=union_root(&mut parent,first);if root!=other{parent[root.max(other)]=root.min(other);}}
+ }
+ let mut components=BTreeMap::<usize,([i128;3],u64)>::new();
+ for (q,id) in vertices{let root=union_root(&mut parent,id);let c=components.entry(root).or_default();for k in 0..3{c.0[k]+=i128::from(q[k]);}c.1+=1;}
+ let mut lights=components.into_values().map(|(sum,n)|{
+  let mut center=sum.map(|v|v as f64/(n as f64*10_000.));let scale=(center[1]/6_378_137.).cosh();
+  // The actual aperture is the lower lamp-head face. Start the analytic
+  // source just below that face to avoid a self-shadow from its housing.
+  center[2]-=0.035*scale;Lamp{center,scale}
+ }).collect::<Vec<_>>();
+ lights.sort_by(|a,b|a.center[0].total_cmp(&b.center[0]).then(a.center[1].total_cmp(&b.center[1])).then(a.center[2].total_cmp(&b.center[2])));
+ lights
+}
+impl LampIndex{
+ fn new(mesh:&Mesh,rect:TileRect,camera:Camera)->Result<Self,Error>{
+  if rect.z<STREET_LIGHT_MIN_ZOOM{return Ok(Self{lamps:Vec::new(),cells:Vec::new(),width:0})}
+  let lamps=lamp_centers(mesh);if lamps.is_empty(){return Ok(Self{lamps,cells:Vec::new(),width:0})}
+  let [ox,oy]=rect.origin();let size=rect.size();let width=size.div_ceil(LAMP_CELL);
+  let mut cells=vec![Vec::<usize>::new();width*width];let mut references=0usize;
+  let m=metres_per_pixel(rect.z);let sec=f64::from(camera.tilt).to_radians().cos().recip();
+  for (i,lamp) in lamps.iter().enumerate(){
+   let p=screen(lamp.center,camera,m).map(|v|v+WORLD/m);
+   let radius=STREET_LIGHT_REACH_M*lamp.scale/m*sec+2.;
+   let axis=|p:f64,origin:i64|->Option<(usize,usize)>{
+    let low=(p-radius-origin as f64).floor().max(0.);let high=(p+radius-origin as f64).ceil().min((size-1)as f64);
+    (low<=high).then_some((low as usize/LAMP_CELL,high as usize/LAMP_CELL))
+   };
+   let (Some((x0,x1)),Some((y0,y1)))=(axis(p[0],ox),axis(p[1],oy))else{continue};
+   references=references.saturating_add((x1-x0+1)*(y1-y0+1));
+   if references>MAX_LAMP_CELL_REFERENCES{return Err(Error("3D local lamp index budget exceeded; zoom in"))}
+   for y in y0..=y1{for x in x0..=x1{cells[y*width+x].push(i);}}
+  }
+  Ok(Self{lamps,cells,width})
+ }
+ fn at(&self,x:usize,y:usize)->&[usize]{
+  if self.cells.is_empty(){&[]}else{&self.cells[(y/LAMP_CELL)*self.width+x/LAMP_CELL]}
+ }
+ fn reflected(&self,candidates:&[usize],point:V,normal:V,albedo:V,receiver:usize,bvh:&Bvh<'_>,work:&mut u64,visibility_rays:&mut u64)->Result<V,Error>{
+  let mut strongest=[(0.,usize::MAX);LAMP_NEIGHBORS];
+  for &i in candidates{
+   // Candidate tests are charged too; an extreme dense source cannot
+   // bypass the same bounded native traversal work budget.
+   *work+=1;if *work>MAX_WORK{return Err(Error("3D local lamp work budget exceeded; zoom in"))}
+   let lamp=self.lamps[i];let delta=sub(lamp.center,point);let projected2=dot(delta,delta);
+   let real2=projected2/(lamp.scale*lamp.scale);let radius2=STREET_LIGHT_REACH_M.powi(2);
+   if real2>=radius2||real2<=0.0025{continue}
+   let dir=mul(delta,projected2.sqrt().recip());
+   // Directional downward fixture aperture, diffuse receiver cosine,
+   // inverse square with a near-source floor and smooth finite cutoff.
+   let toward=dot(normal,dir).max(0.);let emitter=dir[2].max(0.);
+   let weight=LAMP_POWER*toward*emitter*(1.-real2/radius2).powi(2)/(real2+1.);
+   if weight<=0.{continue}
+   // Stable lamp order resolves equal weights, so metatile vs tile cannot
+   // choose a different subset. At most four strongest candidate rays.
+   for j in 0..LAMP_NEIGHBORS{if weight>strongest[j].0||(weight==strongest[j].0&&i<strongest[j].1){
+    for k in (j+1..LAMP_NEIGHBORS).rev(){strongest[k]=strongest[k-1];}strongest[j]=(weight,i);break
+   }}
+  }
+  let source_rgb=super::building_material::NightEmission::StreetLamp.radiance(true).map(f64::from);
+  let mut rgb=[0.;3];
+  for (weight,i) in strongest{if i==usize::MAX{continue}
+   let lamp=self.lamps[i];let delta=sub(lamp.center,point);let length=dot(delta,delta).sqrt();let dir=mul(delta,length.recip());
+   *visibility_rays+=1;
+   let origin=add(point,mul(dir,EPS*8.));
+   // Real segment geometry visibility stops walls/roofs/trees blocking
+   // direct transfer. Never illuminate through an opaque nearby feature.
+   if bvh.trace(Ray{origin,dir},(length-EPS*16.).max(0.),Some(receiver),true,work)?.is_some(){continue}
+   for k in 0..3{rgb[k]+=albedo[k]*source_rgb[k]*weight;}
+  }
+  Ok(rgb)
+ }
+}
+/// Apply to actual visible source geometry after native raster composition,
+/// before fog/sensor processing. WGPU still rasterizes its surface image;
+/// this localized visibility/transfer pass runs on the CPU for both raster
+/// backends. It changes no pixel when there is no marked lamp or receiver.
+pub fn apply_street_lighting(mesh:&Mesh,rect:TileRect,camera:Camera,light:Lighting,rgba:&mut[u8])->Result<StreetLightMetrics,Error>{
+ let mut metrics=StreetLightMetrics::default();if light!=Lighting::Night||rect.z<STREET_LIGHT_MIN_ZOOM{return Ok(metrics)}
+ Camera::new(camera.tilt,camera.azimuth)?;TileRect::new(rect.z,rect.x,rect.y,rect.span)?.with_halo(rect.halo)?;
+ let size=rect.size();if rgba.len()!=size*size*4{return Err(Error("invalid 3D local lighting buffer"))}
+ let lamps=LampIndex::new(mesh,rect,camera)?;metrics.lamps=lamps.lamps.len();
+ if lamps.cells.is_empty()||lamps.cells.iter().all(Vec::is_empty){return Ok(metrics)}
+ let m=metres_per_pixel(rect.z);let bvh=Bvh::new(mesh,camera,m);let dir=camera_dir(camera);let [ox,oy]=rect.origin();
+ let top=200_000.;let limit=if mesh.dem_surface(){f64::INFINITY}else{-top/dir[2]+EPS};
+ for y in 0..size{for x in 0..size{
+  let candidates=lamps.at(x,y);let i=(y*size+x)*4;
+  if candidates.is_empty()||rgba[i+3]==0{continue}
+  let p=[((ox+x as i64)as f64+0.5)*m-WORLD,WORLD-((oy+y as i64)as f64+0.5)*m,0.];
+  let ray=Ray{origin:add(p,mul(dir,top/dir[2])),dir};metrics.receiver_rays+=1;
+  let Some(hit)=bvh.trace(ray,limit,None,false,&mut metrics.tested_work)?else{continue};
+  if mesh.material_surface(hit.index).is_some_and(|s|s.night_emission!=super::building_material::NightEmission::Off){continue}
+  let point=ray.at(hit.t);let normal=if dot(hit.normal,dir)>0.{mul(hit.normal,-1.)}else{hit.normal};
+  let albedo=base_color(mesh,hit,point).map(linear);
+  let rgb=lamps.reflected(candidates,point,normal,albedo,hit.index,&bvh,&mut metrics.tested_work,&mut metrics.visibility_rays)?;
+  if rgb.iter().all(|v|*v<=0.){continue}
+  for k in 0..3{rgba[i+k]=srgb(linear(rgba[i+k])+rgb[k]);}
+  metrics.illuminated_pixels+=1;
+ }}
+ Ok(metrics)
+}
+
 fn base_color(mesh:&Mesh,h:Hit,p:V)->[u8;3]{
  let t=&mesh.triangles()[h.index];
  let mut c=t.color;
@@ -382,6 +519,7 @@ fn render_pbr_inner(mesh:&Mesh,rect:TileRect,camera:Camera,background:[u8;3],lig
  let sun_samples=if options.softness==0{1}else if samples==1{2}else{4};
  let ambient=f64::from(options.ambient)/100.;
  let mut rgba=Vec::with_capacity(size*size*4);let mut work=0u64;
+ let lamps=if light==Lighting::Night{Some(LampIndex::new(mesh,rect,camera)?)}else{None};let mut lamp_rays=0u64;
  for y in 0..size{for x in 0..size{
   let mut sum=[0.;3];let mut covered=0u32;
   let seed=((ox+x as i64)as u64).wrapping_mul(0x9e3779b97f4a7c15)^((oy+y as i64)as u64).rotate_left(29)^u64::from(rect.z);
@@ -436,6 +574,11 @@ fn render_pbr_inner(mesh:&Mesh,rect:TileRect,camera:Camera,background:[u8;3],lig
      rgb=add(rgb,mul(mul_rgb(f,incoming),1.-surface.rough*0.75));
     }
    }
+   if let (Some(lamps),Some(index))=(&lamps,ignore){
+    if !mesh.material_surface(index).is_some_and(|s|s.night_emission!=super::building_material::NightEmission::Off){
+     let candidates=lamps.at(x,y);if !candidates.is_empty(){rgb=add(rgb,lamps.reflected(candidates,point,geom,surface.base,index,&bvh,&mut work,&mut lamp_rays)?);}
+    }
+   }
    // Soft shoulder consistent with the GPU raster PBR path, then actual
    // hit-aware atmosphere supplied by the caller in linear color.
    if surface.kind!=6{rgb=rgb.map(|v|v/(1.+v*0.22));}
@@ -463,6 +606,55 @@ fn render_pbr_inner(mesh:&Mesh,rect:TileRect,camera:Camera,background:[u8;3],lig
 }
 #[cfg(test)]mod tests{
  use super::*;
+
+ #[test]fn street_lamp_direct_transfer_is_world_stable_occluded_and_night_only(){
+  use super::super::{oblique_raster as r,scene_assets::{Asset,AssetPlacement,Placement,PlacementBudget},building_material::NightEmission};
+  let scene=|emitting:bool,wall:bool|{
+   let mut mesh=Mesh::default();
+   mesh.quad([-32.,-32.,0.],[32.,-32.,0.],[32.,32.,0.],[-32.,32.,0.],[180,178,170],2,false).unwrap();
+   let asset=AssetPlacement{asset:Asset::Streetlight,placement:Placement::Points,spacing_m:12.,height_m:6.,seed:4,min_zoom:18,detail_zoom:18};
+   let mut budget=PlacementBudget::default();
+   assert!(budget.point_grounded_heading(&asset,[-4.,0.],19,3,None,&mut mesh,None,None).unwrap());
+   if wall{mesh.quad([0.,-13.,0.],[0.,13.,0.],[0.,13.,9.],[0.,-13.,9.],[90;3],4,true).unwrap();}
+   if !emitting{for i in 0..mesh.triangles().len(){if mesh.material_surface(i).is_some_and(|s|s.night_emission==NightEmission::StreetLamp){mesh.set_material_surface(i,None);}}}
+   mesh
+  };
+  let a=scene(true,false);let blocked=scene(true,true);let dark=scene(false,false);let dark_blocked=scene(false,true);
+  let sources=lamp_centers(&a);assert_eq!(sources.len(),1,"four connected marked head triangles are one physical emitter");assert!(sources[0].center[2]>5.);
+  assert!(lamp_centers(&dark).is_empty());
+  let mid=1<<18;let rect=r::TileRect::new(19,mid-1,mid-1,2).unwrap();let camera=r::Camera::new(0,135).unwrap();let bg=[120;3];
+  let baseline=|m:&Mesh,t:r::TileRect,light|r::render_with_quality(m,t,camera,bg,light,1).unwrap().rgba;
+  let before=baseline(&a,rect,r::Lighting::Night);
+  let mut after=before.clone();let metrics=apply_street_lighting(&a,rect,camera,r::Lighting::Night,&mut after).unwrap();
+  assert_eq!(metrics.lamps,1);assert!(metrics.illuminated_pixels>100);assert!(metrics.visibility_rays>0&&metrics.tested_work<=MAX_WORK);
+  let mut no=baseline(&dark,rect,r::Lighting::Night);let original=no.clone();let stats=apply_street_lighting(&dark,rect,camera,r::Lighting::Night,&mut no).unwrap();assert_eq!(stats.tested_work,0);assert_eq!(no,original);
+  let mut day=baseline(&a,rect,r::Lighting::Day);let old_day=day.clone();let stats=apply_street_lighting(&a,rect,camera,r::Lighting::Day,&mut day).unwrap();assert_eq!(day,old_day);assert_eq!(stats.tested_work,0);
+  let coords=|p:[f64;2]|{let m=metres_per_pixel(rect.z);let [x,y]=rect.origin();let px=((p[0]+WORLD)/m-x as f64).floor()as usize;let py=((WORLD-p[1])/m-y as f64).floor()as usize;(py*rect.size()+px)*4};
+  let near=coords([-7.,0.]);let across=coords([4.,0.]);let far=coords([27.,0.]);
+  assert!(after[near]>before[near]+25);assert!(after[across]>before[across]+8);assert_eq!(&after[far..far+4],&before[far..far+4]);
+  let mut behind=baseline(&blocked,rect,r::Lighting::Night);let blocked_original=behind.clone();apply_street_lighting(&blocked,rect,camera,r::Lighting::Night,&mut behind).unwrap();
+  assert_eq!(&behind[across..across+4],&blocked_original[across..across+4],"actual wall blocks lamp transfer");
+  assert!(behind[near]>blocked_original[near]+25);
+  for dy in 0..2u32{for dx in 0..2u32{
+   let tile=r::TileRect::new(19,mid-1+dx,mid-1+dy,1).unwrap();let mut actual=baseline(&a,tile,r::Lighting::Night);apply_street_lighting(&a,tile,camera,r::Lighting::Night,&mut actual).unwrap();
+   for y in 0..256usize{let src=((dy as usize*256+y)*512+dx as usize*256)*4;assert_eq!(&actual[y*1024..(y+1)*1024],&after[src..src+1024]);}
+  }}
+  let ray_draw=|m:&Mesh,light|render_pbr(m,rect,camera,bg,light,1,RayOptions::default(),&|_|None,&|_,rgb|rgb).unwrap().rgba;
+  let ray_night=ray_draw(&a,r::Lighting::Night);let ray_dark=ray_draw(&dark,r::Lighting::Night);
+  let ray_blocked=ray_draw(&blocked,r::Lighting::Night);let ray_blocked_dark=ray_draw(&dark_blocked,r::Lighting::Night);
+  assert!(ray_night[near]>ray_dark[near]+25);assert!(ray_night[across]>ray_dark[across]+8);
+  assert_eq!(&ray_blocked[across..across+4],&ray_blocked_dark[across..across+4]);
+  assert_eq!(&ray_night[far..far+4],&ray_dark[far..far+4]);
+  assert_eq!(ray_draw(&a,r::Lighting::Day),ray_draw(&dark,r::Lighting::Day));
+  eprintln!("street light: {:?}; near red {} -> {}, across {} -> {}, blocked {}",metrics,before[near],after[near],before[across],after[across],behind[across]);
+  if let Ok(dir)=std::env::var("RUSTMAP_STREET_LIGHT_PROOF_DIR"){
+   let dir=std::path::Path::new(&dir);std::fs::create_dir_all(dir).unwrap();
+   for (name,rgba) in [("cpu-before",&before),("cpu-after",&after),("cpu-wall",&behind),("ray-before",&ray_dark),("ray-after",&ray_night),("ray-wall",&ray_blocked)]{
+    image::save_buffer(dir.join(format!("{name}.png")),rgba,rect.size() as u32,rect.size() as u32,image::ColorType::Rgba8).unwrap();
+   }
+  }
+ }
+
  fn rect()->TileRect{TileRect::new(18,(1<<17)-1,(1<<17)-1,2).unwrap()}
  fn scene()->Mesh{let mut mesh=Mesh::default();mesh.quad([-100.,-100.,0.],[100.,-100.,0.],[100.,100.,0.],[-100.,100.,0.],[120;3],1,false).unwrap();mesh}
  #[test]fn night_pbr_direct_light_matches_existing_blue_night_profile(){

@@ -255,6 +255,7 @@ jobs:
           icd=$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)
           test -n "$icd"
           VK_ICD_FILENAMES="$icd" MAP_GPU_BACKEND=vulkan /usr/bin/python3 tests/oblique_pbr_http_smoke.py target/debug/map-tile-render-gpu "$RUNNER_TEMP/oblique-pbr-http"
+          VK_ICD_FILENAMES="$icd" MAP_GPU_BACKEND=vulkan /usr/bin/python3 tests/oblique_street_light_http_smoke.py target/debug/map-tile-render-gpu "$RUNNER_TEMP/oblique-street-light-http"
       - run: /usr/bin/python3 tests/directional_prefetch_http_smoke.py target/debug/map-tile-render-gpu --browser
       - run: |
           /usr/bin/python3 tests/terrain_smoke.py --make-fixtures "$RUNNER_TEMP/map-dem"
@@ -328,6 +329,13 @@ jobs:
         with:
           name: studio-metatile-browser
           path: ${{ runner.temp }}/studio-metatile-shots/*.png
+          if-no-files-found: warn
+      - name: Save actual synthetic streetlamp direct lighting PNGs
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: streetlamp-lighting-synthetic-native
+          path: ${{ runner.temp }}/oblique-street-light-http/
           if-no-files-found: warn
       - name: Save actual native synthetic quarter-class PNGs
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02

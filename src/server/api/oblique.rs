@@ -237,6 +237,7 @@ pub(super) async fn tile(State(app):State<Shared>,AxPath((z,x,y)):AxPath<(u8,u32
  let light_options=if !light.is_legacy()&&matches!(backend,Backend::Cpu)&&light_options.quality==0{LightingOptions{quality:1,..light_options}}else{light_options};
  let extra_halo=f64::from(sensor.required_halo(z).max(if light_options.quality!=0||light.solar().water_haze>0.{32}else{0}));
  let material_stamp=backend.material_identity(&app,&ids).map_err(fail)?;
+ let local_lamps=light==r::Lighting::Night&&z>=map_tile_render_gpu::engine::oblique_raytrace::STREET_LIGHT_MIN_ZOOM&&ids.iter().any(|&i|app.layers[i].cfg.style.scene3d.as_ref().and_then(|s|s.assets.as_ref()).is_some_and(|a|a.asset==map_tile_render_gpu::engine::scene_assets::Asset::Streetlight&&z>=a.min_zoom));
  let full_source=ids.iter().any(|&i|app.layers[i].cfg.style.scene3d.as_ref().is_some_and(|s|s.source_detail));
  let dem=tokio::task::spawn_blocking({let project=app.project_slug.clone();let choice=p.dem.clone();move||terrain::select_oblique_dem(project.as_deref(),choice.as_deref())}).await.map_err(|e|fail(e.into()))?.map_err(|_|bad("invalid or unavailable 3D DEM selector"))?;
  checkpoint()?;
@@ -244,7 +245,7 @@ pub(super) async fn tile(State(app):State<Shared>,AxPath((z,x,y)):AxPath<(u8,u32
  let terrain_surface=dem.as_ref().map(terrain::ObliqueDem::surface_kind).unwrap_or("none");
  let terrain_grounding=dem.as_ref().map(terrain::ObliqueDem::grounding_mode).unwrap_or("flat");
  if real_imagery&&dem.is_none(){return Err(work_limit("3D georeferenced imagery requires a measured DEM"));}
- let render_stamp={use sha2::{Digest,Sha256};let mut h=Sha256::new();h.update(b"physical-dem-v2-flat-preview");h.update(material_stamp);if light==r::Lighting::Night{h.update(b"facade-window-emission-v1");}if full_source{h.update(b"coarse-canopy-v1-source-reserved-single-tile");}if !light.is_legacy(){h.update(b"solar-directional-water-haze-v1");h.update(p.lighting.as_bytes());}if raytrace{h.update(b"cpu-bvh-photoscan-pbr-v3-foliage-transmission");if light==r::Lighting::Night{h.update(b"ray-night-direct-tint-v1");}h.update([p.shadow,p.shadow_softness,p.ambient]);h.update(p.ray_relief.to_le_bytes());}if real_imagery{h.update(imagery.stamp(&app).map_err(fail)?);if p.imagery_roofs{h.update(b"roof-source-projection-v1");}}
+ let render_stamp={use sha2::{Digest,Sha256};let mut h=Sha256::new();h.update(b"physical-dem-v2-flat-preview");h.update(material_stamp);if light==r::Lighting::Night{h.update(b"facade-window-emission-v1");}if local_lamps{h.update(b"street-lamp-direct-v1");}if full_source{h.update(b"coarse-canopy-v1-source-reserved-single-tile");}if !light.is_legacy(){h.update(b"solar-directional-water-haze-v1");h.update(p.lighting.as_bytes());}if raytrace{h.update(b"cpu-bvh-photoscan-pbr-v3-foliage-transmission");if light==r::Lighting::Night{h.update(b"ray-night-direct-tint-v1");}h.update([p.shadow,p.shadow_softness,p.ambient]);h.update(p.ray_relief.to_le_bytes());}if real_imagery{h.update(imagery.stamp(&app).map_err(fail)?);if p.imagery_roofs{h.update(b"roof-source-projection-v1");}}
  if geometry_relief_cm>0{h.update(b"supplied-roof-pinned-geometry-relief-v1");h.update([geometry_relief_cm]);h.update(include_bytes!("../../engine/material_assets/roof_tiles-height-ao.png"));h.update(include_bytes!("../../engine/material_assets/concrete_wall_005-height-ao.png"));}
  update_terrain_stamp(&mut h,dem.as_ref().map(|d|&d.identity));if sensor.mode!=0{h.update(b"synthetic-optical-v5");h.update(sensor.bytes());}h.update(aa_samples.to_le_bytes());if light_options.quality!=0{h.update(b"geometry-lighting-v1");h.update(light_options.bytes());}if weather.active(){h.update(b"volumetric-cloud-v9-continuous-lod-warp");h.update(weather.bytes());h.update([cloud_type as u8]);}let result:[u8;32]=h.finalize().into();result};
  let policy=if imagery.versioned(){composite::final_source_stamp(&app,t,&ids).ok()}else{None};
@@ -275,8 +276,9 @@ pub(super) async fn tile(State(app):State<Shared>,AxPath((z,x,y)):AxPath<(u8,u32
  let bounds=view.bounds();let max_lat_scale=r::mercator_height(r::MAX_HEIGHT_M,bounds[1].abs().max(bounds[3].abs())+10_000.);
  let profile=if let Some(d)=&dem{Some(terrain::oblique_dem_profile(d).await?)}else{None};
  checkpoint()?;
- let pad=(if let Some(profile)=profile{(profile.max_relative_projected_m+profile.max_structure_projected_m)*(f64::from(camera.tilt).to_radians().tan()+if !light.is_legacy(){light.shadow_slope()*2.}else if light_options.quality!=0||raytrace{1.54}else{0.})/r::metres_per_pixel(z)+128.}else{if light.is_legacy(){camera.query_pad_px(z,max_lat_scale)}else{camera.query_pad_px_with_light(z,max_lat_scale,light)}})+extra_halo;if pad>50_000.{return Err(work_limit("3D source buffer too large at this zoom/latitude"));}
- let terrain_grid=if let (Some(d),Some(profile))=(&dem,profile){{let mut grid=terrain::oblique_dem_grid(d,profile,view,pad).await?;grid.set_visibility_with_light(r::TileRect::new(z,view.x,view.y,view.span()).map_err(bad)?,camera,extra_halo,light);Some(grid)}}else{None};
+ let lamp_margin=if local_lamps{map_tile_render_gpu::engine::oblique_raytrace::street_light_margin_px(z,bounds[1].abs().max(bounds[3].abs())+10_000.,camera)}else{0.};
+ let pad=(if let Some(profile)=profile{(profile.max_relative_projected_m+profile.max_structure_projected_m)*(f64::from(camera.tilt).to_radians().tan()+if !light.is_legacy(){light.shadow_slope()*2.}else if light_options.quality!=0||raytrace{1.54}else{0.})/r::metres_per_pixel(z)+128.}else{if light.is_legacy(){camera.query_pad_px(z,max_lat_scale)}else{camera.query_pad_px_with_light(z,max_lat_scale,light)}})+extra_halo+lamp_margin;if pad>50_000.{return Err(work_limit("3D source buffer too large at this zoom/latitude"));}
+ let terrain_grid=if let (Some(d),Some(profile))=(&dem,profile){{let mut grid=terrain::oblique_dem_grid(d,profile,view,pad).await?;grid.set_visibility_with_light(r::TileRect::new(z,view.x,view.y,view.span()).map_err(bad)?,camera,extra_halo+lamp_margin,light);Some(grid)}}else{None};
  let flat_preview=terrain_grid.as_ref().is_some_and(|g|!g.has_faces());
  if geometry_relief_cm>0&&flat_preview{return Err(work_limit("synthetic roof geometry relief requires a valid selected terrain region, or choose flat mode explicitly"))}
  // Regional DEM cells can be much smaller than the global overview grid
@@ -350,6 +352,12 @@ pub(super) async fn tile(State(app):State<Shared>,AxPath((z,x,y)):AxPath<(u8,u32
     if light_options.quality!=0||light.solar().water_haze>0.{let t=Instant::now();
        let water_orders=palette.iter().filter_map(|(order,mat)|(mat.kind==MaterialKind::Water).then_some(*order)).collect::<Vec<_>>();
        let m=oblique_lighting::apply_with_water(&mesh,rect,camera,light,light_options,&water_orders,&mut rgba_source)?;tracing::debug!(target:"map_tile_render_gpu::oblique",elapsed_ms=t.elapsed().as_secs_f64()*1000.,quality=light_options.quality,raster_samples=m.raster_samples,shadow_samples=m.shadow_samples,shaded_pixels=m.shaded_pixels,"geometry lighting pass");}
+    native_checkpoint(worker_cancel.as_deref())?;
+    if local_lamps&&!matches!(worker_backend,Backend::RayCpu){
+       let started=Instant::now();
+       let m=map_tile_render_gpu::engine::oblique_raytrace::apply_street_lighting(&mesh,rect,camera,light,&mut rgba_source)?;
+       tracing::debug!(target:"map_tile_render_gpu::oblique",elapsed_ms=started.elapsed().as_secs_f64()*1000.,lamps=m.lamps,receiver_rays=m.receiver_rays,visibility_rays=m.visibility_rays,illuminated_pixels=m.illuminated_pixels,tested_work=m.tested_work,"local street-lamp direct illumination");
+    }
     native_checkpoint(worker_cancel.as_deref())?;
     if !matches!(worker_backend,Backend::RayCpu){oblique_weather::apply_with_cloud_type(rect,camera,light,weather,cloud_type,&mut rgba_source)?;}
     native_checkpoint(worker_cancel.as_deref())?;
