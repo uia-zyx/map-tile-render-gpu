@@ -54,9 +54,11 @@ export function LayerTree(p:TreeProps){
  }
  function group(n:Extract<CatalogNode,{kind:'group'}>,force=false){
   const members=ids(n.children).filter(id=>known.has(id)),on=members.some(id=>known.get(id)?.l.visible),matchGroup=force||!!needle&&n.title.toLocaleLowerCase(language).includes(needle);
-  const content=n.children.map(c=>c.kind==='layer'?leaf(c.layer_id,c.filter,matchGroup):group(c,matchGroup)).filter(Boolean);
-  if(needle&&!matchGroup&&!content.length)return null;
   const expanded=!!needle||!collapsed.has(n.id);
+  // Closed groups still compute membership/visibility above, but their child
+  // elements are not mounted. Search always expands the matching subtree.
+  const content=expanded?n.children.map(c=>c.kind==='layer'?leaf(c.layer_id,c.filter,matchGroup):group(c,matchGroup)).filter(Boolean):[];
+  if(needle&&!matchGroup&&!content.length)return null;
   return <section className="editable-tree-group" key={n.id}>
    <div data-node-id={n.id} className={"tree-group-row"+dropClass(n.id)} onContextMenu={e=>openMenu(e,n.id,'group',n.title)} onDragOver={e=>dragTarget(e,n.id,true)} onDrop={e=>dropTarget(e,n.id,true)}>{dragHandle(n.id,n.title)}<button className="tree-group-name" aria-expanded={expanded} onClick={()=>setCollapsed(v=>{const next=new Set(v);if(next.has(n.id))next.delete(n.id);else next.add(n.id);return next;})}><ChevronDown size={14} className={!expanded?'collapsed-chevron':''}/>{n.query_source_id?<Database size={16} aria-label={t("Группа запроса")}/>:<FolderOpen size={16}/>}<strong>{n.title}</strong></button>
     {!!members.length&&<input data-tool-help="layer-visible" type="checkbox" checked={on} aria-label={t("Видимость группы ")+n.title} onChange={()=>p.onToggleMany(members,!on)}/>}

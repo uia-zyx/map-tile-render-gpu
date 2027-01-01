@@ -125,7 +125,16 @@ impl CloudVolume{
   // Condensation envelope: thin wisps at cloud base/top, denser interior.
   let vertical=smooth(h/0.10)*smooth((1.-h)/0.15);
   let profile=self.weather_field.profile;
-  let [wx,mut wy]=if self.field_mix>0.{self.weather_field.warp(x,y,z-self.base)}else{[x,y]};
+  // Fade the *coordinate displacement* along with the local cloud field.
+  // Otherwise the first nonzero detail weight suddenly moves the broad
+  // density by kilometres, even though its local contribution is tiny.
+  // Preserve the established detailed field once it provides >=90% of
+  // the density blend (z11+); only the mixed regional LODs are affected.
+  let warp=smooth(self.field_mix/0.9) as f64;
+  let [wx,mut wy]=if warp>=1.{self.weather_field.warp(x,y,z-self.base)}else if warp>0.{
+   let [u,v]=self.weather_field.warp(x,y,z-self.base);
+   [x+(u-x)*warp,y+(v-y)*warp]
+  }else{[x,y]};
   if profile==CloudType::Cirrus{wy*=2.6;}else if profile==CloudType::Stratus{wy*=0.75;}
   let mut sum=0.;let mut detail=0.;let mut detail_weight=0.;
   for (i,o) in self.octaves.iter().enumerate(){if o.weight>0.{
@@ -554,6 +563,40 @@ pub fn apply_with_cloud_type(rect:TileRect,camera:Camera,light:Lighting,opt:Weat
   }
   assert!(found,"test must sample a real cloud interior");
  }
+ #[test]fn cloud_lod_transition_does_not_jump_when_domain_warp_activates(){
+  // Just below/above the blend boundary, all other octave weights change
+  // continuously. A zero-weight local field must not shift the broad field.
+  for profile in [CloudType::Auto,CloudType::Cumulus,CloudType::Stratus,CloudType::Cirrus,CloudType::Cumulonimbus]{
+   let opt=WeatherOptions{weather:1,intensity:95,season:0,seed:9};
+   let coarse=CloudVolume::new_profile(4500.001,opt,profile);
+   let detail=CloudVolume::new_profile(4499.999,opt,profile);
+   assert_eq!(coarse.field_mix,0.);assert!(detail.field_mix>0.);
+   let mut max_diff=0f32;let mut max_density=0f32;
+   for iy in 0..24{for ix in 0..24{for iz in 1..5{
+    let x=822000.+ix as f64*2700.;let y=5420000.+iy as f64*2500.;
+    let z=coarse.base+(coarse.top-coarse.base)*iz as f64/5.;
+    let a=coarse.density(x,y,z);let b=detail.density(x,y,z);
+    max_diff=max_diff.max((a-b).abs());max_density=max_density.max(a);
+   }}}
+   assert!(max_density>0.1,"nontrivial cloud fixture for {profile:?}");
+   assert!(max_diff<0.0001,"cloud LOD density discontinuity {profile:?}: {max_diff}");
+   // The actual view and sun integrals must also converge, not merely
+   // individual density samples. The profile's optical depth and radiance
+   // are evaluated at the same world positions on either side of the LOD.
+   let mut max_optical=0f32;let mut min_trans=1f32;
+   for iy in 0..8{for ix in 0..8{
+    let x=822000.+ix as f64*8500.;let y=5420000.+iy as f64*8500.;
+    let scale=mercator_scale(y);let camera=Camera::new(45,135).unwrap();
+    let a=coarse.march(x,y,scale,camera,Lighting::Bright);
+    let b=detail.march(x,y,scale,camera,Lighting::Bright);
+    min_trans=min_trans.min(a.trans);
+    max_optical=max_optical.max((a.trans-b.trans).abs()).max((a.ground-b.ground).abs());
+    for c in 0..3{max_optical=max_optical.max((a.radiance[c]-b.radiance[c]).abs());}
+   }}
+   assert!(min_trans<0.9,"nontrivial optical fixture for {profile:?}");
+   assert!(max_optical<0.0001,"cloud LOD optical discontinuity {profile:?}: {max_optical}");
+  }
+ }
  #[test]fn weather_coverage_warp_and_density_are_seeded_periodic(){
   let opt=WeatherOptions{weather:1,intensity:90,season:0,seed:5};
   let v=CloudVolume::new(150.,opt);let storm=CloudVolume::new(150.,WeatherOptions{weather:3,..opt});
@@ -688,6 +731,22 @@ pub fn apply_with_cloud_type(rect:TileRect,camera:Camera,light:Lighting,opt:Weat
  #[test]fn modes_and_seed_affect_real_samples(){let rect=TileRect::new(17,65000,65000,1).unwrap();let orig=rendered(rect,WeatherOptions::default());let mut different=vec![];for weather in 1..=4{different.push(rendered(rect,WeatherOptions{weather,intensity:85,season:0,seed:5}))}for i in 0..different.len(){assert_ne!(orig,different[i]);for j in 0..i{assert_ne!(different[i],different[j]);}}assert_ne!(different[0],rendered(rect,WeatherOptions{weather:1,intensity:85,season:0,seed:55}));}
  #[test]fn independently_rendered_siblings_equal_metatile(){let z=18;let opt=WeatherOptions{weather:3,intensity:100,season:2,seed:99};let big=rendered(TileRect::new(z,120000,120000,2).unwrap(),opt);
  for dy in 0..2{for dx in 0..2{let small=rendered(TileRect::new(z,120000+dx,120000+dy,1).unwrap(),opt);for y in 0..256{let start=((dy as usize*256+y)*512+dx as usize*256)*4;assert_eq!(&big[start..start+1024],&small[y*1024..(y+1)*1024])}}}}
+ #[test]fn regional_warp_activation_sibling_seam_exact(){
+  // z8 is the first raster zoom with a nonzero local cloud field.
+  let z=8;let opt=WeatherOptions{weather:1,intensity:85,season:0,seed:3};
+  let big_rect=TileRect::new(z,158,86,2).unwrap();
+  let render=|rect:TileRect|{
+   let mut src=[101,132,88,255].repeat(rect.size()*rect.size());
+   apply_with_cloud_type(rect,Camera::new(0,0).unwrap(),Lighting::Bright,opt,CloudType::Cumulus,&mut src).unwrap();src
+  };
+  let big=render(big_rect);
+  for dy in 0..2{for dx in 0..2{
+   let child=render(TileRect::new(z,big_rect.x+dx,big_rect.y+dy,1).unwrap());
+   for y in 0..256{let start=((dy as usize*256+y)*512+dx as usize*256)*4;
+    assert_eq!(&big[start..start+1024],&child[y*1024..(y+1)*1024]);
+   }
+  }}
+ }
  #[test]fn regional_refinement_halo_seam_exact(){
   let z=10;let opt=WeatherOptions{weather:1,intensity:90,season:0,seed:5};
   let big=rendered(TileRect::new(z,532,358,2).unwrap().with_halo(32).unwrap(),opt);

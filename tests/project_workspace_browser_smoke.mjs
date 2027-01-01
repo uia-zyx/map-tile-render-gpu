@@ -159,6 +159,17 @@ try{
  await until('Array.from(document.querySelectorAll(".layer-name")).some(e=>e.textContent.includes("Точки проверка")) && !document.querySelector('+JSON.stringify(modal)+')','layer in actual project');
  let saved=await readProject(),groupA=projectNode(saved.nodes,'Группа A'),groupB=projectNode(saved.nodes,'Группа B'),leaf=projectNode(saved.nodes,'Точки проверка');
  assert.ok(groupA.children.some(n=>n.id===leaf.id)&&leaf.source_id===source.id);
+ // A closed group retains its membership, but search must reveal the leaf
+ // without losing the saved collapse state. Clearing search re-collapses it.
+ const groupToggle='[data-node-id="'+groupA.id+'"] .tree-group-name', leafRow='[data-node-id="'+leaf.id+'"]';
+ await click(groupToggle);
+ await until('document.querySelector('+JSON.stringify(groupToggle)+')?.getAttribute("aria-expanded")==="false" && !document.querySelector('+JSON.stringify(leafRow)+')','collapsed group hides child');
+ await enter('input[aria-label="Поиск слоёв"]','Точки проверка');
+ await until('document.querySelector('+JSON.stringify(groupToggle)+')?.getAttribute("aria-expanded")==="true" && !!document.querySelector('+JSON.stringify(leafRow)+')','search reveals collapsed child');
+ await enter('input[aria-label="Поиск слоёв"]','');
+ await until('document.querySelector('+JSON.stringify(groupToggle)+')?.getAttribute("aria-expanded")==="false" && !document.querySelector('+JSON.stringify(leafRow)+')','search clear restores collapse');
+ await click(groupToggle);
+ await until('document.querySelector('+JSON.stringify(groupToggle)+')?.getAttribute("aria-expanded")==="true" && !!document.querySelector('+JSON.stringify(leafRow)+')','group reopens with child');
  await until('document.querySelector(".selected-title h2")?.textContent==="Точки проверка" && Array.from(document.querySelectorAll(".style-editor .block-heading")).some(e=>e.textContent.includes("Точки")) && !Array.from(document.querySelectorAll(".style-editor .block-heading")).some(e=>/Полигоны|Линии и границы/.test(e.textContent))','authoritative POINT metadata scopes styling');
  // Actual configured source starts at z15, but authorized dynamic
  // PostGIS source editing permits z0–22 without dropping source predicates.
