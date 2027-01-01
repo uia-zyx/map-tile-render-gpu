@@ -341,6 +341,7 @@ jobs:
       - name: Validate single-file launcher profiles and selection logic
         run: |
           /usr/bin/python3 -m unittest discover -s tests -p test_start_renderer.py -q
+          /usr/bin/python3 -m unittest discover -s tests -p test_docker_incremental.py -q
           /usr/bin/python3 -m unittest discover -s tests -p test_release_docker.py -q
           /usr/bin/python3 tools/release_docker.py context-check
           /usr/bin/python3 tests/compose_profiles_smoke.py docker compose
