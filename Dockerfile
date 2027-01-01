@@ -5,7 +5,8 @@ WORKDIR /app/tools/tegola-ipc
 COPY tools/tegola-ipc/go.mod tools/tegola-ipc/go.sum ./
 RUN go mod download && go mod verify
 COPY tools/tegola-ipc/*.go ./
-RUN CGO_ENABLED=0 GOTOOLCHAIN=local go build -mod=readonly -trimpath -o /rms-tegola-ipc .
+RUN --mount=type=cache,id=rustmap-go123-build,target=/root/.cache/go-build,sharing=locked \
+    CGO_ENABLED=0 GOTOOLCHAIN=local go build -mod=readonly -trimpath -o /rms-tegola-ipc .
 
 FROM node:22-bookworm AS web-build
 WORKDIR /app/web
@@ -51,22 +52,24 @@ RUN --mount=type=cache,id=rustmap-duckdb-download-v1,target=/var/cache/rustmap-d
     esac && rm /tmp/install-duckdb-spatial.sh
 ENV MAP_DUCKDB_PYTHON=/opt/rustmap/duckdb/bin/python MAP_DUCKDB_SPATIAL_EXTENSION=/opt/rustmap/duckdb/spatial.duckdb_extension
 RUN install -d -o renderer -g renderer /app/projects
-COPY --from=build /out/map-tile-render-gpu /usr/local/bin/map-tile-render-gpu
-COPY --from=tegola-build /rms-tegola-ipc /usr/local/bin/rms-tegola-ipc
 ENV MAP_TEGOLA_IPC_BINARY=/usr/local/bin/rms-tegola-ipc
-COPY --from=web-build /app/web/dist /app/web/dist
-# Keep actual CC0 asset provenance and MIT notices beside the native binary.
-COPY LICENSE /usr/share/doc/rustmap-studio/LICENSE
-COPY src/engine/material_assets/manifest.json /usr/share/doc/rustmap-studio/material-assets.json
-COPY src/engine/scene_assets/provenance.json src/engine/scene_assets/leaf_cutout_provenance.json src/engine/scene_assets/nature-license.md /usr/share/doc/rustmap-studio/scene-assets/
-COPY config.json config.civil.example.json config.catalog.example.json .
-COPY data data
 ENV MAP_BIND=0.0.0.0:8080 MAP_CONFIG=/app/config.json MAP_RENDERER=auto MAP_WEB_DIST=/app/web/dist
 COPY docker/entrypoint.sh /usr/local/bin/map-entrypoint
 RUN sed -i 's/\r$//' /usr/local/bin/map-entrypoint && chmod 0755 /usr/local/bin/map-entrypoint && sh -n /usr/local/bin/map-entrypoint
 # Standalone opt-in has no Compose host cache mount. Provision only the
 # image-owned parent; the entrypoint creates/checks private Tegola children.
 RUN install -d -o renderer -g renderer -m 0755 /app/store /app/store/cache
+# Independently linked final layers: a Studio-only change does not recopy
+# the Rust or Go binaries, and a Rust-only change does not recopy Studio.
+# Keep all RUN instructions above these copies to reuse common runtime setup.
+COPY --link LICENSE /usr/share/doc/rustmap-studio/LICENSE
+COPY --link src/engine/material_assets/manifest.json /usr/share/doc/rustmap-studio/material-assets.json
+COPY --link src/engine/scene_assets/provenance.json src/engine/scene_assets/leaf_cutout_provenance.json src/engine/scene_assets/nature-license.md /usr/share/doc/rustmap-studio/scene-assets/
+COPY --link config.json config.civil.example.json config.catalog.example.json /app/
+COPY --link data /app/data
+COPY --link --from=build /out/map-tile-render-gpu /usr/local/bin/map-tile-render-gpu
+COPY --link --from=tegola-build /rms-tegola-ipc /usr/local/bin/rms-tegola-ipc
+COPY --link --from=web-build /app/web/dist /app/web/dist
 USER renderer
 EXPOSE 8080
 HEALTHCHECK --interval=30s --timeout=3s --start-period=20s CMD curl -fsS http://127.0.0.1:8080/healthz || exit 1
@@ -79,7 +82,7 @@ COPY src/engine/cuda_kernel.cu ./cuda_kernel.cu
 RUN nvcc --version && nvcc --ptx --gpu-architecture=compute_75 --fmad=false --prec-div=true --prec-sqrt=true -O3 cuda_kernel.cu -o map-raster.ptx && nvcc --cubin --gpu-architecture=sm_89 --fmad=false --prec-div=true --prec-sqrt=true -O3 cuda_kernel.cu -o map-raster-sm89.cubin && test -s map-raster.ptx && test -s map-raster-sm89.cubin
 
 FROM runtime AS cuda
-COPY --from=cuda-kernel /build/map-raster.ptx /build/map-raster-sm89.cubin /usr/local/share/map-tile-render-gpu/
+COPY --link --from=cuda-kernel /build/map-raster.ptx /build/map-raster-sm89.cubin /usr/local/share/map-tile-render-gpu/
 ENV MAP_RENDERER=cuda MAP_GPU_VENDOR=nvidia MAP_REQUIRE_HARDWARE_GPU=1 MAP_OBLIQUE_BACKEND=auto NVIDIA_DRIVER_CAPABILITIES=compute,graphics,utility
 
 # Default CPU/wgpu image; optional codec is enabled only for eligible sources.

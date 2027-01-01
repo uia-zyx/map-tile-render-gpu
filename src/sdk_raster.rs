@@ -1,5 +1,7 @@
 //! Optional local GDAL bridge. No CLI, temporary datasets, remote VSI, or server.
-use anyhow::{anyhow, ensure, Context, Result};
+use anyhow::{anyhow, ensure, Result};
+#[cfg(feature="sdk-gdal")]
+use anyhow::Context;
 use crate::tile::Tile;
 use std::path::{Path, PathBuf};
 
