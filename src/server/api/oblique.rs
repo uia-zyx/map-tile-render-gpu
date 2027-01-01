@@ -141,7 +141,7 @@ fn layer_ids(app:&App,p:&Params,z:u8)->ApiResult<Vec<usize>>{
   }
  }else{ids.extend(app.layers.iter().enumerate().filter(|(_,l)|l.cfg.visible).map(|(i,_)|i));}
  if ids.len()>128{return Err(bad("3D supports at most 128 selected layers"));}
- ids.retain(|&i|{let c=&app.layers[i].cfg;c.opacity>0.&&(c.min_zoom..=c.max_zoom).contains(&z)&&c.scale_range().includes(super::scale_visibility::xyz(z))
+ ids.retain(|&i|{let c=&app.layers[i].cfg;c.opacity>0.&&(c.style.scene3d.as_ref().is_some_and(|s|s.source_detail)||((c.min_zoom..=c.max_zoom).contains(&z)&&c.scale_range().includes(super::scale_visibility::xyz(z))))
   &&!matches!(c.kind,Kind::Raster|Kind::Hillshade)&&c.vector_mbtiles.is_none()&&c.style.scene3d.as_ref().is_none_or(|s|s.role!=Role::Omit)});
  Ok(ids)
 }

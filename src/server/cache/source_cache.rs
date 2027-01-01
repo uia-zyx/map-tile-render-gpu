@@ -399,7 +399,14 @@ pub(super) async fn fetch_oblique_vector(app:&Shared,idx:usize,bbox:[f64;4],view
     if super::admission::client_cancelled(){return Err(cancelled());}
     let layer=&app.layers[idx];
     let style=&layer.cfg.style;
-    let zoom=style.feature_zoom.as_ref().map(|r|(r,view.z));
+    let detail=style.scene3d.as_ref().is_some_and(|s|s.source_detail);
+    // Full optical detail must never be silently read from a cartographic
+    // (possibly clipped/pre-filtered) frozen Tegola generation. The stock
+    // optical projects already opt into authorized direct SQL.
+    if detail&&super::tegola_live::required(app,layer){
+        return Err(SourceRenderFailure::Fatal(super::ApiErrorData::typed(axum::http::StatusCode::UNPROCESSABLE_ENTITY,"Original 3D source detail requires direct SQL, not a cartographic Tegola generation","3d_source_detail_requires_direct",false).at("tegola_source",Some(&layer.cfg.id))));
+    }
+    let zoom=if detail{None}else{style.feature_zoom.as_ref().map(|r|(r,view.z))};
     if layer.cfg.source_store.is_some()||!super::tegola_live::required(app,layer){
         return fetch_vector_diagnostic_with_tile(app,idx,bbox,zoom,None,false,Some(memo),Some(view),None,None).await.map(|raw|(raw,false));
     }

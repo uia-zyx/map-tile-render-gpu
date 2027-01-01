@@ -8,6 +8,11 @@ pub enum Role { #[default] Auto, Ground, Building, Tree, Omit }
 #[serde(default,deny_unknown_fields)]
 pub struct SceneStyle {
     pub role: Role,
+    /// Original source geometry for an optical scene; ignore cartographic
+    /// zoom/range and small-object generalization only in the 3D renderer.
+    /// Explicit layer visibility, filters, source authority and work limits remain.
+    #[serde(skip_serializing_if="std::ops::Not::not")]
+    pub source_detail: bool,
     pub height_field: String,
     pub levels_field: String,
     pub level_height_m: f64,
@@ -27,7 +32,7 @@ pub struct SceneStyle {
     #[serde(skip_serializing_if="Option::is_none")]
     pub road_appearance: Option<super::oblique_road::RoadAppearance>,
 }
-impl Default for SceneStyle { fn default()->Self { Self{role:Role::Auto,height_field:"height".into(),levels_field:"building:levels".into(),level_height_m:3.2,fixed_height_m:None,fallback_height_m:10.,color:None,material:None,assets:None,building_appearance:None,road_appearance:None} } }
+impl Default for SceneStyle { fn default()->Self { Self{role:Role::Auto,source_detail:false,height_field:"height".into(),levels_field:"building:levels".into(),level_height_m:3.2,fixed_height_m:None,fallback_height_m:10.,color:None,material:None,assets:None,building_appearance:None,road_appearance:None} } }
 impl SceneStyle {
  pub fn validate(&self)->anyhow::Result<()> {
   let field=|s:&str|!s.is_empty()&&s.len()<=128&&s.chars().all(|c|c.is_alphanumeric()||matches!(c,'_'|':'|'.'|'-'));
@@ -62,6 +67,32 @@ mod tests {
   assert_eq!(stats.buildings,3);assert_eq!(stats.supplied_height,1);assert_eq!(stats.inferred_levels,1);assert_eq!(stats.estimated_height,1);assert!(mesh.triangles().iter().any(|t|t.vertices.iter().any(|p|(p[2]-15.).abs()<0.001)));
   assert!(serde_json::to_value(Style::default()).unwrap().get("scene3d").is_none());
   let bad=SceneStyle{fixed_height_m:Some(301.),..Default::default()};assert!(bad.validate().is_err());
+ }
+ #[test]fn source_detail_retains_original_objects_across_map_zoom_ranges(){
+  use crate::engine::scene_assets::{AssetPlacement,Placement,Asset};
+  let polygon=serde_json::json!({"type":"Polygon","coordinates":[[[0.0001,0.0001],[0.0002,0.0001],[0.0002,0.0002],[0.0001,0.0002],[0.0001,0.0001]]]});
+  let feature=|category:&str,geometry:serde_json::Value|serde_json::json!({"type":"Feature","properties":{"category":category,"height":"8"},"geometry":geometry});
+  let input=|feat|Scene::new(serde_json::from_value(serde_json::json!({"type":"FeatureCollection","features":[feat]})).unwrap()).unwrap();
+  let buildings=input(feature("building",polygon));
+  let trees=input(feature("tree",serde_json::json!({"type":"Point","coordinates":[0.00015,0.00015]})));
+  let paths=input(feature("footway",serde_json::json!({"type":"LineString","coordinates":[[0.0001,0.0001],[0.0002,0.0002]]})));
+  let base:Style=serde_json::from_value(serde_json::json!({"width":1.,"fill":[0.6,0.5,0.4,1.],"stroke":[0.5,0.4,0.3,1.],"generalize":true,"feature_zoom":{"field":"category","default_range":[21,22],"categories":{}}})).unwrap();
+  let building=SceneStyle{role:Role::Building,source_detail:true,..Default::default()};
+  let tree=SceneStyle{role:Role::Tree,source_detail:true,assets:Some(AssetPlacement{asset:Asset::Oak,placement:Placement::Points,min_zoom:17,detail_zoom:18,..Default::default()}),..Default::default()};
+  let ground=SceneStyle{role:Role::Ground,source_detail:true,..Default::default()};
+  for z in 5..=20{
+   let tile=Tile::new(z,1<< (z-1),(1<<(z-1))-1).unwrap();
+   let mut mesh=Mesh::default();let mut stats=SceneStats::default();
+   for (scene,opts) in [(&buildings,&building),(&trees,&tree),(&paths,&ground)] {
+    scene.append_oblique_mesh(tile,32.,&Style{scene3d:Some(opts.clone()),..base.clone()},false,10.,1,&mut mesh,&mut stats).unwrap();
+   }
+   assert_eq!(stats.buildings,1,"z{z}");assert_eq!(stats.roads,1,"z{z}");assert_eq!(stats.trees+stats.asset_instances,1,"z{z}");assert!(!mesh.triangles().is_empty());
+   let mut old_mesh=Mesh::default();let mut old_stats=SceneStats::default();
+   buildings.append_oblique_mesh(tile,32.,&Style{scene3d:Some(SceneStyle{source_detail:false,..building.clone()}),..base.clone()},false,10.,1,&mut old_mesh,&mut old_stats).unwrap();
+   assert_eq!(old_stats.buildings,0,"manual map range must remain z{z}");
+  }
+  assert!(serde_json::to_value(SceneStyle::default()).unwrap().get("source_detail").is_none());
+  assert!(serde_json::from_value::<SceneStyle>(serde_json::to_value(building).unwrap()).unwrap().source_detail);
  }
  #[test]fn s3db_parts_ground_coverage_and_real_raised_volume(){
    use crate::engine::oblique_raster::Mesh;

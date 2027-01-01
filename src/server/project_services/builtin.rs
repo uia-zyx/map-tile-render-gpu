@@ -19,7 +19,7 @@ mod global_topo;
 #[path = "builtin_regional_scene.rs"]
 mod regional_scene;
 
-pub(super) fn regional_scene_drafts(base:&Shared)->Result<Vec<(String,ProjectDraft)>>{regional_scene::drafts(base)}
+pub(super) fn regional_scene_drafts(base:&Shared,source_detail:bool)->Result<Vec<(String,ProjectDraft)>>{regional_scene::drafts(base,source_detail)}
 
 #[derive(Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "kebab-case")]

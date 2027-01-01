@@ -1434,6 +1434,14 @@ impl Scene {
         use super::{oblique_scene::{Role,SceneStyle},oblique_raster as r,scene_assets::{Placement,PlacementBudget,asset_pad}};
         let options=style.scene3d.as_ref().cloned().unwrap_or(SceneStyle{fallback_height_m:default_height_m,..Default::default()});
         options.validate()?;if options.role==Role::Omit{return Ok(())}
+        // A synthetic optical scene starts with the original shapes. Keep
+        // explicit feature_filter, but never let 2D cartographic size/zoom
+        // generalization disappear buildings or paths before sensor sampling.
+        let source_style;
+        let style=if options.source_detail {
+            source_style=Style{generalize:false,generalization:None,feature_zoom:None,..style.clone()};
+            &source_style
+        }else{style};
         let [a,b,c,d]=tile.padded_bounds(pad);
         let rgb=|v:[f32;4]|[v[0],v[1],v[2]].map(|n|(n.clamp(0.,1.)*255.).round() as u8);
         let height_value=|item:&Item,field:&str|feature_property(&item.properties,field).or_else(||{
@@ -1585,7 +1593,7 @@ impl Scene {
                     }
                     if !physical{mesh.road(points,paint.width*m,color,order)?;}stats.roads+=1;
                 },
-                Shape::Point(_) if options.assets.as_ref().is_some_and(|v|v.placement==Placement::Points)=>{},
+                Shape::Point(_) if options.assets.as_ref().is_some_and(|v|v.placement==Placement::Points&&(!options.source_detail||tile.z>=v.min_zoom))=>{},
                 Shape::Point(p) if options.role==Role::Tree||(options.role==Role::Auto&&feature_property(&item.properties,"natural").and_then(|v|v.as_str())==Some("tree"))=>{
                     let h=height(item,true,stats);let rad=h*0.24;let c=options.color.unwrap_or([83,125,70]);
                     let trunk=[[p[0]-h*0.05,p[1]-h*0.05],[p[0]+h*0.05,p[1]-h*0.05],[p[0]+h*0.05,p[1]+h*0.05],[p[0]-h*0.05,p[1]+h*0.05]];

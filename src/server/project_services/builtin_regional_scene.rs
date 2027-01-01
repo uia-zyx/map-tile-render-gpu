@@ -50,7 +50,21 @@ fn scene_paint(template:&Value,profile:&Value,id:&str)->Result<SceneStyle>{
     scene.validate()?;
     Ok(scene)
 }
-pub(super) fn drafts(base:&Shared)->Result<Vec<(String,ProjectDraft)>>{
+// Keep only the original detailed source aliases in a physical scene.
+fn source_detail_policy(id:&str,scene:&mut SceneStyle){
+    if scene.role==Role::Omit{return}
+    // The detailed regional SQL aliases cover every overview subset.
+    // Keep 2D paint/zoom untouched; drawing both copies in 3D would
+    // duplicate roads, surfaces and vegetation.
+    if id.starts_with("overview-")||id=="paper-color" {
+        scene.role=Role::Omit;
+    }else if id!="rural-settlement" {
+        // rural-settlement's category gate distinguishes actual village
+        // polygons from generic administrative boundaries. Preserve it.
+        scene.source_detail=true;
+    }
+}
+pub(super) fn drafts(base:&Shared,source_detail:bool)->Result<Vec<(String,ProjectDraft)>>{
     // Match the exact active regional attestation and original configured
     // geometry types. Arbitrary user catalog aliases never enter this seed.
     let generation=|id:&str,table:&str|base.ids.get(id).and_then(|i|base.layers.get(*i)).and_then(|layer|{
@@ -88,6 +102,8 @@ pub(super) fn drafts(base:&Shared)->Result<Vec<(String,ProjectDraft)>>{
                     if paint[3]>0.{*paint=[r,g,b,paint[3]];}
                 }
             }
+            let mut scene=scene;
+            if source_detail{source_detail_policy(id,&mut scene);}
             style.scene3d=Some(scene);
         }
         draft.validate()?;
@@ -99,6 +115,21 @@ pub(super) fn drafts(base:&Shared)->Result<Vec<(String,ProjectDraft)>>{
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]fn optical_source_policy_uses_detailed_aliases_without_duplicate_overview(){
+        let materials:Value=serde_json::from_str(MATERIALS).unwrap();
+        let profiles:Value=serde_json::from_str(PROFILES).unwrap();
+        let config:Value=serde_json::from_str(include_str!("../../../examples/import/config.json")).unwrap();
+        for profile in profiles["profiles"].as_array().unwrap(){
+            for layer in config["layers"].as_array().unwrap(){
+                let id=layer["id"].as_str().unwrap();
+                let mut options=scene_paint(&materials,profile,id).unwrap();
+                let old=options.clone();source_detail_policy(id,&mut options);
+                if id.starts_with("overview-")||id=="paper-color"{assert_eq!(options.role,Role::Omit,"{id}");assert!(!options.source_detail);}
+                else if id=="rural-settlement"||old.role==Role::Omit{assert_eq!(options.role,old.role);assert!(!options.source_detail);}
+                else{assert!(options.source_detail,"{id}");assert_eq!(options.role,old.role);assert_eq!(options.color,old.color);assert!(layer.get("postgis_simplify_m").is_none(),"detailed alias has a source tolerance: {id}");}
+            }
+        }
+    }
     #[test]fn existing_material_catalog_drives_real_regional_aliases(){
         let materials:Value=serde_json::from_str(MATERIALS).unwrap();
         let profiles:Value=serde_json::from_str(PROFILES).unwrap();

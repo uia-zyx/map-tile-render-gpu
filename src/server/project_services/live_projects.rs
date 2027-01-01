@@ -1396,7 +1396,7 @@ pub(super) async fn seed_example_presets(store: ProjectStore, base: Shared) -> R
     // For an attested regional example, pre-create all nine existing
     // cartographic families in addition to the comprehensive 3D catalog.
     // Generic/external catalogues keep the historical four seed contract.
-    let scenes=builtin::regional_scene_drafts(&service.base);
+    let scenes=builtin::regional_scene_drafts(&service.base,true);
     let managed_region=scenes.as_ref().is_ok_and(|drafts|!drafts.is_empty());
     let presets=if managed_region{&builtin::Preset::ALL[..]}else{&builtin::Preset::LEGACY[..]};
     for &preset in presets {
@@ -1462,11 +1462,22 @@ pub(super) async fn seed_example_presets(store: ProjectStore, base: Shared) -> R
             Err(ApiErrorData(_, message, _)) => bail!("cannot provision example project {key}: {message}"),
         }
     }
-    // Existing scene examples share the committed regional aliases and do
-    // not modify any existing project, even a project with a stock title.
+    // Refresh only an exact, never-edited previous stock scene. Comparing
+    // the whole draft protects custom source/paint/visibility/range edits,
+    // even when an operator kept the original project title.
+    let legacy=builtin::regional_scene_drafts(&service.base,false).unwrap_or_default();
     match scenes {
         Ok(drafts)=>for (key,draft) in drafts {
-            if service.store.read_active(&key)?.is_some(){continue;}
+            if let Some((existing,revision))=service.store.read_active_revision(&key)?{
+                let unchanged_first=revision.as_deref().is_some_and(|r|r.starts_with("1-"))&&legacy.iter().find(|(id,_)|id==&key).is_some_and(|(_,old)|matches!((serde_json::to_value(old),serde_json::to_value(&existing)),(Ok(a),Ok(b)) if a==b));
+                if unchanged_first {
+                    match service.activate_checked(&key,draft,false,None,revision,None).await {
+                        Ok(_)=>tracing::info!(target:"map_tile_render_gpu::live_projects",project=%key,"stock optical source detail upgraded"),
+                        Err(_)=>tracing::warn!(target:"map_tile_render_gpu::live_projects",project=%key,"stock scene upgrade skipped; existing project retained"),
+                    }
+                }
+                continue;
+            }
             match service.activate(&key,draft,true,None).await {
                 Ok(_)=>tracing::info!(target:"map_tile_render_gpu::live_projects",project=%key,"regional synthetic scene provisioned"),
                 Err(ApiErrorData(StatusCode::CONFLICT,_,_))=>{},
