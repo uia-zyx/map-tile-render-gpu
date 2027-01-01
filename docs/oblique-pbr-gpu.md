@@ -64,7 +64,18 @@ experimental visual backend, not a performance claim for untested physical GPUs.
 
 Set `MAP_OBLIQUE_BACKEND=wgpu` on a server or in the root/example Compose
 environment; restart the renderer. `cpu` retains the independent CPU reference. `auto` (default during the experiment) tries a physical graphics GPU,
-then falls back to CPU reference if the global strict hardware policy is off.
+then falls back to CPU reference if the global strict hardware policy is off,
+or if the explicitly selected 2D renderer is CUDA. CUDA compute mode keeps
+`MAP_REQUIRE_HARDWARE_GPU=1` for 2D; the CUDA image and Compose profile now default
+the independent 3D engine to `auto`. An explicit `cpu` 3D selection also works
+with strict CUDA 2D. No CPU fallback is allowed for other strict GPU renderers.
+`NVIDIA_DRIVER_CAPABILITIES=compute,graphics,utility` requests graphics support
+but cannot supply unavailable host Vulkan/OpenGL drivers. On Docker Desktop WSL2
+a working CUDA kernel or nvidia-smi is not proof of graphics capability.
+The renderer logs discovered adapter names/types/vendors and initialization errors.
+Strict graphics initialization errors are cached until the renderer restarts
+rather than retried for every tile. Inspect graphics with `--gpu-info`,
+`--vulkan-info` or `--gl-info` and restart after correcting the driver exposure.
 Explicit WGPU requests fail with 503 if no eligible adapter initializes;
 there is no mislabeled CPU PNG. `/tiles3d/capabilities` reports the actual
 backend, adapter, hardware flag and PBR support, and every tile returns

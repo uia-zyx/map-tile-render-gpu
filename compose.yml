@@ -212,7 +212,7 @@ services:
     environment:
       <<: *renderer-environment
       MAP_RENDERER: cuda
-      MAP_OBLIQUE_BACKEND: wgpu
+      MAP_OBLIQUE_BACKEND: "${MAP_OBLIQUE_BACKEND:-auto}"
       MAP_GPU_VENDOR: nvidia
       MAP_REQUIRE_HARDWARE_GPU: "1"
       MAP_CUDA_DEVICE: "${MAP_CUDA_DEVICE:-0}"

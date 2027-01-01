@@ -265,12 +265,26 @@ impl GpuPbrRenderer{
             Ok("auto")|Err(_)=>wgpu::Backends::VULKAN|wgpu::Backends::GL,_=>return Err(anyhow!("invalid MAP_GPU_BACKEND")),
         };
         let vendor=match std::env::var("MAP_GPU_VENDOR").as_deref(){Ok("nvidia")=>Some(0x10de),Ok("amd")=>Some(0x1002),Ok("intel")=>Some(0x8086),Ok("any")|Err(_)=>None,_=>return Err(anyhow!("invalid MAP_GPU_VENDOR"))};
+        #[cfg(target_os="linux")]
+        super::gpu::linux_diagnostics();
         let instance=wgpu::Instance::new(&wgpu::InstanceDescriptor{backends,..Default::default()});
-        let mut adapters:Vec<_>=instance.enumerate_adapters(backends).into_iter().filter(|a|{let i=a.get_info();(!strict||is_hardware(&i))&&vendor.is_none_or(|v|v==i.vendor)}).collect();
-        adapters.sort_by_key(|a|{let i=a.get_info();std::cmp::Reverse((is_hardware(&i),i.device_type==wgpu::DeviceType::DiscreteGpu,i.backend==wgpu::Backend::Vulkan))});
+        let mut adapters:Vec<_>=instance.enumerate_adapters(backends).into_iter().map(|a|{let i=a.get_info();(a,i)}).collect();
+        tracing::info!(target:"map_tile_render_gpu::oblique",?backends,?vendor,strict,count=adapters.len(),"3D graphics adapter discovery");
+        for (_,info) in &adapters{
+            tracing::info!(target:"map_tile_render_gpu::oblique",adapter=%super::gpu::adapter_description(info),
+              eligible=super::gpu::eligible(info,vendor,strict),"3D graphics adapter");
+        }
+        let discovered=adapters.iter().map(|(_,i)|super::gpu::adapter_description(i)).collect::<Vec<_>>().join("; ");
+        adapters.retain(|(_,i)|super::gpu::eligible(i,vendor,strict));
+        adapters.sort_by_key(|(_,i)|std::cmp::Reverse(super::gpu::adapter_rank(i)));
         let mut errors=vec![];
-        for adapter in adapters {match Self::from_adapter(adapter,requested_samples).await{Ok(v)=>return Ok(v),Err(e)=>errors.push(e.to_string())}}
-        Err(anyhow!("no usable 3D graphics adapter; hardware_required={strict}; errors={errors:?}"))
+        for (adapter,info) in adapters{
+            match Self::from_adapter(adapter,requested_samples).await{
+                Ok(v)=>{tracing::info!(target:"map_tile_render_gpu::oblique",adapter=%super::gpu::adapter_description(&info),"selected 3D graphics adapter");return Ok(v)},
+                Err(e)=>errors.push(format!("{}: {e:#}",super::gpu::adapter_description(&info)))
+            }
+        }
+        Err(anyhow!("no usable 3D graphics adapter; backend={backends:?}; vendor={vendor:?}; hardware_required={strict}; discovered={}; initialization_errors={errors:?}. CUDA/nvidia-smi visibility does not establish Vulkan or OpenGL support; inspect --gpu-info / --vulkan-info / --gl-info.",if discovered.is_empty(){"none"}else{&discovered}))
     }
     async fn from_adapter(adapter:wgpu::Adapter,requested_samples:u32)->Result<Self>{
         let info=adapter.get_info();

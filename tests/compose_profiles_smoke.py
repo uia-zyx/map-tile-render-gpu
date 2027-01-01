@@ -113,7 +113,20 @@ def validate(root_dir,example):
         assert environment(cuda)["MAP_RENDERER"]=="cuda"
         assert environment(cuda)["MAP_REQUIRE_HARDWARE_GPU"]=="1"
         assert environment(cuda)["MAP_GPU_VENDOR"]=="nvidia"
-        assert environment(cuda)["MAP_OBLIQUE_BACKEND"]=="wgpu"
+        assert environment(cuda)["MAP_OBLIQUE_BACKEND"]=="cpu"
+        # CUDA compute remains strict while 3D can use CPU or physical graphics.
+        # Verify unset default and explicit strict WGPU with the real Compose CLI.
+        override=env.pop("MAP_OBLIQUE_BACKEND")
+        try:
+            auto_cuda=config(file,"--profile","gpu-cuda")["services"]["renderer-cuda"]
+            assert environment(auto_cuda)["MAP_OBLIQUE_BACKEND"]=="auto"
+            assert environment(auto_cuda)["MAP_REQUIRE_HARDWARE_GPU"]=="1"
+            env["MAP_OBLIQUE_BACKEND"]="wgpu"
+            strict_cuda=config(file,"--profile","gpu-cuda")["services"]["renderer-cuda"]
+            assert environment(strict_cuda)["MAP_OBLIQUE_BACKEND"]=="wgpu"
+            assert environment(strict_cuda)["MAP_REQUIRE_HARDWARE_GPU"]=="1"
+        finally:
+            env["MAP_OBLIQUE_BACKEND"]=override
         assert "graphics" in environment(cuda)["NVIDIA_DRIVER_CAPABILITIES"].split(",")
         drivers=cuda["deploy"]["resources"]["reservations"]["devices"]
         assert len(drivers)==1 and drivers[0]["driver"]=="nvidia" and drivers[0]["count"] in ("all",-1)

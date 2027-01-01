@@ -33,19 +33,50 @@ impl Backend{
   Ok(h.finalize().into())
  }
 }
-static BACKEND:tokio::sync::OnceCell<Backend>=tokio::sync::OnceCell::const_new();
+// CUDA compute is not a graphics API. It keeps strict 2D hardware
+// rendering while allowing an explicit auto/CPU 3D policy.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+enum ObliquePolicy{Cpu,Auto{fallback:bool},Wgpu}
+fn oblique_policy(mode:&str,strict:bool,cuda:bool)->anyhow::Result<ObliquePolicy>{
+ match mode{
+   "cpu" if !strict||cuda=>Ok(ObliquePolicy::Cpu),
+   "cpu"=>Err(anyhow::anyhow!("CPU 3D rendering is forbidden by strict hardware GPU policy")),
+   "auto"=>Ok(ObliquePolicy::Auto{fallback:!strict||cuda}),
+   "wgpu"=>Ok(ObliquePolicy::Wgpu),
+   _=>Err(anyhow::anyhow!("MAP_OBLIQUE_BACKEND must be cpu, auto or wgpu"))
+ }
+}
+static BACKEND:tokio::sync::OnceCell<std::result::Result<Backend,()>>=tokio::sync::OnceCell::const_new();
+async fn init_backend()->anyhow::Result<Backend>{
+ let mode=std::env::var("MAP_OBLIQUE_BACKEND").unwrap_or_else(|_|"auto".into());
+ let strict=map_tile_render_gpu::gpu::hardware_required()?;
+ let cuda=std::env::var("MAP_RENDERER").as_deref()==Ok("cuda");
+ let policy=oblique_policy(&mode,strict,cuda)?;
+ if policy==ObliquePolicy::Cpu{return Ok(Backend::Cpu)}
+ // Invalid operator configuration is not an adapter failure.
+ if !matches!(std::env::var("MAP_GPU_BACKEND").as_deref(),Ok("auto"|"vulkan"|"gl")|Err(_)){return Err(anyhow::anyhow!("MAP_GPU_BACKEND must be auto, vulkan or gl"))}
+ if !matches!(std::env::var("MAP_GPU_VENDOR").as_deref(),Ok("any"|"nvidia"|"amd"|"intel")|Err(_)){return Err(anyhow::anyhow!("MAP_GPU_VENDOR must be any, nvidia, amd or intel"))}
+ let hardware_only=matches!(policy,ObliquePolicy::Auto{..});
+ match GpuPbrRenderer::new(hardware_only).await{
+   Ok(renderer)=>{let identity=renderer.adapter.clone();Ok(Backend::Gpu{device:Arc::new(std::sync::Mutex::new(renderer)),identity})},
+   Err(e) if matches!(policy,ObliquePolicy::Auto{fallback:true})=>{
+     tracing::warn!(target:"map_tile_render_gpu::oblique",error=%format!("{e:#}"),cuda,strict,
+       "3D graphics unavailable; using CPU reference (2D renderer unchanged)");
+     Ok(Backend::Cpu)
+   },
+   Err(e)=>Err(e)
+ }
+}
 async fn backend()->ApiResult<Backend>{
- BACKEND.get_or_try_init(||async{
-   let mode=std::env::var("MAP_OBLIQUE_BACKEND").unwrap_or_else(|_|"auto".into());
-   let strict=map_tile_render_gpu::gpu::hardware_required()?;
-   if mode=="cpu"{if strict{return Err(anyhow::anyhow!("CPU 3D rendering is forbidden by strict hardware GPU policy"))}return Ok(Backend::Cpu)}
-   if !matches!(mode.as_str(),"auto"|"wgpu"){return Err(anyhow::anyhow!("MAP_OBLIQUE_BACKEND must be cpu, auto or wgpu"))}
-   match GpuPbrRenderer::new(mode=="auto").await{
-    Ok(renderer)=>{let identity=renderer.adapter.clone();Ok(Backend::Gpu{device:Arc::new(std::sync::Mutex::new(renderer)),identity})},
-    Err(_) if mode=="auto"&&!strict=>{tracing::info!(target:"map_tile_render_gpu::oblique","no physical 3D graphics adapter; explicit CPU reference fallback");Ok(Backend::Cpu)},
-    Err(e)=>Err(e)
+ // Cache success and failure for this process. A missing graphics driver
+ // must not trigger pipeline initialization from every viewport tile request.
+ BACKEND.get_or_init(||async{
+   match init_backend().await{
+     Ok(backend)=>Ok(backend),
+     Err(e)=>{tracing::warn!(target:"map_tile_render_gpu::oblique",error=%format!("{e:#}"),
+       "3D GPU initialization failed; check graphics exposure, then restart renderer");Err(())}
    }
- }).await.cloned().map_err(|_e|{tracing::warn!(target:"map_tile_render_gpu::oblique","3D GPU initialization failed");ApiError(StatusCode::SERVICE_UNAVAILABLE,"requested 3D backend unavailable".into())})
+ }).await.as_ref().cloned().map_err(|_|ApiError(StatusCode::SERVICE_UNAVAILABLE,"requested 3D backend unavailable; inspect renderer logs and restart after correcting graphics configuration".into()))
 }
 
 fn disabled()->ApiError{ApiError(StatusCode::FORBIDDEN,"Experimental 3D rendering is disabled in public viewer".into())}
@@ -343,6 +374,16 @@ fn percent_encode_layers(s:&str)->String{let mut o=String::new();for b in s.byte
 #[cfg(test)]
 mod overview_coverage_tests{
  use super::*;
+ #[test]fn cuda_compute_does_not_imply_3d_graphics(){
+  for strict in [false,true]{
+   for cuda in [false,true]{
+    assert_eq!(oblique_policy("auto",strict,cuda).unwrap(),ObliquePolicy::Auto{fallback:!strict||cuda});
+    assert_eq!(oblique_policy("wgpu",strict,cuda).unwrap(),ObliquePolicy::Wgpu);
+    assert_eq!(oblique_policy("cpu",strict,cuda).is_ok(),!strict||cuda);
+    assert!(oblique_policy("invalid",strict,cuda).is_err());
+   }
+  }
+ }
  #[test]fn no_measured_facets_preview_is_flat_and_cache_isolated(){
   use map_tile_render_gpu::engine::{geometry::Style,oblique_scene::SceneStyle,scene_assets::AssetPlacement,building_appearance::BuildingAppearance};
   let mut style=Style{scene3d:Some(SceneStyle{role:Role::Building,fixed_height_m:Some(20.),assets:Some(AssetPlacement::default()),building_appearance:Some(BuildingAppearance::default()),..Default::default()}),..Default::default()};

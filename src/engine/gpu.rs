@@ -79,10 +79,10 @@ pub fn hardware_required() -> Result<bool> {
         _ => Err(anyhow!("MAP_REQUIRE_HARDWARE_GPU must be 0 or 1")),
     }
 }
-fn eligible(info: &wgpu::AdapterInfo, vendor: Option<u32>, strict: bool) -> bool {
+pub(super) fn eligible(info: &wgpu::AdapterInfo, vendor: Option<u32>, strict: bool) -> bool {
     vendor.is_none_or(|v| info.vendor == v) && (!strict || is_hardware(info))
 }
-fn adapter_rank(info: &wgpu::AdapterInfo) -> (u8, bool) {
+pub(super) fn adapter_rank(info: &wgpu::AdapterInfo) -> (u8, bool) {
     // GPU type takes precedence; prefer Vulkan for equally ranked adapters.
     let rank = if is_software(info) {
         0
@@ -96,14 +96,14 @@ fn adapter_rank(info: &wgpu::AdapterInfo) -> (u8, bool) {
     };
     (rank, info.backend == wgpu::Backend::Vulkan)
 }
-fn adapter_description(info: &wgpu::AdapterInfo) -> String {
+pub(super) fn adapter_description(info: &wgpu::AdapterInfo) -> String {
     format!("{:?} vendor=0x{:04x} device=0x{:04x} type={:?} name={:?} driver={:?} driver_info={:?} software={} hardware_confirmed={}",
         info.backend, info.vendor, info.device, info.device_type, info.name,
         info.driver, info.driver_info, is_software(info), is_hardware(info))
 }
 
 #[cfg(target_os = "linux")]
-fn linux_diagnostics() {
+pub(super) fn linux_diagnostics() {
     use std::{fs, path::Path};
     let names = |dir: &str, prefix: &str, suffix: &str| {
         let mut found: Vec<_> = fs::read_dir(dir)

@@ -80,7 +80,7 @@ RUN nvcc --version && nvcc --ptx --gpu-architecture=compute_75 --fmad=false --pr
 
 FROM runtime AS cuda
 COPY --from=cuda-kernel /build/map-raster.ptx /build/map-raster-sm89.cubin /usr/local/share/map-tile-render-gpu/
-ENV MAP_RENDERER=cuda MAP_GPU_VENDOR=nvidia MAP_REQUIRE_HARDWARE_GPU=1 MAP_OBLIQUE_BACKEND=wgpu NVIDIA_DRIVER_CAPABILITIES=compute,graphics,utility
+ENV MAP_RENDERER=cuda MAP_GPU_VENDOR=nvidia MAP_REQUIRE_HARDWARE_GPU=1 MAP_OBLIQUE_BACKEND=auto NVIDIA_DRIVER_CAPABILITIES=compute,graphics,utility
 
 # Default CPU/wgpu image; optional codec is enabled only for eligible sources.
 FROM runtime AS default
