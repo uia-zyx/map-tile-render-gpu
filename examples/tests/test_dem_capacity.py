@@ -1,6 +1,6 @@
 """Offline large DEM plans, capacity checks and resumable source cache."""
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import patch, MagicMock
 import tempfile
 import unittest
 import sys
@@ -9,7 +9,7 @@ import hashlib
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/"import"))
 from regional_data import (dem_tiles,plan_terrain,acquire_dem_tiles,dem_tile_url,
                            retry_previous_tile_cap,retry_previous_dem_licence,DEM_LICENCE_NOT_ACCEPTED,DEM_RENDER_RESERVE_BYTES,
-                           DEMObjectMissing,dem_tile_size,glo90_key,fallback_provenance)
+                           DEMObjectMissing,dem_tile_size,glo90_key,fallback_provenance,download_tile)
 
 BBOX=[40.67,41.01,50.8,47.8] # 11 longitude degrees x 7 latitude degrees
 SETTINGS={"dem_mode":"auto","copernicus_license":True,"max_tiles":0,"download_max_bytes":0}
@@ -159,6 +159,64 @@ class Capacity(unittest.TestCase):
             self.acquire()
         self.assertEqual(path.read_bytes(),b"corrupt")
         self.assertEqual(self.heads,[]);self.assertEqual(self.downloads,[])
+
+    def streamed_download(self, chunks, deadline=600, length=None):
+        target=self.path/"download.tif"
+        body=b"".join(chunk for chunk in chunks if isinstance(chunk,bytes))
+        length=len(body) if length is None else length
+        response=MagicMock()
+        response.headers={"Content-Length":str(length),"ETag":"fixture"}
+        clock=[0]
+        stream=iter(chunks)
+        def read1(maximum):
+            clock[0]+=20 # active network progress before each 30s read timeout
+            value=next(stream,b"")
+            if isinstance(value,Exception):raise value
+            self.assertLessEqual(len(value),maximum)
+            return value
+        response.read1.side_effect=read1
+        response.read.side_effect=AssertionError("Must not block on a full 1MiB")
+        with patch("regional_data.time.monotonic",side_effect=lambda:clock[0]), \
+                patch("regional_data.urllib.request.build_opener") as opener, \
+                patch("regional_data.shutil.disk_usage") as disk, \
+                patch("builtins.print") as progress:
+            disk.return_value=type("Usage",(),{"free":self.free})()
+            opener.return_value.open.return_value.__enter__.return_value=response
+            name=dem_tiles(BBOX)[0][2]
+            result=download_tile(name,target,length,deadline)
+            self.assertEqual(opener.return_value.open.call_args.kwargs["timeout"],min(30,deadline))
+            self.assertEqual(target.read_bytes(),body)
+            self.assertEqual(result["bytes"],len(body))
+            self.assertEqual(result["sha256"],hashlib.sha256(body).hexdigest())
+            self.assertGreater(progress.call_count,0)
+        return clock[0],result
+
+    def test_slow_stream_advancing_past_previous_180_second_limit(self):
+        elapsed,_=self.streamed_download([b"a"*8192]*12)
+        self.assertGreater(elapsed,180)
+
+    def test_stream_stall_and_whole_job_deadline_delete_only_partial(self):
+        import urllib.error
+        target=self.path/"download.tif"
+        for chunks,deadline,error,message in [
+            ([b"a",TimeoutError("fixture inactive")],600,ValueError,"network timeout"),
+            ([b"a",urllib.error.URLError(TimeoutError("fixture"))],600,ValueError,"network timeout"),
+            ([b"a"]*12,181,TimeoutError,"configured wall-clock budget"),
+            ([b"a"],600,ValueError,"unavailable or invalid"),
+        ]:
+            with self.assertRaisesRegex(error,message):
+                self.streamed_download(chunks,deadline,length=128)
+            self.assertFalse(target.exists())
+
+    def test_stream_never_overwrites_preexisting_file_and_checks_length(self):
+        target=self.path/"download.tif";target.write_bytes(b"prior verified")
+        with self.assertRaisesRegex(ValueError,"unavailable or invalid"):
+            self.streamed_download([b"new"])
+        self.assertEqual(target.read_bytes(),b"prior verified")
+        target.unlink()
+        with self.assertRaisesRegex(ValueError,"unavailable or invalid"):
+            self.streamed_download([b"oversized"],length=1)
+        self.assertFalse(target.exists())
 
     def test_missing_metadata_fails_before_download(self):
         def probe(name,deadline):

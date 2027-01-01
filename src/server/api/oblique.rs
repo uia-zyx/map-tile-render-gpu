@@ -99,11 +99,12 @@ async fn render_permit(app:&Shared)->ApiResult<tokio::sync::OwnedSemaphorePermit
  admission::client_wait(app.permits.clone().acquire_owned()).await.ok_or_else(cancelled)?
   .map_err(|_|ApiError(StatusCode::SERVICE_UNAVAILABLE,"3D renderer stopped".into()))
 }
-fn reply(bytes:Arc<Vec<u8>>,hit:bool,elapsed:Duration,backend:&Backend,sensor:Sensor,terrain_kind:&str,terrain_surface:&str,terrain_grounding:&str,real_imagery:bool,z:u8,aa_requested:u32,aa_actual:Option<u32>,detail_profile:Option<&str>,geometry_relief_cm:u8,relief:Option<ReliefReport>,cloud_type:&str)->Response{
+fn reply(bytes:Arc<Vec<u8>>,hit:bool,elapsed:Duration,backend:&Backend,sensor:Sensor,terrain_kind:&str,terrain_surface:&str,terrain_grounding:&str,real_imagery:bool,z:u8,aa_requested:u32,aa_actual:Option<u32>,detail_profile:Option<&str>,geometry_relief_cm:u8,relief:Option<ReliefReport>,cloud_type:&str,planar_coverage:bool)->Response{
  let mut response=( [(header::CONTENT_TYPE,"image/png"),(header::CACHE_CONTROL,"no-store")],(*bytes).clone()).into_response();
  response.headers_mut().insert("x-map-3d-cache",if hit{"hit"}else{"rendered"}.parse().unwrap());
  response.headers_mut().insert("x-map-3d-terrain",terrain_kind.parse().unwrap());
  response.headers_mut().insert("x-map-3d-cloud-type",cloud_type.parse().unwrap());
+ if planar_coverage{response.headers_mut().insert("x-map-3d-coverage","conservative-planar-v1".parse().unwrap());}
  response.headers_mut().insert("x-map-3d-terrain-surface",terrain_surface.parse().unwrap());
  response.headers_mut().insert("x-map-3d-terrain-grounding",terrain_grounding.parse().unwrap());
  response.headers_mut().insert("x-map-3d-backend",backend.label().parse().unwrap());
@@ -248,27 +249,33 @@ pub(super) async fn tile(State(app):State<Shared>,AxPath((z,x,y)):AxPath<(u8,u32
  let full_source=ids.iter().any(|&i|app.layers[i].cfg.style.scene3d.as_ref().is_some_and(|s|s.source_detail));
  let dem=tokio::task::spawn_blocking({let project=app.project_slug.clone();let choice=p.dem.clone();move||terrain::select_oblique_dem(project.as_deref(),choice.as_deref())}).await.map_err(|e|fail(e.into()))?.map_err(|_|bad("invalid or unavailable 3D DEM selector"))?;
  checkpoint()?;
+ // Deliberately narrow analytic coverage: original complete-source,
+ // flat, nadir CPU reference without geometry-dependent lighting/imagery.
+ // Other cameras and backends keep their previous sampling semantics.
+ let planar_coverage=full_source&&dem.is_none()&&!real_imagery&&camera.tilt==0&&z<=13
+     &&aa_samples==4&&geometry_relief_cm==0&&!local_lamps&&light.is_legacy()
+     &&light_options.quality==0&&matches!(backend,Backend::Cpu);
  let terrain_kind=if dem.is_some(){"dem"}else{"flat"};
  let terrain_surface=dem.as_ref().map(terrain::ObliqueDem::surface_kind).unwrap_or("none");
  let terrain_grounding=dem.as_ref().map(terrain::ObliqueDem::grounding_mode).unwrap_or("flat");
  if real_imagery&&dem.is_none(){return Err(work_limit("3D georeferenced imagery requires a measured DEM"));}
  let render_stamp={use sha2::{Digest,Sha256};let mut h=Sha256::new();h.update(b"physical-dem-v2-flat-preview");h.update(material_stamp);if light==r::Lighting::Night{h.update(b"facade-window-emission-v1");}if local_lamps{h.update(b"street-lamp-direct-v1");if weather.weather==2&&weather.intensity>0{h.update(b"street-lamp-single-scattering-v1");}}if full_source{h.update(b"coarse-canopy-v1-source-reserved-single-tile");h.update(b"full-source-physical-highway-v1");h.update(b"full-source-forest-transaction-v2");}if !light.is_legacy(){h.update(b"solar-directional-water-haze-v1");h.update(p.lighting.as_bytes());}if raytrace{h.update(b"cpu-bvh-photoscan-pbr-v3-foliage-transmission");if light==r::Lighting::Night{h.update(b"ray-night-direct-tint-v1");}h.update([p.shadow,p.shadow_softness,p.ambient]);h.update(p.ray_relief.to_le_bytes());}if real_imagery{h.update(imagery.stamp(&app).map_err(fail)?);if p.imagery_roofs{h.update(b"roof-source-projection-v1");}}
  if geometry_relief_cm>0{h.update(b"supplied-roof-pinned-geometry-relief-v1");h.update([geometry_relief_cm]);h.update(include_bytes!("../../engine/material_assets/roof_tiles-height-ao.png"));h.update(include_bytes!("../../engine/material_assets/concrete_wall_005-height-ao.png"));}
- update_terrain_stamp(&mut h,dem.as_ref().map(|d|&d.identity));if sensor.mode!=0{h.update(b"synthetic-optical-v5");h.update(sensor.bytes());}h.update(aa_samples.to_le_bytes());if light_options.quality!=0{h.update(b"geometry-lighting-v1");h.update(light_options.bytes());}if weather.active(){h.update(b"volumetric-cloud-v9-continuous-lod-warp");h.update(weather.bytes());h.update([cloud_type as u8]);}let result:[u8;32]=h.finalize().into();result};
+ if planar_coverage{h.update(b"conservative-planar-pixel-area-v1");} update_terrain_stamp(&mut h,dem.as_ref().map(|d|&d.identity));if sensor.mode!=0{h.update(b"synthetic-optical-v5");h.update(sensor.bytes());}h.update(aa_samples.to_le_bytes());if light_options.quality!=0{h.update(b"geometry-lighting-v1");h.update(light_options.bytes());}if weather.active(){h.update(b"volumetric-cloud-v9-continuous-lod-warp");h.update(weather.bytes());h.update([cloud_type as u8]);}let result:[u8;32]=h.finalize().into();result};
  let policy=if imagery.versioned(){composite::final_source_stamp(&app,t,&ids).ok()}else{None};
  let night=light==r::Lighting::Night;let cache_key=key(t,&ids,camera,night,p.fallback_height,render_stamp,policy.and_then(|v|v.stamp));
  let reduced_key=key(t,&ids,camera,night,p.fallback_height,reduced_stamp(render_stamp),policy.and_then(|v|v.stamp));
  let preview_key=key(t,&ids,camera,night,p.fallback_height,flat_preview_stamp(render_stamp),policy.and_then(|v|v.stamp));
  let source_generation=app.source_cache.final_cache_generation();
  let current=||app.source_cache.final_cache_generation()==source_generation&&composite::final_source_stamp(&app,t,&ids).ok()==policy&&dem.as_ref().is_none_or(|d|d.unchanged())&&(!real_imagery||imagery.current());
- if policy.is_some(){let hit=if geometry_relief_cm>0{cached(&app,&cache_key).await.map(|h|(h,"full"))}else{cached_with_detail(&app,&cache_key,&reduced_key).await};if let Some((hit,detail))=hit.filter(|_|current()){return Ok(reply(hit,true,start.elapsed(),&backend,sensor,terrain_kind,terrain_surface,terrain_grounding,real_imagery,z,aa_samples,None,Some(detail),requested_geometry_relief,None,&p.cloud_type));}
-  if geometry_relief_cm==0&&dem.is_some()&&!real_imagery{if let Some(hit)=cached(&app,&preview_key).await.filter(|_|current()){return Ok(reply(hit,true,start.elapsed(),&backend,sensor,"flat-preview","none","no-measured-facets",false,z,aa_samples,None,Some("flat-vector-preview"),requested_geometry_relief,None,&p.cloud_type));}}
+ if policy.is_some(){let hit=if geometry_relief_cm>0{cached(&app,&cache_key).await.map(|h|(h,"full"))}else{cached_with_detail(&app,&cache_key,&reduced_key).await};if let Some((hit,detail))=hit.filter(|_|current()){return Ok(reply(hit,true,start.elapsed(),&backend,sensor,terrain_kind,terrain_surface,terrain_grounding,real_imagery,z,aa_samples,None,Some(detail),requested_geometry_relief,None,&p.cloud_type,planar_coverage));}
+  if geometry_relief_cm==0&&dem.is_some()&&!real_imagery{if let Some(hit)=cached(&app,&preview_key).await.filter(|_|current()){return Ok(reply(hit,true,start.elapsed(),&backend,sensor,"flat-preview","none","no-measured-facets",false,z,aa_samples,None,Some("flat-vector-preview"),requested_geometry_relief,None,&p.cloud_type,planar_coverage));}}
  }
  // Bound all experimental cold render work process-wide.
  let _flight=cold_guard().await?;
  checkpoint()?;
- if policy.is_some(){let hit=if geometry_relief_cm>0{cached(&app,&cache_key).await.map(|h|(h,"full"))}else{cached_with_detail(&app,&cache_key,&reduced_key).await};if let Some((hit,detail))=hit.filter(|_|current()){return Ok(reply(hit,true,start.elapsed(),&backend,sensor,terrain_kind,terrain_surface,terrain_grounding,real_imagery,z,aa_samples,None,Some(detail),requested_geometry_relief,None,&p.cloud_type));}
-  if geometry_relief_cm==0&&dem.is_some()&&!real_imagery{if let Some(hit)=cached(&app,&preview_key).await.filter(|_|current()){return Ok(reply(hit,true,start.elapsed(),&backend,sensor,"flat-preview","none","no-measured-facets",false,z,aa_samples,None,Some("flat-vector-preview"),requested_geometry_relief,None,&p.cloud_type));}}
+ if policy.is_some(){let hit=if geometry_relief_cm>0{cached(&app,&cache_key).await.map(|h|(h,"full"))}else{cached_with_detail(&app,&cache_key,&reduced_key).await};if let Some((hit,detail))=hit.filter(|_|current()){return Ok(reply(hit,true,start.elapsed(),&backend,sensor,terrain_kind,terrain_surface,terrain_grounding,real_imagery,z,aa_samples,None,Some(detail),requested_geometry_relief,None,&p.cloud_type,planar_coverage));}
+  if geometry_relief_cm==0&&dem.is_some()&&!real_imagery{if let Some(hit)=cached(&app,&preview_key).await.filter(|_|current()){return Ok(reply(hit,true,start.elapsed(),&backend,sensor,"flat-preview","none","no-measured-facets",false,z,aa_samples,None,Some("flat-vector-preview"),requested_geometry_relief,None,&p.cloud_type,planar_coverage));}}
  }
  // Capture the disk invalidation ticket before terrain/source preparation.
  // A cache clear during a cold render must not readmit older in-flight work.
@@ -350,6 +357,7 @@ pub(super) async fn tile(State(app):State<Shared>,AxPath((z,x,y)):AxPath<(u8,u32
     let relief_report=if geometry_relief_cm>0{oblique_displacement::apply(&mut mesh,z,geometry_relief_cm)?}else{ReliefReport::default()};
     native_checkpoint(worker_cancel.as_deref())?;
     let render_started=Instant::now();let rect=r::TileRect::new(z,view.x,view.y,view.span())?.with_halo(extra_halo as u8)?;if light_options.quality!=0||!light.is_legacy(){mesh.clear_flat_shadow_geometry();}
+    let mut coverage_report=None;
     let (mut rgba_source,size,triangles,submitted,tested,uploaded,actual_samples)=match &worker_backend{
      Backend::RayCpu=>{use map_tile_render_gpu::engine::oblique_raytrace::{self,RayOptions,RayMaterial};
        let material=|order:u32|palette.get(&order).map(|p|RayMaterial{kind:p.kind as u32,roughness:f64::from(p.roughness),metallic:f64::from(p.metallic),ao:f64::from(p.ao),normal_strength:f64::from(p.normal_strength),emissive:p.emissive.map(f64::from)});
@@ -358,7 +366,10 @@ pub(super) async fn tile(State(app):State<Shared>,AxPath((z,x,y)):AxPath<(u8,u32
        let output=if weather.weather!=0&&weather.intensity!=0&&light.is_daylight(){
           oblique_raytrace::render_pbr_with_volume_visibility(&mesh,rect,camera,[229,231,211],light,aa_samples,options,&material,&|point,rgb,visible|atmosphere.shade_with_visibility(point,rgb,visible))?
        }else{oblique_raytrace::render_pbr(&mesh,rect,camera,[229,231,211],light,aa_samples,options,&material,&|point,rgb|atmosphere.shade(point,rgb))?};(output.rgba,output.size,output.triangles,None,Some(output.tested_samples),None,output.aa_samples)},
-     Backend::Cpu=>{let output=r::render_with_quality(&mesh,rect,camera,[229,231,211],light,aa_samples)?;(output.rgba,output.size,output.triangles,None,Some(output.tested_samples),None,output.aa_samples)},
+     Backend::Cpu=>{let mut output=r::render_with_quality(&mesh,rect,camera,[229,231,211],light,aa_samples)?;
+       if planar_coverage{let started=Instant::now();let report=r::resolve_flat_nadir_coverage(&mesh,rect,camera,[229,231,211],light,&mut output);
+          tracing::debug!(target:"map_tile_render_gpu::oblique",elapsed_ms=started.elapsed().as_secs_f64()*1000.,candidates=report.candidates,resolved=report.resolved,conservative=report.conservative,exhausted=report.exhausted,"conservative planar pixel coverage");coverage_report=Some(report);}
+       (output.rgba,output.size,output.triangles,None,Some(output.tested_samples),None,output.aa_samples)},
      Backend::Gpu{device,..}=>{let output=device.lock().map_err(|_|anyhow::anyhow!("3D GPU lock poisoned"))?.render_with_quality_and_shadows(&mesh,rect,camera,[229,231,211],light,&palette,true,light_options.quality==0,aa_samples)?;(output.rgba,output.size,output.triangles,Some(output.submitted_triangles),None,Some(output.upload_bytes),output.aa_samples)}
     };
     native_checkpoint(worker_cancel.as_deref())?;
@@ -388,10 +399,10 @@ pub(super) async fn tile(State(app):State<Shared>,AxPath((z,x,y)):AxPath<(u8,u32
         let mut rgba=Vec::with_capacity(256*256*4);for iy in 0..256{let offset=((dy as usize*256+iy)*size+dx as usize*256)*4;rgba.extend_from_slice(&rgba_source[offset..offset+1024]);}
         result.push((Tile::new(z,view.x+dx,view.y+dy)?,Arc::new(png(&rgba)?)));
     }}
-    tracing::debug!(target:"map_tile_render_gpu::oblique",elapsed_ms=render_started.elapsed().as_secs_f64()*1000.,backend=worker_backend.label(),triangles,mesh_triangle_limit=mesh.triangle_limit(),mesh_reserved_bytes=mesh.reserved_triangle_bytes(),?submitted,?tested,?uploaded,buildings=stats.buildings,trees=stats.trees,supplied_height=stats.supplied_height,estimated_height=stats.estimated_height,inferred_levels=stats.inferred_levels,height_capped=stats.height_capped,terrain_faces,terrain_skipped=stats.terrain_skipped,road_width_tagged=stats.road_width_tagged,road_width_lanes=stats.road_width_lanes,road_width_estimated=stats.road_width_estimated,road_marking_segments=stats.road_marking_segments,asset_instances=stats.asset_instances,illustrative_vehicles=stats.illustrative_vehicles,illustrative_vehicle_limited_layers=stats.illustrative_vehicle_limited_layers,streetlight_models=stats.streetlight_models,canopy_aggregated=stats.canopy_aggregated,canopy_plain_fallback=stats.canopy_plain_fallback,forest_model_limited_layers=stats.forest_model_limited_layers,flat_clipped,actual_samples,visibility_culled_features=stats.visibility_culled_features,visibility_culled_assets=stats.visibility_culled_assets,shadow_only_buildings=stats.shadow_only_buildings,geometry_relief_faces=relief_report.source_faces,geometry_relief_added=relief_report.added_triangles,detail_profile,"oblique 3D render");Ok((result,actual_samples,detail_profile,relief_report))
+    tracing::debug!(target:"map_tile_render_gpu::oblique",elapsed_ms=render_started.elapsed().as_secs_f64()*1000.,backend=worker_backend.label(),triangles,mesh_triangle_limit=mesh.triangle_limit(),mesh_reserved_bytes=mesh.reserved_triangle_bytes(),?submitted,?tested,?uploaded,buildings=stats.buildings,trees=stats.trees,supplied_height=stats.supplied_height,estimated_height=stats.estimated_height,inferred_levels=stats.inferred_levels,height_capped=stats.height_capped,terrain_faces,terrain_skipped=stats.terrain_skipped,road_width_tagged=stats.road_width_tagged,road_width_lanes=stats.road_width_lanes,road_width_estimated=stats.road_width_estimated,road_marking_segments=stats.road_marking_segments,asset_instances=stats.asset_instances,illustrative_vehicles=stats.illustrative_vehicles,illustrative_vehicle_limited_layers=stats.illustrative_vehicle_limited_layers,streetlight_models=stats.streetlight_models,canopy_aggregated=stats.canopy_aggregated,canopy_plain_fallback=stats.canopy_plain_fallback,forest_model_limited_layers=stats.forest_model_limited_layers,flat_clipped,actual_samples,visibility_culled_features=stats.visibility_culled_features,visibility_culled_assets=stats.visibility_culled_assets,shadow_only_buildings=stats.shadow_only_buildings,geometry_relief_faces=relief_report.source_faces,geometry_relief_added=relief_report.added_triangles,detail_profile,"oblique 3D render");Ok((result,actual_samples,detail_profile,relief_report,coverage_report))
  }).await;
  checkpoint()?;
- let (outputs,actual_samples,detail_profile,relief_report)=worker.map_err(|_|work_limit("3D worker failed"))?.map_err(|e|work_limit(e.to_string()))?;
+ let (outputs,actual_samples,detail_profile,relief_report,coverage_report)=worker.map_err(|_|work_limit("3D worker failed"))?.map_err(|e|work_limit(e.to_string()))?;
  let result=outputs.iter().find(|(child,_)|*child==t).map(|(_,png)|png.clone()).ok_or_else(||work_limit("missing 3D tile crop"))?;
  if sql_halo_fallbacks>0{tegola_live::active(&app)?.verify_stamp(&app).map_err(fail)?;}
  // The SQL fallback uses full non-quantized geometry, not the native
@@ -401,7 +412,12 @@ pub(super) async fn tile(State(app):State<Shared>,AxPath((z,x,y)):AxPath<(u8,u32
     let stamp=match detail_profile{"reduced-decoration"=>reduced_stamp(render_stamp),"flat-vector-preview"=>flat_preview_stamp(render_stamp),_=>render_stamp};let k=key(child,&ids,camera,night,fallback,stamp,policy.and_then(|p|p.stamp));
     if let Some(d)=disk_binding(&app){if let Some(ticket)=disk_ticket{d.store_l1_with_age_diagnostic(&k,ticket,png,None,&app.cache).await;}}else{app.cache.lock().unwrap().put(k,png);}
  }}
- let mut response=reply(result,false,start.elapsed(),&backend,sensor,terrain_kind,terrain_surface,terrain_grounding,real_imagery,z,aa_samples,Some(actual_samples),Some(detail_profile),requested_geometry_relief,Some(relief_report),&p.cloud_type);
+ let mut response=reply(result,false,start.elapsed(),&backend,sensor,terrain_kind,terrain_surface,terrain_grounding,real_imagery,z,aa_samples,Some(actual_samples),Some(detail_profile),requested_geometry_relief,Some(relief_report),&p.cloud_type,planar_coverage);
+ if let Some(report)=coverage_report{
+  response.headers_mut().insert("x-map-3d-coverage-resolved",report.resolved.to_string().parse().unwrap());
+  response.headers_mut().insert("x-map-3d-coverage-fallback",report.conservative.to_string().parse().unwrap());
+  response.headers_mut().insert("x-map-3d-coverage-exhausted",report.exhausted.to_string().parse().unwrap());
+ }
  if sql_halo_fallbacks>0{
   response.headers_mut().insert("x-map-3d-source-fallback","managed-sql-halo".parse().unwrap());
   response.headers_mut().insert("x-map-3d-source-fallback-layers",sql_halo_fallbacks.to_string().parse().unwrap());

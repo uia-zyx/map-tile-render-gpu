@@ -6,6 +6,7 @@ No database operations, no remote map tiles, no invented elevations.
 from __future__ import annotations
 
 import hashlib
+import http.client
 import json
 import math
 import os
@@ -369,28 +370,50 @@ def download_tile(name: str, target: Path, budget: int, deadline=None) -> dict:
     opener = urllib.request.build_opener(_NoRedirect())
     digest = hashlib.sha256()
     size = 0
-    deadline = min(deadline if deadline is not None else math.inf,time.monotonic()+180)
     cap = min(DEM_TILE_MAX_BYTES, budget)
     if cap <= 0 or shutil.disk_usage(target.parent).free < cap + 64 * 1024**2:
         raise ValueError("Insufficient bounded DEM download disk budget")
+    created = False
+    started = time.monotonic()
+    next_progress = started + 10
     try:
         req = urllib.request.Request(url, headers={"User-Agent": "MapTileRenderGPU-regional-example/1", "Accept-Encoding": "identity"})
-        with opener.open(req, timeout=remaining(deadline,30)) as resp, target.open("xb") as out:
+        # The socket timeout bounds lack of network progress, not the total
+        # transfer time. Only the operator's whole-job deadline limits a
+        # healthy stream. read1 returns buffered data or one underlying read:
+        # read(1MiB) could conceal a slow trickle well past that deadline.
+        with opener.open(req, timeout=remaining(deadline,30)) as resp:
             length = int(resp.headers.get("Content-Length", "0"))
-            if not 0 < length <= cap:
-                raise ValueError("DEM response Content-Length absent or exceeds cap")
+            if not 0 < length <= cap or resp.headers.get("Transfer-Encoding"):
+                raise ValueError("DEM response Content-Length absent, ambiguous or exceeds cap")
             etag = resp.headers.get("ETag")
-            while chunk := resp.read(1024 * 1024):
-                size += len(chunk)
-                if size > cap or time.monotonic() > deadline:
-                    raise ValueError("DEM download exceeds byte/time cap")
-                digest.update(chunk)
-                out.write(chunk)
-            if size != length:
-                raise ValueError("Incomplete DEM download")
-    except (OSError, ValueError, urllib.error.URLError) as exc:
-        target.unlink(missing_ok=True)
+            with target.open("xb") as out:
+                created = True
+                while True:
+                    remaining(deadline)
+                    chunk = resp.read1(1024 * 1024)
+                    remaining(deadline)
+                    if not chunk:break
+                    size += len(chunk)
+                    if size > length:
+                        raise ValueError("DEM download exceeds advertised byte count")
+                    digest.update(chunk)
+                    out.write(chunk)
+                    now = time.monotonic()
+                    if now >= next_progress:
+                        print(f"DEM downloading {name}: {size}/{length} bytes ({100*size/length:.0f}%), {size/max(now-started,1):.0f} B/s",flush=True)
+                        next_progress = now + 10
+                if size != length:
+                    raise ValueError("Incomplete DEM download")
+    except (OSError, ValueError, urllib.error.URLError, http.client.HTTPException) as exc:
+        # Do not remove any pre-existing file that we failed to create.
+        if created:target.unlink(missing_ok=True)
+        if isinstance(exc, TimeoutError) or isinstance(getattr(exc,"reason",None),TimeoutError):
+            if deadline is not None and time.monotonic() >= deadline:
+                raise TimeoutError(f"Regional import exhausted configured wall-clock budget while downloading {name}; completed DEM tiles retained") from exc
+            raise ValueError(f"Public DEM tile {name} network timeout (no read progress); completed DEM tiles retained; retry safely") from exc
         raise ValueError(f"Public DEM tile {name} unavailable or invalid; provide manual DEM or explicitly disable relief") from exc
+
     return {"url": url, "bytes": size, "sha256": digest.hexdigest(), "etag": etag,
             "checksum_basis": "SHA256 of downloaded bytes, not a publisher-signed checksum"}
 

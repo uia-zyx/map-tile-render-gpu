@@ -3,6 +3,10 @@
 //! The same global camera is sampled at integer XYZ pixel centres.
 
 use std::fmt;
+#[path = "oblique_coverage.rs"]
+mod coverage;
+pub use coverage::CoverageReport;
+pub fn resolve_flat_nadir_coverage(mesh:&Mesh,rect:TileRect,camera:Camera,background:[u8;3],lighting:Lighting,image:&mut Rendered)->CoverageReport{coverage::resolve(mesh,rect,camera,background,lighting,image)}
 pub const WORLD: f64 = 20_037_508.342789244;
 pub const MAX_TRIANGLES: usize = 180_000;
 // Only the admitted, serialized flat CPU PNG route may use the larger mesh.
