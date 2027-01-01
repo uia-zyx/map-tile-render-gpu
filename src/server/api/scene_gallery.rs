@@ -107,7 +107,7 @@ pub(super) async fn serve(AxPath(name):AxPath<String>)->ApiResult<Response>{
   assert!(presets_valid(&v));v["items"][0]["params"]["lighting"]=serde_json::json!({"nested":true});assert!(!presets_valid(&v));v["items"][0]["params"]["lighting"]="dawn".into();v["items"][0]["id"]="../secret".into();assert!(!presets_valid(&v));
  }
  #[test]fn ordinary_server_has_camera_recipes_but_not_fake_imagery(){
-  let data=bundled_presets().unwrap();assert!(presets_valid(&data));
+  let data=bundled_presets().unwrap_or_else(|_|panic!("bundled camera presets must be valid"));assert!(presets_valid(&data));
   let rows=data["items"].as_array().unwrap();assert!(rows.len()>40);
   assert!(rows.iter().any(|r|r["params"]["gsd_cm"]==10&&r["available"]==true));
   assert!(rows.iter().any(|r|r["params"]["gsd_cm"]==1000&&r["available"]==true));

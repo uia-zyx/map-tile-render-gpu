@@ -1,4 +1,5 @@
 export default {
+ 'Недоступно':'Unavailable',
  'Не удалось загрузить готовые параметры рендера.':'Could not load ready render settings.',
  'Недоступен текущий регион 3D PNG.':'The current 3D PNG region is unavailable.',
  'Создайте примеры из текущего сохранённого проекта и вида карты. Это не снимки со спутника.':'Create examples from the current saved project and map view. These are not satellite photographs.',
