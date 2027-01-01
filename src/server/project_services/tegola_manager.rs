@@ -182,6 +182,56 @@ async fn retire(project:String,map:String,pointer:PathBuf){
 fn read_pointer(path:&Path)->Result<Option<Vec<u8>>>{
  match path.symlink_metadata(){Err(e) if e.kind()==std::io::ErrorKind::NotFound=>Ok(None),Err(e)=>Err(e.into()),Ok(m)=>{ensure!(m.is_file()&&m.len()<=4096,"invalid active Tegola pointer");let mut bytes=Vec::new();std::fs::File::open(path)?.take(4097).read_to_end(&mut bytes)?;let after=path.symlink_metadata()?;ensure!(after.is_file()&&bytes.len() as u64==m.len()&&after.len()==m.len()&&after.modified()?==m.modified()?,"active pointer changed during read");Ok(Some(bytes))}}
 }
+/// Upgrade only the known regional namespace collision: an old export
+/// pointer names a different attested PBF, or a newly isolated export has
+/// no pointer but the old shared export has a valid regional pointer.
+/// Never recover malformed, offline, preview or same-region bindings.
+fn namespace_pointer(parent:&Path,project:&str)->Result<Option<Vec<u8>>>{
+ let dir=parent.join(project);
+ match dir.symlink_metadata(){
+  Err(e) if e.kind()==std::io::ErrorKind::NotFound=>Ok(None),
+  Err(e)=>Err(e.into()),
+  Ok(m)=>{ensure!(m.is_dir()&&!m.file_type().is_symlink()&&dir.canonicalize()?==dir,"invalid regional export project");read_pointer(&dir.join("active.json"))}
+ }
+}
+pub(in super::super) fn example_namespace_collision(app:&Shared)->Result<bool>{
+ let Some(project)=app.project_slug.as_deref() else{return Ok(false)};
+ let generation=std::env::var("MAP_POSTGIS_FINAL_STATIC_GENERATION").unwrap_or_default();
+ let regional=|g:&str|g.len()==16&&g.bytes().all(|c|c.is_ascii_digit()||matches!(c,b'a'..=b'f'));
+ if !regional(&generation)||app.direct_sql||app.layers.is_empty()||
+    app.layers.iter().any(|l|source_cache::managed_regional_generation(l).as_deref()!=Some(generation.as_str())){return Ok(false)}
+ let root=private_root()?;
+ let (pointer,missing)=if let Some(bytes)=namespace_pointer(&root,project)?{(bytes,false)}else{
+    let scope=std::env::var("MAP_TEGOLA_REGIONAL_EXPORT_SCOPE").unwrap_or_default();
+    if scope!=generation||root.file_name().and_then(|v|v.to_str())!=Some(scope.as_str()){return Ok(false)}
+    let Some(parent)=root.parent().filter(|p|p.file_name().and_then(|v|v.to_str())==Some(".regions")).and_then(Path::parent)else{return Ok(false)};
+    let Some(bytes)=namespace_pointer(parent,project)?else{return Ok(false)};
+    (bytes,true)
+ };
+ let active:Value=serde_json::from_slice(&pointer)?;
+ Ok(example_collision_pointer(&active,project,&generation,missing))
+}
+fn example_collision_pointer(active:&Value,project:&str,generation:&str,new_scope_missing:bool)->bool{
+ let Some(data)=active["data_revision"].as_str()else{return false};
+ let regional=|g:&str|g.len()==16&&g.bytes().all(|c|c.is_ascii_digit()||matches!(c,b'a'..=b'f'));
+ active["format"]=="rms-tegola-active-v1"&&active["project"]==project&&
+   active["offline_only"].as_bool()==Some(false)&&active["preview_binding"].is_null()&&
+   active["style_revision"].as_str().is_some_and(|s|!s.is_empty())&&
+   active["map"].as_str().is_some_and(|s|s.strip_prefix("rms_").is_some_and(|v|v.len()==24&&v.bytes().all(|c|c.is_ascii_digit()||matches!(c,b'a'..=b'f'))))&&
+   regional(data)&&regional(generation)&&(new_scope_missing||data!=generation)
+}
+#[cfg(test)]
+#[test]
+fn regional_namespace_collision_is_narrow(){
+ let generation="aaaaaaaaaaaaaaaa";let project="example-tegola-base";
+ let old=json!({"format":"rms-tegola-active-v1","project":project,"data_revision":"bbbbbbbbbbbbbbbb","style_revision":"1-stamp","map":"rms_123456789012345678901234","offline_only":false});
+ assert!(example_collision_pointer(&old,project,generation,false));
+ let mut same=old.clone();same["data_revision"]=json!(generation);
+ assert!(!example_collision_pointer(&same,project,generation,false));assert!(example_collision_pointer(&same,project,generation,true));
+ for (k,v) in [("offline_only",json!(true)),("project",json!("foreign")),("data_revision",json!("bad")),("map",json!("bad")),("preview_binding",json!("private"))]{
+  let mut bad=old.clone();bad[k]=v;assert!(!example_collision_pointer(&bad,project,generation,true));
+ }
+}
 /// Rebind paint edits and deletions against the verified immutable source
 /// manifest. Unbound managed groups remain private, never public PBF.
 /// No DB metadata query, no cache refill and no worker restart.

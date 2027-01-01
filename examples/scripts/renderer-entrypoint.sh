@@ -51,6 +51,7 @@ fi
 # An explicitly selected new region has its own seeded project store.
 # Keep the prior project's root, revisions and data unmodified.
 project_scope=$(/usr/bin/python3 -c 'import json,sys; p=json.load(open(sys.argv[1])); print(p.get("example_project_scope",""))' "/generations/$g/manifest.json")
+unset MAP_TEGOLA_REGIONAL_EXPORT_SCOPE
 if [ -n "$project_scope" ]; then
   [ "$project_scope" = "$g" ] || invalid "invalid regional project scope"
   project_parent="${MAP_PROJECTS_DIR:-/app/projects}/.regions"
@@ -58,6 +59,9 @@ if [ -n "$project_scope" ]; then
   [ ! -L "$project_parent" ] && [ ! -L "$project_root" ] || invalid "regional project store symlink"
   mkdir -p "$project_root"
   export MAP_PROJECTS_DIR="$project_root"
+  # Match mutable Tegola bindings to this project namespace. Immutable
+  # MVT keys contain the attested data_revision and remain reusable.
+  export MAP_TEGOLA_REGIONAL_EXPORT_SCOPE="$g"
 fi
 export MAP_CONFIG
 # Validated full snapshots are immutable under the read-only region_reader;

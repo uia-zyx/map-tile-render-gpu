@@ -42,9 +42,26 @@ if [ "${MAP_TEGOLA_ACTIVATION:-0}" = 1 ] || [ -d /app/store/cache/tegola/export 
         valid_runtime "$d" || { echo "Tegola requires private owned cache directories" >&2; exit 1; }
     done
     export MAP_TEGOLA_PROJECT_EXPORT_ROOT="${MAP_TEGOLA_PROJECT_EXPORT_ROOT:-$base/export}"
+    # Regional example project IDs repeat between independently saved
+    # stores. Their mutable active/preview pointers must never coincide.
+    # Cache and socket identities are derived from the immutable map digest
+    # (including data_revision), so retain those roots and existing tiles.
+    if [ -n "${MAP_TEGOLA_REGIONAL_EXPORT_SCOPE:-}" ]; then
+        scope=$MAP_TEGOLA_REGIONAL_EXPORT_SCOPE
+        case "$scope" in *[!0-9a-f]*) echo "Invalid Tegola regional scope" >&2; exit 1 ;; esac
+        [ "${#scope}" = 16 ] || { echo "Invalid Tegola regional scope" >&2; exit 1; }
+        export_root=$MAP_TEGOLA_PROJECT_EXPORT_ROOT
+        valid_runtime "$export_root" && [ "$(realpath -- "$export_root")" = "$export_root" ] || { echo "Invalid Tegola export root" >&2; exit 1; }
+        for d in "$export_root/.regions" "$export_root/.regions/$scope"; do
+            if [ ! -e "$d" ]; then mkdir -m 700 -- "$d"; fi
+            valid_runtime "$d" || { echo "Tegola requires private owned regional export directories" >&2; exit 1; }
+        done
+        export MAP_TEGOLA_PROJECT_EXPORT_ROOT="$export_root/.regions/$scope"
+    fi
     export MAP_TEGOLA_CACHE_ROOT="${MAP_TEGOLA_CACHE_ROOT:-$base/cache}"
     export MAP_TEGOLA_IPC_ROOT="${MAP_TEGOLA_IPC_ROOT:-$base/ipc}"
 fi
 [ -n "${MAP_TEGOLA_PROJECT_FIELDS_JSON:-}" ] || unset MAP_TEGOLA_PROJECT_FIELDS_JSON
 [ -n "${MAP_TEGOLA_EXTERNAL_REVISIONS_JSON:-}" ] || unset MAP_TEGOLA_EXTERNAL_REVISIONS_JSON
 exec map-tile-render-gpu "$@"
+

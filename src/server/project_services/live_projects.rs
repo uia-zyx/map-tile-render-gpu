@@ -1558,10 +1558,22 @@ pub(super) async fn seed_tegola_example(store:ProjectStore,base:Shared)->Option<
         let key=TEGOLA_EXAMPLE_PROJECT;
         let service=Arc::new(Projects{store,base,snapshots:AsyncMutex::new(LruCache::new(NonZeroUsize::new(RESIDENT).unwrap())),cache_budget:CacheBudget::new(tile_cache::ALL_PROJECT_BYTES),default_project:None});
         let (draft,revision)=if let Some((existing,revision))=service.store.read_active_revision(key)?{
-            // No migration or regeneration of already saved user data.
+            // Saved user data is never rewritten. Repair only the historic
+            // regional namespace collision for the exact generated basic style.
             let app=service.get(key).await.map_err(|e|example_api_failure("saved_binding",e))?;
-            if !compatible_tegola_ready(&app){let _=example_stage_failure("saved_binding","not_verified_or_not_maplibre_compatible");return Ok(None);}
-            (existing,revision.context("saved example revision required")?)
+            let revision=revision.context("saved example revision required")?;
+            if !compatible_tegola_ready(&app){
+                let stock=tegola_example_draft(&service.base).ok();
+                let unchanged=stock.as_ref().is_some_and(|d|serde_json::to_value(d).ok().zip(serde_json::to_value(&existing).ok()).is_some_and(|(a,b)|a==b));
+                if !unchanged||!tegola_compile::manager::example_namespace_collision(&app).unwrap_or(false){
+                    let _=example_stage_failure("saved_binding","not_verified_or_not_maplibre_compatible");return Ok(None);
+                }
+                let probe=tegola_example_probe(existing.view.as_ref().context("example viewport")?)?;
+                let request=tegola_compile::manager::ActivateRequest{revision:revision.clone(),cache_maxzoom:22,probe:Some([u32::from(probe.z),probe.x,probe.y]),allow_quantized_preview:true,offline_only:false,operator_partial_preview:false,automatic:false};
+                let response=tegola_compile::manager::activate(State(service.clone()),AxPath(key.into()),Json(request)).await.map_err(|e|example_api_failure("regional_namespace_recovery",e))?;
+                if !response.status().is_success(){return Err(example_status_failure("regional_namespace_recovery",response.status()));}
+            }
+            (existing,revision)
         }else{
             ensure!(cfg!(target_os="linux")&&std::env::var("MAP_TEGOLA_ACTIVATION").as_deref()==Ok("1"),"Tegola example worker not enabled");
             let draft=tegola_example_draft(&service.base).map_err(|_|example_stage_failure("draft_profile","invalid_configured_profile"))?;let value=service.activate(key,draft.clone(),true,None).await.map_err(|e|example_api_failure("project_save",e))?;
