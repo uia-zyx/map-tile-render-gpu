@@ -146,7 +146,26 @@ def _basename(name):
         raise RuntimeError("MAP_PBF_FILE must be a basename ending in .osm.pbf")
     return name
 
-def resolve_input_name():
+def legacy_placeholder(path):
+    """Recognize only the retired implicit default's empty bind artifact.
+
+    Never remove it, follow symlinks, or silently substitute an explicit file.
+    """
+    if path.is_symlink():return False
+    if path.is_dir():return not any(path.iterdir())
+    return path.is_file() and path.stat().st_size==0
+
+
+def legacy_direct_import():
+    """Keep the explicit legacy maintenance/fixture path, not implicit startup."""
+    old=os.environ.get("RMS_LEGACY_OSM_PBF","").strip().replace("\\","/")
+    selected=os.environ.get("MAP_PBF_FILE","").strip()
+    default_names={"./store/vector/region.osm.pbf","store/vector/region.osm.pbf"}
+    return bool(old) and not selected and (
+        old not in default_names or os.environ.get("IMPORT_MODE","auto")!="auto")
+
+
+def resolve_input_name(allow_placeholder_fallback=True):
     explicit=os.environ.get("MAP_PBF_FILE","").strip()
     legacy=os.environ.get("RMS_LEGACY_OSM_PBF","").strip().replace("\\","/")
     default_legacy={"","./store/vector/region.osm.pbf","store/vector/region.osm.pbf",
@@ -167,17 +186,24 @@ def resolve_input_name():
         name=_basename(legacy[len(prefix):])
         # Preserve the old example's default file, but if absent use the
         # reviewed immutable default rather than an arbitrary latest URL.
-        if name=="region.osm.pbf" and not (INPUT_DIR/name).exists() and not (INPUT_DIR/name).is_symlink():
-            return example_store.DEFAULT_NAME
+        if name=="region.osm.pbf":
+            old=INPUT_DIR/name
+            if (not old.exists() and not old.is_symlink()) or (allow_placeholder_fallback and legacy_placeholder(old)):
+                if old.exists():print("Ignoring empty retired default placeholder region.osm.pbf; existing path preserved",flush=True)
+                return example_store.DEFAULT_NAME
         return name
     # Keep a user-provided legacy default when it already exists.
-    if (INPUT_DIR/"region.osm.pbf").exists() or (INPUT_DIR/"region.osm.pbf").is_symlink():return "region.osm.pbf"
+    old=INPUT_DIR/"region.osm.pbf"
+    if old.exists() or old.is_symlink():
+        if allow_placeholder_fallback and legacy_placeholder(old):
+            print("Ignoring empty retired default placeholder region.osm.pbf; existing path preserved",flush=True)
+        else:return "region.osm.pbf"
     return example_store.DEFAULT_NAME
 
 def prepare_input(allow_download):
     if not INPUT_DIR.is_dir() or INPUT_DIR.is_symlink():
         raise RuntimeError("PBF directory is missing or invalid")
-    source=INPUT_DIR/resolve_input_name()
+    source=INPUT_DIR/resolve_input_name(allow_placeholder_fallback=allow_download)
     if source.is_symlink():
         raise RuntimeError("PBF symlink is not allowed")
     if not source.exists():
@@ -185,7 +211,9 @@ def prepare_input(allow_download):
             raise RuntimeError("Selected PBF is missing; place it in MAP_PBF_DIRECTORY")
         example_store.download_default_to(source)
     if not source.is_file() or source.is_symlink():
-        raise RuntimeError("PBF must be a regular file")
+        raise RuntimeError(f"Selected PBF {source.name} is not a file; put a nonempty .osm.pbf in MAP_PBF_DIRECTORY, not a directory")
+    if source.stat().st_size==0:
+        raise RuntimeError(f"Selected PBF {source.name} has 0 bytes; existing path preserved; provide the complete .osm.pbf")
     if source.name==example_store.DEFAULT_NAME:
         # Even a manually placed or race-winner pinned filename is checked
         # against the published exact byte count and checksum.
@@ -351,7 +379,14 @@ def main(argv=None):
     print("STARTUP READY: validated regional generation",flush=True)
 
 if __name__=="__main__":
-    try:main()
+    try:
+        if os.environ.get("RMS_COMPAT_IMPORTER")=="1":
+            if legacy_direct_import():
+                # Explicit old OSM_PBF remains the read-only, maintenance-only
+                # native invocation used by existing import scripts/CI.
+                os.execv(sys.executable,[sys.executable,"/app/import.py",*sys.argv[1:]])
+            INPUT_DIR=Path("/data-input")
+        main()
     except Exception as exc:
         # Existing importer error contract: no SQL/credential dumps, preserve
         # the previous active pointer and stop dependent renderer startup.

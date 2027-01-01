@@ -15,14 +15,28 @@ services:
     depends_on:
       db:
         condition: service_healthy
+    # Compatibility only: no explicit old source means the canonical
+    # bootstrap, rather than a stale /data/source.osm.pbf file mount.
+    entrypoint: ["/usr/bin/python3", "/app/compose_bootstrap.py"]
     env_file: [./config/importer.env]
+    environment:
+      RMS_COMPAT_IMPORTER: "1"
+      RMS_LEGACY_OSM_PBF: "${OSM_PBF:-}"
+      MAP_PBF_FILE: "${MAP_PBF_FILE:-}"
+      RMS_PBF_CUSTOM_DIR: "${MAP_PBF_DIRECTORY:-}"
+      MAP_PG_FREE_BYTES: "${MAP_PG_FREE_BYTES:-}"
     volumes:
       - type: bind
-        source: "${OSM_PBF:-./store/vector/region.osm.pbf}"
+        source: "${OSM_PBF:-./store/vector}"
         target: /data/source.osm.pbf
         read_only: true
         bind:
           create_host_path: false
+      - type: bind
+        source: "${MAP_PBF_DIRECTORY:-./store/vector}"
+        target: /data-input
+        bind:
+          create_host_path: true
       - type: bind
         source: "${DEM_DIRECTORY:-./store/raster}"
         target: /manual-dem
@@ -34,6 +48,19 @@ services:
         target: /generations
         bind:
           create_host_path: false
+      - ./import/compose_bootstrap.py:/app/compose_bootstrap.py:ro
+      - ../tools/example_store.py:/app/example_store.py:ro
+      # Explicit canonical static-asset mounts, never the whole checkout or
+      # operator .env.local. Copy only missing assets into the public store.
+      - ./store:/repo/examples/store
+      - ./presets:/repo/examples/presets:ro
+      - ./import/paper-background.geojson:/repo/examples/import/paper-background.geojson:ro
+      - ./import/relief-colors.txt:/repo/examples/import/relief-colors.txt:ro
+      - ../src/engine/material_assets:/repo/src/engine/material_assets:ro
+      - ../src/engine/scene_assets:/repo/src/engine/scene_assets:ro
+      - ./scene3d/scene_presets.json:/repo/examples/scene3d/scene_presets.json:ro
+      - ./scene3d/scene_styles.json:/repo/examples/scene3d/scene_styles.json:ro
+      - ./scene3d/style.json:/repo/examples/scene3d/style.json:ro
     restart: "no"
     security_opt: [no-new-privileges:true]
   # Explicit one-shot file preparation. The renderer never receives the

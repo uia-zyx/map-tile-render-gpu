@@ -71,9 +71,20 @@ def copy_snapshot(source,target,deadline=None,max_bytes=PBF_MAX_BYTES):
 
 
 def regular(path: Path, limit: int) -> int:
-    info = path.stat(follow_symlinks=False)
-    if not stat.S_ISREG(info.st_mode) or not 0 < info.st_size <= limit:
-        raise ValueError(f"{path.name}: not a nonempty regular file within the size limit")
+    try:info = path.stat(follow_symlinks=False)
+    except FileNotFoundError as exc:
+        raise FileNotFoundError(f"{path.name}: source file missing; use a complete regular file") from exc
+    if stat.S_ISLNK(info.st_mode):
+        raise ValueError(f"{path.name}: symbolic links not allowed")
+    if stat.S_ISDIR(info.st_mode):
+        hint="; Docker may have mounted a directory instead of the PBF; use examples/compose.yml with MAP_PBF_FILE" if path.name=="source.osm.pbf" else ""
+        raise ValueError(f"{path.name}: directory, expected a regular file{hint}")
+    if not stat.S_ISREG(info.st_mode):
+        raise ValueError(f"{path.name}: not a regular file")
+    if info.st_size==0:
+        raise ValueError(f"{path.name}: empty file (0 bytes); provide the complete source")
+    if info.st_size>limit:
+        raise ValueError(f"{path.name}: {info.st_size} bytes exceeds configured limit {limit} bytes")
     return info.st_size
 
 

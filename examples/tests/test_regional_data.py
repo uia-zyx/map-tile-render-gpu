@@ -8,7 +8,7 @@ import tempfile
 import unittest
 import osmium
 from osmium_thematic import node_index_plan
-from regional_data import checked_bbox,checked_dem_bbox,plan_terrain,dem_tiles,inspect_pbf,merge_snapshots,prepare_dem,sha256,union_bbox,required_pg_bytes,require_store_space,GIB,remaining,copy_snapshot
+from regional_data import checked_bbox,checked_dem_bbox,plan_terrain,dem_tiles,inspect_pbf,merge_snapshots,prepare_dem,sha256,union_bbox,required_pg_bytes,require_store_space,GIB,remaining,copy_snapshot,regular
 from osmium.osm.mutable import Node
 
 class Data(unittest.TestCase):
@@ -22,6 +22,21 @@ class Data(unittest.TestCase):
             for i,k in enumerate(ids):
                 writer.add_node(Node(id=k,version=first_version if k==1 else 1,location=(10+i*.001,48+i*.001),tags={"name":label} if k==1 else {}))
         return path
+    def test_regular_file_diagnostics_preserve_source(self):
+        target=self.root/"source.osm.pbf"
+        with self.assertRaisesRegex(FileNotFoundError,"missing"):regular(target,8)
+        target.mkdir()
+        with self.assertRaisesRegex(ValueError,"directory.*Docker"):regular(target,8)
+        self.assertTrue(target.is_dir())
+        target.rmdir();target.touch()
+        with self.assertRaisesRegex(ValueError,"0 bytes"):regular(target,8)
+        target.write_bytes(b"fixture")
+        self.assertEqual(regular(target,7),7)
+        with self.assertRaisesRegex(ValueError,"7 bytes exceeds configured limit 6 bytes"):regular(target,6)
+        link=self.root/"linked.osm.pbf";link.symlink_to(target)
+        with self.assertRaisesRegex(ValueError,"symbolic links"):regular(link,8)
+        self.assertEqual(target.read_bytes(),b"fixture")
+
     def test_equal_and_newer(self):
         a=self.snap("a.osm.pbf")
         same=self.snap("same.osm.pbf")

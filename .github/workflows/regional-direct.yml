@@ -114,6 +114,12 @@ jobs:
           grep -F 'STARTUP SKIP: committed database and generation validated; no PBF read, download or import' "$RUNNER_TEMP/direct-result/unified-startup-skip.log"
           test "$(cat store/generations/active)" = "$direct"
           state | cmp - "$RUNNER_TEMP/direct-result/direct.json"
+          # The old one-shot command without OSM_PBF must use that same safe
+          # startup validation, not try to open a legacy dummy source file.
+          OSM_PBF= MAP_PBF_DIRECTORY= MAP_PBF_FILE= docker compose --project-directory . -f import/compose.yml run --rm -T importer | tee "$RUNNER_TEMP/direct-result/compat-startup-skip.log"
+          grep -F 'STARTUP SKIP: committed database and generation validated; no PBF read, download or import' "$RUNNER_TEMP/direct-result/compat-startup-skip.log"
+          test "$(cat store/generations/active)" = "$direct"
+          state | cmp - "$RUNNER_TEMP/direct-result/direct.json"
           docker compose exec -T db psql -XAt -U postgres -d regional -c 'SELECT pg_database_size(current_database())' > "$RUNNER_TEMP/direct-result/direct-db-bytes.txt"
           python3 - "$RUNNER_TEMP/direct-result" <<'PY'
           import json,sys,pathlib

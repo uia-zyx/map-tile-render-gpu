@@ -391,6 +391,15 @@ root_expected={"MAP_LOG_LEVEL":"info","MAP_LOG_FORMAT":"text","MAP_SOURCE_REVISI
 for service,spec in root_defaults["services"].items():
     for key,value in root_expected.items():
         assert environment(spec).get(key)==value,(service,key)
+# Legacy invocation without an explicit old source must select the canonical
+# bootstrap and mount the input directory instead of requiring a stale file.
+compat=regional_import["services"]["importer"]
+assert compat["entrypoint"]==["/usr/bin/python3","/app/compose_bootstrap.py"]
+compat_mounts={v["target"]:v for v in compat["volumes"]}
+assert compat_mounts["/data/source.osm.pbf"]["source"].replace("\\","/").endswith("/store/vector")
+assert compat_mounts["/data/source.osm.pbf"]["read_only"]
+assert compat_mounts["/data-input"]["source"].replace("\\","/").endswith("/store/vector")
+assert environment(compat)["RMS_COMPAT_IMPORTER"]=="1"
 importer=environment(regional_import["services"]["importer"])
 assert importer["IMPORT_MODE"]=="auto" and importer["OSM_CACHE_MB"]=="auto" and importer["OSM_THREADS"]=="auto" and importer["DEM_ACCEPT_COPERNICUS_LICENSE"]=="0"
 assert environment(regional["services"]["db"])["REGION_PG_PROFILE"]=="auto"

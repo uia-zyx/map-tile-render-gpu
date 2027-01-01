@@ -141,6 +141,48 @@ class TestBootstrap(unittest.TestCase):
         os.environ["RMS_LEGACY_OSM_PBF"]="./store/vector/my region.osm.pbf"
         self.assertEqual(bootstrap.resolve_input_name(),"my region.osm.pbf")
 
+    def test_legacy_empty_default_artifacts_are_preserved(self):
+        old=self.root/"region.osm.pbf"
+        old.mkdir()
+        self.assertEqual(bootstrap.resolve_input_name(),FAKE_STORE.DEFAULT_NAME)
+        self.assertTrue(old.is_dir())
+        os.environ["RMS_LEGACY_OSM_PBF"]="./store/vector/region.osm.pbf"
+        self.assertEqual(bootstrap.resolve_input_name(),FAKE_STORE.DEFAULT_NAME)
+        os.environ["MAP_PBF_FILE"]=old.name
+        with self.assertRaisesRegex(RuntimeError,"not a file"):
+            bootstrap.prepare_input(True)
+        self.assertTrue(old.is_dir())
+        del os.environ["MAP_PBF_FILE"]
+        old.rmdir();old.touch()
+        self.assertEqual(bootstrap.resolve_input_name(),FAKE_STORE.DEFAULT_NAME)
+        self.assertEqual(old.stat().st_size,0)
+        os.environ["MAP_PBF_FILE"]=old.name
+        with self.assertRaisesRegex(RuntimeError,"0 bytes"):
+            bootstrap.prepare_input(True)
+        self.assertTrue(old.is_file())
+
+    def test_nonempty_directory_and_symlink_are_not_default_substitutes(self):
+        old=self.root/"region.osm.pbf";old.mkdir();(old/"user-data").touch()
+        self.assertEqual(bootstrap.resolve_input_name(),old.name)
+        with self.assertRaisesRegex(RuntimeError,"not a file"):
+            bootstrap.prepare_input(True)
+        other=self.root/"link.osm.pbf";other.symlink_to(old)
+        os.environ["MAP_PBF_FILE"]=other.name
+        with self.assertRaisesRegex(RuntimeError,"symlink"):
+            bootstrap.prepare_input(True)
+
+    def test_compat_routing_distinguishes_implicit_startup_from_maintenance(self):
+        self.assertFalse(bootstrap.legacy_direct_import())
+        os.environ["RMS_LEGACY_OSM_PBF"]="./store/vector/region.osm.pbf"
+        self.assertFalse(bootstrap.legacy_direct_import())
+        os.environ["IMPORT_MODE"]="replace"
+        self.assertTrue(bootstrap.legacy_direct_import())
+        os.environ["IMPORT_MODE"]="auto"
+        os.environ["RMS_LEGACY_OSM_PBF"]="C:/GIS/explicit.osm.pbf"
+        self.assertTrue(bootstrap.legacy_direct_import())
+        os.environ["MAP_PBF_FILE"]="chosen.osm.pbf"
+        self.assertFalse(bootstrap.legacy_direct_import())
+
     def test_custom_source_conflicts_and_invalid_names_fail_closed(self):
         os.environ["RMS_LEGACY_OSM_PBF"]="C:/GIS/old.osm.pbf"
         with self.assertRaises(RuntimeError):bootstrap.resolve_input_name()
