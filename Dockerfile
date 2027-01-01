@@ -41,8 +41,9 @@ ENV PYTHONPATH=/opt/map-python
 # Offline alternate GeoParquet source. Optional minimal image via MAP_DUCKDB_SUPPORT=0.
 # Install once at build, with its own interpreter for isolated (-I) workers.
 ARG MAP_DUCKDB_SUPPORT=1
+ARG MAP_DUCKDB_EXTENSION_SOURCE=auto
 COPY docker/install-duckdb-spatial.sh /tmp/install-duckdb-spatial.sh
-RUN case "$MAP_DUCKDB_SUPPORT" in \
+RUN --mount=type=cache,id=rustmap-duckdb-download-v1,target=/var/cache/rustmap-duckdb,sharing=locked case "$MAP_DUCKDB_SUPPORT" in \
       1) apt-get update && apt-get install -y --no-install-recommends python3-venv \
          && sh /tmp/install-duckdb-spatial.sh && rm -rf /var/lib/apt/lists/* ;; \
       0) ;; \

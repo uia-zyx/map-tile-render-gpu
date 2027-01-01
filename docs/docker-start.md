@@ -59,3 +59,16 @@ substituted. Existing tags and data are preserved. The tree above separates
 writable projects/symbols from read-only source data and validated generations;
 regional PostGIS keeps its named volume. YAML anchors remove duplicate declarations,
 not security boundaries. Optional persistent PNG caching uses the project store; optional raw parent-area vector caching uses the separate writable store/cache bind. Neither adds a named Docker volume. Physical GPU operation still requires the actual strict probe.
+
+## Медленная загрузка DuckDB Spatial / Slow extension download
+
+По умолчанию Linux x86_64 получает точную подписанную версию DuckDB Spatial 1.4.3 из быстрой PyPI-копии: контейнер wheel **не устанавливается**, код из него не исполняется. Проверяются SHA-256 wheel и извлечённого бинарника, затем DuckDB проверяет собственную подпись и ABI при LOAD. Проверено побайтовое совпадение исходного официального бинарника (SHA-256 bd3077ba46c524a0440c810ae4067cee29e82ce4d95f40c44cfee1a5087d4afe); в тестовой среде загрузка 31,733,102 байт заняла 4,49 с. Скорость зависит от сети. При недоступности PyPI используется официальный репозиторий; Linux ARM64 остаётся на официальном источнике. Загрузки сохраняются в BuildKit cache; медленная активная передача прерывается по ограничению скорости, а не зависает на часы.
+
+В PowerShell, если проект работает только на PostGIS/Tegola и не использует GeoParquet/DuckDB, облегчённая сборка:
+
+```powershell
+$env:MAP_DUCKDB_SUPPORT = '0'
+docker compose build renderer-cpu
+```
+
+Для всех поддерживаемых источников оставьте значение 1 по умолчанию. При необходимости принудительно используйте только официальный сервер: `$env:MAP_DUCKDB_EXTENSION_SOURCE = 'official'`. В Linux/WSL: `MAP_DUCKDB_SUPPORT=0 docker compose build renderer-cpu`. Те же параметры поддерживает examples/compose.yml; выбирайте ваш профиль renderer/renderer-cpu/renderer-cuda. Пересборка не меняет существующие проекты, БД или cache тайлов.

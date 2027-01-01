@@ -5,7 +5,9 @@ x-renderer-common: &renderer-common
   image: "${MAP_WGPU_IMAGE:-${MAP_RENDER_IMAGE:-map-tile-render-gpu:wgpu-local}}"
   build:
     context: .
-    args: &renderer-build-args {}
+    args: &renderer-build-args
+      MAP_DUCKDB_SUPPORT: ${MAP_DUCKDB_SUPPORT:-1}
+      MAP_DUCKDB_EXTENSION_SOURCE: ${MAP_DUCKDB_EXTENSION_SOURCE:-auto}
   ports:
     - "${MAP_HOST:-127.0.0.1}:${MAP_PORT:-8080}:8080"
   # Match the owner of the persisted host projects folder if different.

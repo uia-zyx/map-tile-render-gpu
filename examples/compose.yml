@@ -9,6 +9,9 @@ services:
     image: "${MAP_WGPU_IMAGE:-${MAP_RENDER_IMAGE:-map-tile-render-gpu:wgpu-local}}"
     build:
       context: ..
+      args: &renderer-build-args
+        MAP_DUCKDB_SUPPORT: ${MAP_DUCKDB_SUPPORT:-1}
+        MAP_DUCKDB_EXTENSION_SOURCE: ${MAP_DUCKDB_EXTENSION_SOURCE:-auto}
     user: "${MAP_UID:-1000}:${MAP_GID:-1000}"
     depends_on:
       db:
@@ -173,6 +176,7 @@ services:
     build:
       context: ..
       target: cuda
+      args: *renderer-build-args
     pull_policy: never
     environment:
       MAP_RENDERER: cuda
