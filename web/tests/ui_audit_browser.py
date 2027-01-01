@@ -284,7 +284,39 @@ with sync_playwright() as pw:
   assert p.evaluate('window.scrollY')==before_doc and p.locator('.map-main').bounding_box()==before_map
   panel.evaluate('e=>e.scrollTop=e.scrollHeight')
   assert panel.evaluate("e=>{const footer=e.querySelector('.editor-actions'),a=e.getBoundingClientRect(),b=footer.getBoundingClientRect();return b.top>=a.top-1&&b.bottom<=a.bottom+2}"),'layer action buttons clipped below viewport'
-  p.screenshot(path=str(out/'1440-liquid-inspector-scroll.png'));c.close();kit_browser.close()
+  p.screenshot(path=str(out/'1440-liquid-inspector-scroll.png'))
+  # Whole-row help for the real point inspector: hover never edits style and
+  # keyboard focus on a nested control receives its actual accessible description.
+  p.set_viewport_size({'width':1440,'height':900})
+  tip=p.locator('#studio-contextual-tool-help')
+  def check_help(id,name,control=None):
+   row=panel.locator('[data-tool-help="'+id+'"]').first
+   row.scroll_into_view_if_needed();row.hover();tip.wait_for(timeout=10000)
+   assert name in tip.locator('.tool-help-title').inner_text() and tip.locator('figure').count()==2
+   if control:assert card_desc(control),id
+   p.keyboard.press('Escape');tip.wait_for(state='detached')
+  def card_desc(control):
+   return 'studio-contextual-tool-help' in (control.get_attribute('aria-describedby') or '').split()
+  auto=panel.get_by_role('checkbox',name='Автоматический символ по классу')
+  initially=auto.is_checked()
+  check_help('class-symbols','Автоматический символ по классу',auto);assert auto.is_checked()==initially
+  if not initially:auto.check()
+  for id,name in [('compact-signs','Лаконичные геометрические знаки'),('monochrome-symbols','Монохромные символы'),('fallback-symbol','Резервный знак по классу объекта')]:
+   control=panel.get_by_role('checkbox',name=name,exact=True);before=control.is_checked();check_help(id,name,control);assert control.is_checked()==before
+  focus=panel.get_by_role('checkbox',name='Монохромные символы',exact=True)
+  focus.scroll_into_view_if_needed();p.mouse.move(900,480);focus.focus();p.keyboard.press('Tab');p.keyboard.press('Shift+Tab')
+  tip.wait_for(timeout=10000);assert 'Монохромные символы' in tip.locator('.tool-help-title').inner_text() and card_desc(focus)
+  p.screenshot(path=str(out/'1440-point-symbol-keyboard-help.png'));p.keyboard.press('Escape');tip.wait_for(state='detached');assert not card_desc(focus)
+  outline=panel.get_by_role('checkbox',name='Контур вокруг знака')
+  check_help('point-outline','Обводка значков',outline)
+  if not outline.is_checked():outline.check()
+  check_help('outline-width','Ширина обводки знака')
+  compact=panel.get_by_role('checkbox',name='Лаконичные геометрические знаки')
+  if not compact.is_checked():compact.check()
+  fallback=panel.get_by_role('checkbox',name='Резервный знак по классу объекта')
+  assert fallback.is_disabled();check_help('fallback-symbol','Резервный знак по классу объекта',fallback)
+  # This context is discarded; no style is applied or saved.
+  c.close();kit_browser.close()
   # History navigation cannot bypass the unsaved style confirmation.
   state=copy.deepcopy(project);c=browser.new_context(viewport={'width':1440,'height':900});c.route('**/*',route);p=c.new_page();p.goto(f'{base}/studio?project=audit&lang=ru');p.locator('#health[data-status=ok]').wait_for(state='attached',timeout=90000);p.locator('.workspace-nav>button').nth(1).click();p.locator('.sources-workspace').wait_for();p.locator('.workspace-nav>button').nth(2).click();p.locator('[data-node-id="places"] .layer-name').click();p.locator('.style-editor').wait_for()
   p.get_by_text('Подписи объектов',exact=True).click();p.get_by_role('checkbox',name='Показывать подписи').check();p.get_by_text('Черновик',exact=True).wait_for();p.locator('.studio-project-title').get_by_text('Не сохранено',exact=True).wait_for();deny=[]
@@ -318,4 +350,5 @@ with sync_playwright() as pw:
  browser.close()
 server.shutdown()
 print('UI fixture actual Chromium complete')
+
 

@@ -7,6 +7,13 @@ describe('contextual tool help',()=>{
   for(const source of Object.values(components))for(const m of source.matchAll(/data-tool-help="([^"]+)"/g))expect(helpFor(m[1]),m[1]).toBeDefined();
   expect(helpFor('constructor')).toBeUndefined();expect(helpFor('__proto__')).toBeUndefined();expect(helpFor(undefined)).toBeUndefined();
  });
+ it('registers specific point, composition and label tool examples',()=>{
+  const keys=['class-symbols','compact-signs','monochrome-symbols','fallback-symbol','point-outline','outline-width','layer-opacity','blend-preview','style-apply','label-offset','label-repeat'];
+  for(const key of keys)expect(helpFor(key),key).toBeDefined();
+  expect(new Set(keys.slice(0,6).map(key=>helpFor(key)?.visual)).size).toBe(6);
+  for(const [path,source] of Object.entries(components))if(/(?:StyleEditor|CompositionOptions|GeneralizationOptions|PointDeclutterOptions)\.tsx$/.test(path))
+   for(const m of source.matchAll(/\bhelp="([^"]+)"/g))expect(helpFor(m[1]),m[1]).toBeDefined();
+ });
  it('keeps the overlay inside desktop, narrow touch, and landscape viewports',()=>{
   for(const [vw,vh] of [[1440,900],[390,844],[320,640],[768,430]]){
    const w=Math.min(304,vw-16),h=Math.min(256,vh-16);
@@ -16,3 +23,4 @@ describe('contextual tool help',()=>{
   }
  });
 });
+

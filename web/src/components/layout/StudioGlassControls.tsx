@@ -67,9 +67,10 @@ export function StudioActionMenu({label,icon,items}:{label:string;icon?:ReactNod
  const active=useGlassEnabled(),fallback=<details className="data-advanced"><summary>{icon} {label}</summary>{items.map(item=><button key={item.label} className="secondary wide" onClick={item.action}>{item.icon} {item.label}</button>)}</details>;
  return active?<GlassFallback fallback={fallback}><LibraryActionMenu label={label} icon={icon} items={items}/></GlassFallback>:fallback;
 }
-const LibraryPopover=lazy(()=>import('../../vendor/liquid-glass/glass-popover').then(m=>({default:({label,children}:{label:string;children:ReactNode})=><m.GlassPopover surface="frosted"><m.GlassPopoverTrigger className="studio-liquid-preview-trigger">{label}</m.GlassPopoverTrigger><m.GlassPopoverContent align="center" className="studio-liquid-preview-popover"><m.GlassPopoverTitle>{label}</m.GlassPopoverTitle>{children}</m.GlassPopoverContent></m.GlassPopover>})));
-export function StudioPopover({label,children}:{label:string;children:ReactNode}){
- const active=useGlassEnabled(),fallback=<details className="composition-help"><summary>{label}</summary>{children}</details>;
- return active?<GlassFallback fallback={fallback}><LibraryPopover label={label} children={children}/></GlassFallback>:fallback;
+const LibraryPopover=lazy(()=>import('../../vendor/liquid-glass/glass-popover').then(m=>({default:({label,children,help}:{label:string;children:ReactNode;help?:ToolHelpId})=><m.GlassPopover surface="frosted"><m.GlassPopoverTrigger data-tool-help={help} className="studio-liquid-preview-trigger">{label}</m.GlassPopoverTrigger><m.GlassPopoverContent align="center" className="studio-liquid-preview-popover"><m.GlassPopoverTitle>{label}</m.GlassPopoverTitle>{children}</m.GlassPopoverContent></m.GlassPopover>})));
+export function StudioPopover({label,children,help}:{label:string;children:ReactNode;help?:ToolHelpId}){
+ const active=useGlassEnabled(),fallback=<details className="composition-help"><summary data-tool-help={help}>{label}</summary>{children}</details>;
+ return active?<GlassFallback fallback={fallback}><LibraryPopover label={label} children={children} help={help}/></GlassFallback>:fallback;
 }
+
 
