@@ -1,5 +1,7 @@
 <h1 align="center">RustMap Studio</h1>
 <p align="center"><strong>Independent Rust cartographic renderer and browser Studio</strong></p>
+<p align="center"><a href="CONTRIBUTING.md">Contribute</a> · <a href="CODE_OF_CONDUCT.md">Code of Conduct</a> · <a href="docs/community/README.md">Community resources</a></p>
+<p align="center">If RustMap Studio is useful to you, consider starring the repository or sharing a reproducible issue or improvement.</p>
 <p align="center">Rust · wgpu · CUDA · PostGIS · Tegola · GDAL · MapLibre GL · React</p>
 <p align="center"><a href="README.md">Русский README</a> · <a href="#quick-start">Quick start</a> · <a href="#regional-example">Regional example</a> · <a href="#workspace-guide">Workspace guide</a> · <a href="#api">API</a> · <a href="docs/CODE_LAYOUT.md">Code layout</a> · <a href="sdk/README.md">SDK</a></p>
 

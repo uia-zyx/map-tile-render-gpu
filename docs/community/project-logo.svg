@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="740" height="412" viewBox="0 0 740 412" role="img" aria-labelledby="title description">
+  <title id="title">RustMap Studio</title>
+  <desc id="description">Current Studio header identity, centered in a dark tile.</desc>
+  <metadata>Composition derived from RustMap Studio web/src/app/App.tsx and web/src/styles/liquidGlass.css. Layers3 (alias Layers) icon geometry from lucide-react 0.468.0, ISC license; see lucide-LICENSE.txt. No OSGeo affiliation mark.</metadata>
+  <defs>
+    <linearGradient id="glass" x1="0" x2="0" y1="0" y2="1">
+      <stop offset="0" stop-color="#34363d"/>
+      <stop offset="1" stop-color="#202126"/>
+    </linearGradient>
+  </defs>
+  <rect width="740" height="412" fill="#17181c"/>
+  <rect x="114" y="160" width="90" height="90" rx="26" fill="url(#glass)" stroke="#4b4d55" stroke-width="1.5"/>
+  <g transform="translate(134 180) scale(2.08333)" fill="none" stroke="#a7d2ff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M12.83 2.18a2 2 0 0 0-1.66 0L2.6 6.08a1 1 0 0 0 0 1.83l8.58 3.91a2 2 0 0 0 1.66 0l8.58-3.9a1 1 0 0 0 0-1.83z"/>
+    <path d="M2 12a1 1 0 0 0 .58.91l8.6 3.91a2 2 0 0 0 1.65 0l8.58-3.9A1 1 0 0 0 22 12"/>
+    <path d="M2 17a1 1 0 0 0 .58.91l8.6 3.91a2 2 0 0 0 1.65 0l8.58-3.9A1 1 0 0 0 22 17"/>
+  </g>
+  <text x="228" y="218" fill="#f5f5f7" font-size="46" font-weight="bold" font-family="DejaVu Sans" letter-spacing="-1">RustMap <tspan fill="#3291ff">Studio</tspan></text>
+</svg>

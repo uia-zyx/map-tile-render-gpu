@@ -1,5 +1,6 @@
 <h1 align="center">RustMap Studio</h1>
 <p align="center"><strong>Независимый картографический сервер и студия на Rust</strong></p>
+<p align="center"><a href="CONTRIBUTING.md">Участие в проекте / Contribute</a> · <a href="CODE_OF_CONDUCT.md">Code of Conduct</a> · <a href="docs/community/README.md">Community</a></p>
 <p align="center">Rust · wgpu · CUDA · PostGIS · Tegola · GDAL · MapLibre GL · React</p>
 <p align="center"><a href="README.en.md" lang="en">English documentation</a></p>
 <p align="center">
