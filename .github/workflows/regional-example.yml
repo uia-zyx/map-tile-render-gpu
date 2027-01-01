@@ -85,7 +85,9 @@ jobs:
           echo "Unified Compose reused the exact database container, volume, network and manifest; one-shot startup validated and exited 0 without input PBF or import."
           test "$(cat store/generations/active)" = "$first"
           test -s "store/generations/$first/vector/source.osm.pbf"
-          test -s "store/generations/$first/vector/contours.geojson"
+          test -s "store/generations/$first/vector/contours.fgb"
+          docker compose exec -T db psql -XAt -U postgres -d regional -v ON_ERROR_STOP=1 -c "SELECT count(DISTINCT source_id)>0 AND count(*)>=count(DISTINCT source_id) FROM region_meta_$first.contours" | grep -qx t
+          docker compose exec -T db psql -XAt -U postgres -d regional -v ON_ERROR_STOP=1 -c "SELECT count(*)=1 FROM pg_indexes WHERE schemaname='region_meta_$first' AND indexname='contours_way_gix'" | grep -qx t
           test -s "store/generations/$first/raster/dem.tif"
           test -s "store/generations/$first/style/config.json"
           test -s "store/generations/$first/manifest.json"
@@ -137,18 +139,19 @@ jobs:
           # from committed manifest/canonical DEM, with no external DEM fetch.
           auto_dir="store/generations/$first"
           mkdir -p "$dir/auto-original"
-          for name in style/config.json vector/heights.geojson source.sha256; do
+          for name in style/config.json vector/heights.geojson vector/contours.fgb source.sha256; do
             mkdir -p "$dir/auto-original/$(dirname "$name")"
             cp "$auto_dir/$name" "$dir/auto-original/$name"
             rm "$auto_dir/$name"
           done
-          docker compose exec -T db psql -XAt -U postgres -d regional -c "REVOKE SELECT ON map_region_$first.planet_osm_point FROM region_reader"
+          docker compose exec -T db psql -XAt -U postgres -d regional -c "REVOKE SELECT ON map_region_$first.planet_osm_point, region_meta_$first.contours FROM region_reader"
           IMPORT_MODE=auto docker compose --project-directory . -f import/compose.yml run --rm -T importer | tee "$dir/auto-repair.log"
           grep -q 'restored managed reader access planet_osm_point' "$dir/auto-repair.log"
+          grep -q 'Restored managed contour reader access contours' "$dir/auto-repair.log"
           docker compose exec -T db psql -XAt -U postgres -d regional -c "SELECT has_table_privilege('region_reader','map_region_$first.planet_osm_point','SELECT')" | grep -qx t
           grep -q 'repaired only missing managed files; no PostGIS reimport' "$dir/auto-repair.log"
           if grep -q 'Starting native Osmium' "$dir/auto-repair.log"; then exit 1; fi
-          for name in style/config.json vector/heights.geojson source.sha256; do cmp "$auto_dir/$name" "$dir/auto-original/$name"; done
+          for name in style/config.json vector/heights.geojson vector/contours.fgb source.sha256; do cmp "$auto_dir/$name" "$dir/auto-original/$name"; done
           test "$(auto_identity)" = "$auto_oid"
           test "$(sha256sum "$auto_dir/manifest.json" | cut -d' ' -f1)" = "$auto_manifest"
           # A corrupted existing file or the manifest never gets overwritten.

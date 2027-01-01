@@ -16,6 +16,11 @@ assert 'Copernicus' in health['attribution']
 layers={entry['id']:entry for entry in json.loads(get('/layers'))}
 assert {'relief','hillshade','hillshade-light','contours','index-contours','heights','buildings'}<=layers.keys()
 assert layers['buildings']['source_id']=='regional'
+for id,physical in (('contours','contours'),('index-contours','index_contours')):
+    assert layers[id]['source_id']=='regional-terrain'
+    meta=json.loads(get('/api/catalog/regional-terrain/'+id))
+    assert meta['srid']==3857 and meta['table']==physical and meta['geometry_column']=='way'
+
 for table,physical in (('areas','planet_osm_polygon'),('lines','planet_osm_line'),('points','planet_osm_point')):
     meta=json.loads(get('/api/catalog/regional/'+table))
     assert meta['srid']==3857 and meta['table']==physical and meta['geometry_column']=='way'

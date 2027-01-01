@@ -149,6 +149,7 @@ class ReleaseTests(unittest.TestCase):
                      "src/../other.rs","/src/main.rs","web/node_modules/file.js"):
             self.assertFalse(rel.allowed_path(path,False),path)
         self.assertTrue(rel.allowed_path("examples/import/import.py",True))
+        self.assertTrue(rel.allowed_path("examples/import/contour_store.py",True))
         self.assertTrue(rel.allowed_path("tools/tegola-ipc/go.mod",False))
         self.assertTrue(rel.allowed_path("tools/tegola-ipc/main.go",False))
         self.assertFalse(rel.allowed_path("tools/tegola-ipc/.env.local",False))

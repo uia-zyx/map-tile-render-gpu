@@ -7,11 +7,13 @@ from pathlib import Path
 
 def externalize(config,generation):
     assert re.fullmatch('[a-f0-9]{16}',generation)
-    sources=config['catalog']['sources'];assert len(sources)==1 and sources[0]['id']=='regional'
+    sources=config['catalog']['sources'];assert sources[0]['id']=='regional' and all(s['id']=='regional-terrain' for s in sources[1:])
+    for derived in sources[1:]:assert all(t['schema']=='region_meta_'+generation for t in derived['tables'])
     assert all(t['schema']=='map_region_'+generation for t in sources[0]['tables'])
     sources[0]['id']='regional-oracle'
     for tree in config['catalog'].get('trees',[]):
-        assert tree['source_id']=='regional';tree['source_id']='regional-oracle'
+        assert tree['source_id'] in ('regional','regional-terrain')
+        if tree['source_id']=='regional':tree['source_id']='regional-oracle'
     for layer in config['layers']:
         if layer.get('source_id')=='regional':layer['source_id']='regional-oracle'
         if layer.get('path'):

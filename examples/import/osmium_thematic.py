@@ -86,13 +86,13 @@ def expected_edges():
     return edges
 
 
-def validate_inventory(cur,schema,inventory):
+def validate_inventory(cur,schema,inventory,derived_relations=()):
     roots,leaves=expected_tables()
     indexes={QUARANTINE+"_pkey"}
     for leaf in leaves-{QUARANTINE}:
         indexes.update("ix_"+leaf+suffix for suffix in ("_way","_kind_category","_overview"))
     expected={(schema,n,"p") for n in roots}|{(schema,n,"r") for n in leaves}|{(schema,n,"i") for n in indexes}
-    if set(map(tuple,inventory["relations"]))!=expected or inventory["functions"]:
+    if set(map(tuple,inventory["relations"]))!=expected|set(derived_relations) or inventory["functions"]:
         raise RuntimeError("Unexpected thematic relation/index/function inventory")
     cur.execute("""SELECT cn.nspname,cc.relname,pn.nspname,pc.relname
         FROM pg_inherits i JOIN pg_class cc ON cc.oid=i.inhrelid

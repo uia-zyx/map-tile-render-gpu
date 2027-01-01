@@ -131,6 +131,82 @@ class Auto(unittest.TestCase):
             x=int((lon-gt[0])/gt[1]);y=int((40.15-gt[3])/gt[5]);self.assertEqual(float(band.ReadAsArray(x,y,1,1)[0,0]),value)
         ds=None
 
+    def test_complete_contours_larger_than_old_json_cap_and_repair(self):
+        import math,struct
+        import numpy as np
+        from osgeo import gdal,osr,ogr
+        from contour_store import contour_source_rows,CHUNK_POINTS
+        from regional_data import contours_from_dem,CONTOUR_STORAGE,CONTOUR_FILE_MAX_BYTES
+        gdal.UseExceptions();ogr.UseExceptions()
+        # Synthetic rolling terrain, actual GDAL contour algorithms, >16MiB
+        # even in compact binary format; no external data required.
+        self.deadline=time.monotonic()+120
+        dem=self.folder/"raster/dem.tif"
+        dataset=gdal.GetDriverByName("GTiff").Create(str(dem),1024,1024,1,gdal.GDT_Float32,options=["COMPRESS=DEFLATE"])
+        srs=osr.SpatialReference();srs.ImportFromEPSG(32632);dataset.SetProjection(srs.ExportToWkt());dataset.SetGeoTransform((450000,210,0,5000000,0,-210))
+        y,x=np.indices((1024,1024));band=dataset.GetRasterBand(1);band.SetNoDataValue(-9999);band.SetUnitType("m");band.WriteArray((850+800*np.sin(x/12)+150*np.sin(y/15)).astype("float32"));band=dataset=None
+        vector=self.folder/"vector"
+        counts=contours_from_dem(dem,vector,20,deadline=self.deadline)
+        target=vector/"contours.fgb";self.assertGreater(target.stat().st_size,16*1024**2)
+        self.assertGreater(counts["contours"],1000)
+        ds=ogr.Open(str(target));layer=ds.GetLayer()
+        originals={f.GetField("ID"):(f.GetField("ELEV"),f.GetGeometryRef().GetPointCount()) for f in layer}
+        layer=ds=None
+        verified={};previous=None;parts=0
+        for id,part,elevation,wkb in contour_source_rows(target,self.deadline):
+            order,kind,srid,n=struct.unpack_from("<BIII",wkb)
+            self.assertEqual((order,kind,srid),(1,0x20000002,3857));self.assertGreaterEqual(n,2);self.assertLessEqual(n,CHUNK_POINTS)
+            start=struct.unpack_from("<dd",wkb,13);end=struct.unpack_from("<dd",wkb,13+(n-1)*16)
+            self.assertTrue(all(math.isfinite(v) for v in start+end))
+            self.assertEqual(elevation,originals[id][0])
+            if part:
+                self.assertEqual(previous,(id,part-1,start));verified[id]+=n-1
+            else:
+                self.assertNotIn(id,verified);verified[id]=n
+            previous=(id,part,end);parts+=1
+        self.assertEqual(verified,{id:n for id,(_,n) in originals.items()});self.assertGreater(parts,counts["contours"])
+        terrain={"mode":"manual","bbox":self.bbox,"target_epsg":32632,"resolution_m":210,"requested_resolution_m":210,
+                 "contour_interval_m":20,"contour_counts":counts,"contour_storage":CONTOUR_STORAGE,"height_samples":1,"sources":[{"attribution":"synthetic fixture"}]}
+        self.state["terrain"]=terrain
+        (self.folder/"raster/relief.tif").write_bytes(b"fixture")
+        (vector/"heights.geojson").write_text('{"type":"FeatureCollection","features":[]}')
+        m.configure_generation(self.g,self.folder,self.bbox,terrain)
+        config=json.loads((self.folder/"style/config.json").read_text())
+        layer=next(l for l in config["layers"] if l["id"]=="contours")
+        self.assertEqual(layer["kind"],"postgis");self.assertNotIn("path",layer)
+        tables=config["catalog"]["sources"][1]["tables"];self.assertEqual(tables[0]["schema"],m.schemas(self.g)[2])
+        self.assertEqual(m.artifact_paths(terrain)["vector/contours.fgb"],CONTOUR_FILE_MAX_BYTES)
+        self.state["artifacts"]=m.artifact_records(self.folder,terrain,self.deadline)
+        digest=m.sha256(target);target.unlink()
+        self.reconcile()
+        self.assertEqual(m.sha256(target),digest)
+        self.assertEqual(self.state["artifacts"],m.artifact_records(self.folder,terrain,self.deadline))
+        print("Verified complete dense FGB and exact repair:",counts,parts,target.stat().st_size)
+    def test_legacy_contours_remain_geojson_and_repair_exactly(self):
+        import numpy as np
+        from osgeo import gdal,osr
+        from regional_data import contours_from_dem,LEGACY_CONTOUR_STORAGE
+        gdal.UseExceptions()
+        dem=self.folder/"raster/dem.tif"
+        dataset=gdal.GetDriverByName("GTiff").Create(str(dem),32,32,1,gdal.GDT_Float32)
+        srs=osr.SpatialReference();srs.ImportFromEPSG(32632);dataset.SetProjection(srs.ExportToWkt());dataset.SetGeoTransform((450000,30,0,5000000,0,-30))
+        band=dataset.GetRasterBand(1);band.SetNoDataValue(-9999);band.SetUnitType("m");band.WriteArray(np.indices((32,32))[0].astype("float32")*10);band=dataset=None
+        vector=self.folder/"vector"
+        counts=contours_from_dem(dem,vector,20,LEGACY_CONTOUR_STORAGE)
+        terrain={"mode":"manual","bbox":self.bbox,"target_epsg":32632,"resolution_m":30,"requested_resolution_m":30,
+                 "contour_interval_m":20,"contour_counts":counts,"height_samples":1,"sources":[{"attribution":"legacy synthetic fixture"}]}
+        self.state["terrain"]=terrain
+        (self.folder/"raster/relief.tif").write_bytes(b"fixture")
+        (vector/"heights.geojson").write_text('{"type":"FeatureCollection","features":[]}')
+        m.configure_generation(self.g,self.folder,self.bbox,terrain)
+        config=json.loads((self.folder/"style/config.json").read_text())
+        layer=next(l for l in config["layers"] if l["id"]=="contours")
+        self.assertEqual((layer["kind"],layer["path"]),("geojson","../vector/contours.geojson"))
+        self.assertEqual(len(config["catalog"]["sources"]),1)
+        self.state["artifacts"]=m.artifact_records(self.folder,terrain,self.deadline)
+        target=vector/"contours.geojson";old=target.read_bytes();target.unlink()
+        self.reconcile()
+        self.assertEqual(target.read_bytes(),old);self.assertFalse((vector/"contours.fgb").exists())
     def test_native_registry_ledger_and_exact_missing_artifact_repair(self):
         terrain={"mode":"auto","bbox":self.bbox,"target_epsg":32632,"resolution_m":120,"requested_resolution_m":30,
                  "contour_interval_m":20,"contour_counts":{},"height_samples":1,"sources":[],

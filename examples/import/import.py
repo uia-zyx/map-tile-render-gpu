@@ -16,6 +16,7 @@ import tempfile
 import psycopg2
 import regional_data as regional
 import osmium_thematic
+import contour_store
 from psycopg2 import sql
 from psycopg2.extras import Json
 from regional_data import *
@@ -89,11 +90,21 @@ def configure_generation(g, folder, bbox, terrain, available=None):
     draft["view"]={"lon":(w+e)/2,"lat":max(-85.05112878,min(85.05112878,(s+n)/2)),"zoom":max(0,min(19,int(math.floor(math.log2(360/span)))) )}
     for table in draft["catalog"]["sources"][0]["tables"]:table["schema"]="map_region_"+g
     layers=[]
+    contour_names=contour_store.names(terrain)
+    contour_tables=[]
     # Relative paths are rooted at the generated style/config.json.
     # Only internally generated terrain and vector names are admitted here.
     for layer in draft["layers"]:
         path=layer.get("path","")
-        if path.startswith("data/"):
+        if layer["id"] in contour_names:
+            # The normal indexed, bbox-based PostGIS query path; do not load
+            # even a compact whole-region vector file at renderer startup.
+            artifact="vector/"+layer["id"]+".fgb"
+            if not (folder/artifact).is_file() and (available is None or artifact not in available):continue
+            table=contour_names[layer["id"]]
+            contour_tables.append({"id":layer["id"],"schema":schemas(g)[2],"table":table,"geometry_column":"way"})
+            layer["kind"]="postgis";layer.pop("path",None)
+        elif path.startswith("data/"):
             name=Path(path).name
             kind="raster" if name.endswith(".tif") else "vector"
             if not (folder/kind/name).is_file() and (available is None or f"{kind}/{name}" not in available):continue
@@ -103,6 +114,10 @@ def configure_generation(g, folder, bbox, terrain, available=None):
         if layer["id"]=="contours":layer["title"]+=f" · {terrain['contour_interval_m']} м"
         if layer["id"]=="index-contours":layer["title"]+=f" · {terrain['contour_interval_m']*5} м"
         layers.append(layer)
+    if contour_tables:
+        draft["catalog"]["sources"].append({"id":"regional-terrain","title":"Горизонтали рельефа региона","dsn_env":"MAP_REGION_DSN","tables":contour_tables})
+        draft["catalog"]["trees"].extend({"source_id":"regional-terrain","table_id":t["id"],
+                                          "nodes":[{"kind":"layer","layer_id":t["id"]}]} for t in contour_tables)
     draft["layers"]=layers
     if terrain["mode"]=="auto":
         coverage=terrain.get("source_resolution_summary",{})
@@ -213,7 +228,8 @@ def artifact_paths(terrain):
         for name,count in terrain["contour_counts"].items():
             if name not in ("contours","index-contours") or type(count) is not int or count<=0:
                 raise RuntimeError("Invalid managed contour inventory")
-            paths["vector/"+name+".geojson"]=VECTOR_MAX_BYTES
+            suffix=contour_file_suffix(terrain.get("contour_storage",LEGACY_CONTOUR_STORAGE))
+            paths["vector/"+name+suffix]=CONTOUR_FILE_MAX_BYTES if suffix==".fgb" else VECTOR_MAX_BYTES
     return paths
 
 def artifact_records(folder,terrain,deadline):
@@ -239,7 +255,7 @@ def verified_auto_state(cur,state,folder,allow_legacy_layout=False):
     if inventory(cur,state["generation"])!=state["inventory"]:
         raise RuntimeError("AUTO: managed SQL inventory differs; preserve generation; inspect database")
     if state.get("settings",{}).get("import_profile")=="osmium":
-        osmium_thematic.validate_inventory(cur,schemas(state["generation"])[3],state["inventory"])
+        osmium_thematic.validate_inventory(cur,schemas(state["generation"])[3],state["inventory"],contour_store.expected_relations(schemas(state["generation"])[2],state["terrain"]))
     if not allow_legacy_layout and not (folder/"style").is_dir() and (folder/"config.json").exists():
         raise RuntimeError("AUTO: legacy generation layout requires explicit migration; preserve files")
     for kind in ("style","vector","raster"):
@@ -270,6 +286,8 @@ def validate_artifact(path,name,limit,ledger,deadline):
 
 def auto_reconcile(folder,state,settings,manual,snapshot_missing,max_pbf,reserve,deadline):
     terrain=state["terrain"];expected=artifact_paths(terrain);ledger=state.get("artifacts")
+    if terrain.get("contour_storage") == CONTOUR_STORAGE and ledger is None:
+        raise RuntimeError("AUTO: indexed contour generation requires its artifact ledger")
     if ledger is not None:
         if not isinstance(ledger,dict) or set(ledger)!=set(expected) or any(
             not isinstance(v,dict) or type(v.get("bytes")) is not int or v["bytes"]<=0 or
@@ -335,25 +353,28 @@ def auto_reconcile(folder,state,settings,manual,snapshot_missing,max_pbf,reserve
             copy_snapshot(SOURCE,stage/"vector"/"source.osm.pbf",deadline,max_pbf)
             if sha256(stage/"vector"/"source.osm.pbf",deadline)!=state["snapshot"]["sha256"]:
                 raise RuntimeError("AUTO: input changed during snapshot repair")
-        terrain_missing=[name for name in missing if name.startswith("raster/") or
-                         name in ("vector/contours.geojson","vector/index-contours.geojson","vector/heights.geojson")]
+        contour_storage=terrain.get("contour_storage",LEGACY_CONTOUR_STORAGE)
+        suffix=contour_file_suffix(contour_storage)
+        contour_files={f"vector/{name}{suffix}" for name in terrain.get("contour_counts",{})}
+        terrain_missing=[name for name in missing if name.startswith("raster/") or name in contour_files or name=="vector/heights.geojson"]
         if terrain_missing:
             if "raster/dem.tif" in terrain_missing or "raster/dem-native.tif" in terrain_missing:
                 # A missing canonical DEM must be recreated from the original
                 # documented physical input; source checksums/terrain metadata
                 # must reproduce the active manifest before touching the store.
-                actual=prepare_dem(state["bbox"],stage/"raster",settings,manual,deadline=deadline,cache_dir=ROOT/".dem-cache",reserve=reserve,make_native=terrain.get("native_terrain") is not None)
+                actual=prepare_dem(state["bbox"],stage/"raster",settings,manual,deadline=deadline,cache_dir=ROOT/".dem-cache",reserve=reserve,make_native=terrain.get("native_terrain") is not None,contour_storage=contour_storage)
                 actual["bbox"]=state["bbox"]
                 if actual!=terrain:raise RuntimeError("AUTO: regenerated DEM differs from active terrain provenance; use explicit import")
-                for vector in (stage/"raster").glob("*.geojson"):vector.rename(stage/"vector"/vector.name)
+                for pattern in ("*.geojson","*.fgb"):
+                    for vector in (stage/"raster").glob(pattern):vector.rename(stage/"vector"/vector.name)
             else:
                 dem=folder/"raster"/"dem.tif"
                 regional._physical_dem(dem,DEM_TOTAL_MAX_BYTES)
                 if "raster/relief.tif" in terrain_missing:
                     subprocess.run(["gdaldem","color-relief",str(dem),str(HERE/"relief-colors.txt"),str(stage/"raster"/"relief.tif"),
                        "-alpha","-q","-co","TILED=YES","-co","COMPRESS=DEFLATE"],check=True,timeout=remaining(deadline,300))
-                if any(name in terrain_missing for name in ("vector/contours.geojson","vector/index-contours.geojson")):
-                    counts=contours_from_dem(dem,stage/"vector",terrain["contour_interval_m"])
+                if contour_files.intersection(terrain_missing):
+                    counts=contours_from_dem(dem,stage/"vector",terrain["contour_interval_m"],contour_storage,deadline,reserve)
                     if counts!=terrain["contour_counts"]:raise RuntimeError("AUTO: contour regeneration differs from active terrain")
                 if "vector/heights.geojson" in terrain_missing:
                     count=sampled_heights(dem,stage/"vector"/"heights.geojson",state["bbox"])
@@ -388,7 +409,7 @@ def ensure_reader(cur,password):
         cur.execute(sql.SQL("CREATE ROLE region_reader LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION PASSWORD {}").format(sql.Literal(password)))
         cur.execute("ALTER ROLE region_reader SET default_transaction_read_only TO on")
 
-def ensure_auto_reader(cur,g,password,profile="flex"):
+def ensure_auto_reader(cur,g,password,profile="flex",terrain=None):
     # Restore only absent access to the three managed physical relations.
     # Existing role/password validation and least-privilege checks are retained.
     ensure_reader(cur,password)
@@ -406,6 +427,7 @@ def ensure_auto_reader(cur,g,password,profile="flex"):
         if not cur.fetchone()[0]:
             cur.execute(sql.SQL("GRANT SELECT ON {}.{} TO region_reader").format(sql.Identifier(schema),sql.Identifier(name)))
             print("AUTO: restored managed reader access",name,flush=True)
+    if terrain is not None:contour_store.grant_reader(cur,schemas(g)[2],terrain)
 
 def analyze_active_generation(conn,g,deadline,target,missing_only=False):
     """Refresh planner statistics, not indexes or data. After successful cutover,
@@ -583,7 +605,7 @@ def main():
                 if automatic and not expected_generation and old.get("render_mode")=="direct" and same_extent and same_reuse_settings and same_bbox:
                     if input_fingerprint!=fingerprint():raise RuntimeError("AUTO: input changed before reconciliation")
                     auto_reconcile(old_path,old,settings,manual,snapshot_missing,max_pbf,reserve,deadline)
-                    ensure_auto_reader(cur,old["generation"],password,old_profile);conn.commit()
+                    ensure_auto_reader(cur,old["generation"],password,old_profile,old["terrain"]);conn.commit()
                     publish_pointer(old["generation"])
                     analyze_active_generation(conn,old["generation"],deadline,analyze_target,missing_only=True)
                     if old_profile=="flex" or legacy_profile_requested or node_mode=="postgres":
@@ -671,8 +693,9 @@ def main():
                 require_store_space(ROOT,flat_estimate,reserve)
                 if dem_fallback:terrain.update(requested_mode=settings["dem_mode"],reason=dem_fallback)
                 terrain["bbox"]=bbox
-                for vector in (folder/"raster").glob("*.geojson"):
-                    vector.rename(folder/"vector"/vector.name)
+                for pattern in ("*.geojson","*.fgb"):
+                    for vector in (folder/"raster").glob(pattern):
+                        vector.rename(folder/"vector"/vector.name)
                 configure_generation(g,folder,bbox,terrain)
                 phase("prepare_terrain_and_config")
                 write_json(folder/"source.json",source_payload(snapshot,bbox,profile))
@@ -692,6 +715,7 @@ def main():
                 if index_file.exists():index_file.unlink()
                 print("Osmium rendering/accounting:",json.dumps(osmium_details,ensure_ascii=False),flush=True)
                 phase("osmium_thematic")
+                contour_details=contour_store.install(cur,schemas(g)[2],folder/"vector",terrain,deadline)
                 phase("render_preparation")
                 remaining(deadline)
                 ensure_reader(cur,password)
@@ -699,15 +723,17 @@ def main():
                 cur.execute(sql.SQL("GRANT USAGE ON SCHEMA {} TO region_reader").format(sql.Identifier(schemas(g)[3])))
                 cur.execute(sql.SQL("GRANT SELECT ON {} TO region_reader").format(sql.SQL(",").join(
                     osmium_thematic.qualified(schemas(g)[3],name) for name in sorted(roots|(leaves-{osmium_thematic.QUARANTINE})))))
+                contour_store.grant_reader(cur,schemas(g)[2],terrain)
                 tables=("planet_osm_point","planet_osm_line","planet_osm_polygon")
                 probes=[sql.SQL("EXISTS (SELECT 1 FROM {}.{} LIMIT 1)").format(sql.Identifier(schemas(g)[3]),sql.Identifier(t)) for t in tables]
                 cur.execute(sql.SQL("SELECT {}").format(sql.SQL(" OR ").join(probes)))
                 if not cur.fetchone()[0]:raise RuntimeError("No renderable geometry after import")
                 managed_inventory=inventory(cur,g)
-                osmium_thematic.validate_inventory(cur,schemas(g)[3],managed_inventory)
+                osmium_thematic.validate_inventory(cur,schemas(g)[3],managed_inventory,contour_store.expected_relations(schemas(g)[2],terrain))
                 phase("reader_and_validation")
                 state={"render_mode":"direct","stage_seconds":timings,"generation":g,"inputs":inputs,"snapshot":snapshot,"bbox":bbox,"selected_input_union_bbox":source_union,"resources":{"pbf_limit_bytes":max_pbf,"node_store":node_store,"flat_nodes_estimate_bytes":flat_estimate,"pg_required_estimate_bytes":pg_required,"pg_measured_free_bytes":pg_available,"job_timeout_secs":job_seconds},"bbox_basis":"explicit REGION_BBOX" if override is not None else "union of input selected extents","settings":settings,"terrain":terrain,"merge":merge_stats,"inventory":managed_inventory}
                 if expected_generation or (old and old.get("example_project_scope")):state["example_project_scope"]=g
+                if contour_details:state["contours"]=contour_details
                 state["artifacts"]=artifact_records(folder,terrain,deadline)
                 osmium_details["style_routes"]=osmium_thematic.style_routes(json.loads((HERE/"config.json").read_text()))
                 state["osmium"]=osmium_details

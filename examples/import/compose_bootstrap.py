@@ -71,6 +71,14 @@ def validate_generation(cur, state,check_active_pointer=True):
     if {t["table"] for t in tables}!={"planet_osm_polygon","planet_osm_line","planet_osm_point"} or any(
         t["schema"]!=importer.schemas(g)[3] for t in tables):
         raise RuntimeError("Renderer style does not select the committed generation")
+    contour_tables=importer.contour_store.names(state["terrain"])
+    if contour_tables:
+        expected_tables={(id,importer.schemas(g)[2],table,"way") for id,table in contour_tables.items()}
+        sources=[source for source in style["catalog"]["sources"] if source["id"]=="regional-terrain"]
+        if len(sources)!=1 or sources[0].get("dsn_env")!="MAP_REGION_DSN" or {
+            (t["id"],t["schema"],t["table"],t["geometry_column"]) for t in sources[0]["tables"]}!=expected_tables:
+            raise RuntimeError("Renderer contour sources do not select the committed generation")
+        if ledger is None:raise RuntimeError("Indexed contour generation requires its artifact ledger")
     # Verify derived artifacts without re-reading the committed OSM snapshot,
     # regenerating terrain, or opening the input PBF. Older manifests have no
     # artifact ledger and remain readable after metadata/inventory checks.
@@ -100,18 +108,20 @@ def validate_generation(cur, state,check_active_pointer=True):
             probe.execute("SELECT 1")
             if probe.fetchone()[0]!=1:raise RuntimeError("Managed reader probe failed")
     finally:reader.close()
-    schema=importer.schemas(g)[3]
-    cur.execute("SELECT has_schema_privilege('region_reader',%s,'USAGE'),has_schema_privilege('region_reader',%s,'CREATE')",(schema,schema))
-    usage,create=cur.fetchone()
-    if not usage or create:
-        raise RuntimeError("Managed read-only schema privilege differs")
-    for table in ("planet_osm_polygon","planet_osm_line","planet_osm_point"):
-        relation=schema+"."+table
-        cur.execute("""SELECT has_table_privilege('region_reader',%s,'SELECT'),
-                       has_table_privilege('region_reader',%s,'INSERT,UPDATE,DELETE,TRUNCATE')""",(relation,relation))
-        read,write=cur.fetchone()
-        if not read or write:
-            raise RuntimeError("Managed read-only relation privilege differs")
+    managed=[(importer.schemas(g)[3],("planet_osm_polygon","planet_osm_line","planet_osm_point"))]
+    if contour_tables:managed.append((importer.schemas(g)[2],contour_tables.values()))
+    for schema,tables in managed:
+        cur.execute("SELECT has_schema_privilege('region_reader',%s,'USAGE'),has_schema_privilege('region_reader',%s,'CREATE')",(schema,schema))
+        usage,create=cur.fetchone()
+        if not usage or create:
+            raise RuntimeError("Managed read-only schema privilege differs")
+        for table in tables:
+            relation=schema+"."+table
+            cur.execute("""SELECT has_table_privilege('region_reader',%s,'SELECT'),
+                           has_table_privilege('region_reader',%s,'INSERT,UPDATE,DELETE,TRUNCATE')""",(relation,relation))
+            read,write=cur.fetchone()
+            if not read or write:
+                raise RuntimeError("Managed read-only relation privilege differs")
     return g
 
 def committed_generation():

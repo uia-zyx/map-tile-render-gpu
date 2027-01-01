@@ -13,6 +13,7 @@ import os
 from pathlib import Path
 import re
 import resource
+import signal
 import shutil
 import stat
 import subprocess
@@ -39,6 +40,12 @@ DEM_MAX_CELLS = 16_777_216
 # Space for bounded float mosaic, color raster, masks and derived products.
 DEM_RENDER_RESERVE_BYTES = 512 * 1024**2
 VECTOR_MAX_BYTES = 8 * 1024**2
+# The legacy GeoJSON cap remains for old immutable generations and small
+# height/background vectors, never for a new region-wide contour network.
+CONTOUR_STORAGE = "postgis-fgb-v1"
+LEGACY_CONTOUR_STORAGE = "geojson"
+CONTOUR_FILE_MAX_BYTES = (1 << 63) - 1
+
 COPERNICUS_ROOT = "https://copernicus-dem-30m.s3.amazonaws.com/"
 COPERNICUS_GLO90_ROOT = "https://copernicus-dem-90m.s3.amazonaws.com/"
 COPERNICUS_LICENSE = "https://dataspace.copernicus.eu/explore-data/data-collections/copernicus-contributing-missions/collections-description/COP-DEM"
@@ -588,7 +595,7 @@ def _run_vector(args, limit=VECTOR_MAX_BYTES):
     subprocess.run([str(x) for x in args],check=True,timeout=300,preexec_fn=cap)
 
 
-def contours_from_dem(dem: Path, data: Path, interval: int):
+def _legacy_contours_from_dem(dem: Path, data: Path, interval: int):
     result=[]
     for stem,step in (("contours",interval),("index-contours",interval*5)):
         projected=data/(stem+"-metric.geojson")
@@ -603,6 +610,58 @@ def contours_from_dem(dem: Path, data: Path, interval: int):
         else:
             final.unlink()
     return dict(result)
+
+
+def contour_file_suffix(storage):
+    if storage == CONTOUR_STORAGE:return ".fgb"
+    if storage == LEGACY_CONTOUR_STORAGE:return ".geojson"
+    raise ValueError("Unknown managed contour storage format")
+
+
+def contours_from_dem(dem: Path, data: Path, interval: int, storage=CONTOUR_STORAGE,
+                      deadline=None, reserve=0):
+    """Complete original contour geometry (no simplification or thinning).
+    Stream the derived metric DEM directly into compact FlatGeobuf without
+    building its redundant in-memory spatial index. The generation's GiST
+    indexed PostGIS tables are the rendering source. Only available disk
+    space/reserve and the import deadline limit the new artifact size.
+    """
+    if storage == LEGACY_CONTOUR_STORAGE:
+        # Keep the byte-identical old recipe for missing artifact repair.
+        return _legacy_contours_from_dem(dem,data,interval)
+    contour_file_suffix(storage)
+    from osgeo import ogr
+    ogr.UseExceptions()
+    result={}
+    for stem,step in (("contours",interval),("index-contours",interval*5)):
+        final=data/(stem+".fgb")
+        if final.exists() or final.is_symlink():raise ValueError("Contour staging path already exists")
+        limit=min(CONTOUR_FILE_MAX_BYTES,require_store_space(data,1,reserve)-reserve)
+        def cap():resource.setrlimit(resource.RLIMIT_FSIZE,(limit,limit))
+        # Writing the final binary format directly avoids both the 16-MiB
+        # metric JSON intermediate and 8-MiB WGS84 JSON output.
+        try:
+            subprocess.run(["gdal_contour","-q","-i",str(step),"-a","ELEV","-f","FlatGeobuf",
+                            "-lco","SPATIAL_INDEX=NO",str(dem),str(final)],check=True,
+                            timeout=remaining(deadline),preexec_fn=cap)
+        except subprocess.CalledProcessError as exc:
+            if exc.returncode==-signal.SIGXFSZ:
+                raise ValueError("Complete contour output exceeded available host store space; free disk while retaining DEM cache") from exc
+            raise
+        regular(final,limit)
+        dataset=ogr.Open(str(final),0)
+        if dataset is None or dataset.GetLayerCount()!=1:
+            raise ValueError("Generated contour file could not be opened")
+        layer=dataset.GetLayer()
+        count=layer.GetFeatureCount()
+        layer=dataset=None
+        if count<0:raise ValueError("Generated contour feature count unavailable")
+        if count:
+            result[stem]=count
+            print(f"Generated complete {stem}: {count} lines, {final.stat().st_size} bytes (FlatGeobuf; PostGIS spatial index on import)",flush=True)
+        else:final.unlink()
+        remaining(deadline)
+    return result
 
 
 def sampled_heights(dem: Path, target: Path, bbox) -> int:
@@ -717,7 +776,7 @@ def native_dem_cog(paths, bbox, data, work, deadline=None, reserve=0):
             "grid_bbox":grid_bbox,"overview_count":levels, "allow_approximate_grounding":nominal>=10.,
             "source_sampling":"nearest; finer output cells do not imply extra measured detail", "overview_sampling":"average", "surface_kind":"dsm", "vertical_datum":"EGM2008"}
 
-def prepare_dem(bbox, data: Path, settings: dict, manual: Path | None = None, downloader=download_tile,deadline=None,cache_dir=None,reserve=0,size_probe=dem_tile_size,make_native=True) -> dict:
+def prepare_dem(bbox, data: Path, settings: dict, manual: Path | None = None, downloader=download_tile,deadline=None,cache_dir=None,reserve=0,size_probe=dem_tile_size,make_native=True,contour_storage=CONTOUR_STORAGE) -> dict:
     remaining(deadline)
     mode=settings["dem_mode"]
     if mode=="off":
@@ -825,7 +884,7 @@ def prepare_dem(bbox, data: Path, settings: dict, manual: Path | None = None, do
     warped=None
     del a,valid,inside
     subprocess.run(["gdaldem","color-relief",str(dem),str(HERE/"relief-colors.txt"),str(data/"relief.tif"),"-alpha","-q","-co","TILED=YES","-co","COMPRESS=DEFLATE"],check=True,timeout=300)
-    contour_counts=contours_from_dem(dem,data,settings["contour_interval_m"])
+    contour_counts=contours_from_dem(dem,data,settings["contour_interval_m"],contour_storage,deadline,reserve)
     height_count=sampled_heights(dem,data/"heights.geojson",bbox)
     native=native_dem_cog(mosaic_paths,bbox,data,work,deadline,reserve) if mode=="auto" and make_native else None
     remaining(deadline)
@@ -834,6 +893,7 @@ def prepare_dem(bbox, data: Path, settings: dict, manual: Path | None = None, do
             "value_range_m":value_range,"contour_interval_m":settings["contour_interval_m"],
             "contour_counts":contour_counts,"height_samples":height_count,
             "model":"Copernicus GLO30 public 2021 DSM" if mode=="auto" else "operator-supplied DEM"}
+    if contour_storage!=LEGACY_CONTOUR_STORAGE:result["contour_storage"]=contour_storage
     if native is not None:result["native_terrain"]=native
     if mixed_fallback:
         result["model"]=("Copernicus GLO-90 public 2021 DSM (GLO-30 unavailable; EGM2008)" if all(s.get("nominal_resolution_m")==90 for s in sources) else "Copernicus GLO-30 public 2021 DSM with GLO-90 public missing-cell fallback (EGM2008)")

@@ -54,10 +54,10 @@ ROOT_PATHS = (
     "config.catalog.example.json", "docker/entrypoint.sh", "docker/install-duckdb-spatial.sh", *DEMO_FILES,
 )
 IMPORT_PATHS = tuple("examples/" + name for name in (
-    ".dockerignore", "import/Dockerfile", "import/import.py", "import/regional_data.py",
+    ".dockerignore", "import/Dockerfile", "import/import.py", "import/regional_data.py", "import/contour_store.py",
     "import/resource-profile.sh", "import/osmium_thematic.py", "import/empty-query.sql", "import/config.json",
     "import/paper-background.geojson", "import/relief-colors.txt", "tests/test_regional_data.py",
-    "tests/test_import_auto.py", "tests/test_osmium_thematic.py",
+    "tests/test_import_auto.py", "tests/test_osmium_thematic.py", "tests/test_dem_capacity.py",
 ))
 REVIEWED_EXACT_SHADER = "src/engine/oblique_pbr.wgsl"
 REVIEWED_PBR_MAPS = {
