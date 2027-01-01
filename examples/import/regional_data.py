@@ -39,7 +39,8 @@ DEM_MAX_CELLS = 16_777_216
 DEM_RENDER_RESERVE_BYTES = 512 * 1024**2
 VECTOR_MAX_BYTES = 8 * 1024**2
 COPERNICUS_ROOT = "https://copernicus-dem-30m.s3.amazonaws.com/"
-COPERNICUS_LICENSE = "https://documentation.dataspace.copernicus.eu/APIs/SentinelHub/Data/DEM/resources/license/License-COPDEM-30.pdf"
+COPERNICUS_GLO90_ROOT = "https://copernicus-dem-90m.s3.amazonaws.com/"
+COPERNICUS_LICENSE = "https://dataspace.copernicus.eu/explore-data/data-collections/copernicus-contributing-missions/collections-description/COP-DEM"
 DEM_LICENCE_NOT_ACCEPTED = "Copernicus licence not accepted; set DEM_ACCEPT_COPERNICUS_LICENSE=1 to enable real automatic relief"
 COPERNICUS_NOTICE = (
     "produced using Copernicus WorldDEM-30 © DLR e.V. 2010-2014 and © Airbus Defence and Space GmbH "
@@ -47,6 +48,7 @@ COPERNICUS_NOTICE = (
     "The organisations in charge of the Copernicus programme by law or by delegation do not incur any "
     "liability for any use of the Copernicus WorldDEM-30."
 )
+COPERNICUS_GLO90_NOTICE = COPERNICUS_NOTICE.replace("WorldDEM-30", "WorldDEM-90")
 OSM_NOTICE = "© OpenStreetMap contributors (ODbL 1.0, https://www.openstreetmap.org/copyright)"
 HEX = re.compile(r"[0-9a-f]{64}\Z")
 GENERATION = re.compile(r"[a-f0-9]{16}\Z")
@@ -322,9 +324,24 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 
 
 def dem_tile_url(name):
-    if not re.fullmatch(r"Copernicus_DSM_COG_10_[NS]\d{2}_00_[EW]\d{3}_00_DEM", name):
+    if not re.fullmatch(r"Copernicus_DSM_COG_(?:10|30)_[NS]\d{2}_00_[EW]\d{3}_00_DEM", name):
         raise ValueError("Invalid fixed Copernicus tile key")
-    return f"{COPERNICUS_ROOT}{name}/{name}.tif"
+    root=COPERNICUS_GLO90_ROOT if name.startswith("Copernicus_DSM_COG_30_") else COPERNICUS_ROOT
+    return f"{root}{name}/{name}.tif"
+
+
+def glo90_key(primary):
+    dem_tile_url(primary)
+    if not primary.startswith("Copernicus_DSM_COG_10_"):raise ValueError("GLO-90 fallback requires a fixed GLO-30 key")
+    return primary.replace("_COG_10_","_COG_30_",1)
+
+
+class DEMObjectMissing(ValueError):
+    """The authorized fixed object returned an actual HTTP404 to HEAD."""
+
+
+def fallback_provenance(primary):
+    return {"fallback_for":primary,"fallback_http_status":404,"dataset":"Copernicus GLO-90 public DSM","nominal_resolution_m":90}
 
 
 def dem_tile_size(name, deadline=None):
@@ -337,6 +354,12 @@ def dem_tile_size(name, deadline=None):
             if not 0<length<=DEM_TILE_MAX_BYTES:
                 raise ValueError("DEM response Content-Length absent or exceeds per-object safety budget")
             return length
+    except urllib.error.HTTPError as exc:
+        # Only an actual missing fixed public object authorizes considering
+        # the same-family 90m product. Permission, redirects, network and
+        # service failures are not evidence that native coverage is absent.
+        if exc.code==404:raise DEMObjectMissing(f"Public DEM tile {name} returned HTTP404") from exc
+        raise ValueError(f"Public DEM tile {name} unavailable or invalid during size preflight; no partial DEM activated") from exc
     except (OSError,ValueError,urllib.error.URLError) as exc:
         raise ValueError(f"Public DEM tile {name} unavailable or invalid during size preflight; no partial DEM activated") from exc
 
@@ -393,7 +416,23 @@ def cached_dem_record(directory, name, lat, lon, deadline=None, validator=None):
     size=regular(target,DEM_TILE_MAX_BYTES)
     if record.get("bytes")!=size or record.get("sha256")!=sha256(target,deadline):
         raise ValueError(f"Cached DEM checksum mismatch for {name}; preserve and inspect cache")
-    (validator or _physical_dem)(target,DEM_TILE_MAX_BYTES,(lat,lon))
+    is_glo90=name.startswith("Copernicus_DSM_COG_30_")
+    if is_glo90:
+        primary=name.replace("_COG_30_","_COG_10_",1)
+        if any(record.get(k)!=v for k,v in fallback_provenance(primary).items()):
+            raise ValueError(f"Invalid cached GLO-90 fallback provenance for {name}; preserve and inspect cache")
+    if validator is not None:validator(target,DEM_TILE_MAX_BYTES,(lat,lon))
+    else:
+        ds=_physical_dem(target,DEM_TILE_MAX_BYTES,(lat,lon))
+        # AWS documented COG products have 3600 or 1200 latitude samples
+        # and latitude-dependent longitude spacing; do not label a mislabeled
+        # or unrelated TIFF as the authorized native product.
+        h=1200 if is_glo90 else 3600;latitude=abs(lat+0.5)
+        factor=1 if latitude<50 else 1.5 if latitude<60 else 2 if latitude<70 else 3 if latitude<80 else 5 if latitude<85 else 10
+        w=int(h/factor);gt=ds.GetGeoTransform()
+        if ds.RasterXSize!=w or ds.RasterYSize!=h or abs(gt[1]*w-1.)>1.e-6 or abs(-gt[5]*h-1.)>1.e-6:
+            raise ValueError(f"Copernicus native grid does not match product/latitude for {name}")
+        ds=None
     return target,record
 
 
@@ -403,22 +442,37 @@ def acquire_dem_tiles(bbox,cache,settings,deadline=None,reserve=0,
     Cache is outside generation folders in imports, so completed raw native
     tiles survive an interrupted job. Only complete validated entries publish.
     """
+    if settings.get("copernicus_license") is not True:raise ValueError(DEM_LICENCE_NOT_ACCEPTED)
     cache=_safe_cache_dir(cache)
     tiles=dem_tiles(bbox,settings.get("max_tiles",0))
-    records={};missing=[];needed=0;total=0
+    records={};missing=[];needed=0;total=0;fallbacks=0
     for lat,lon,name in tiles:
         remaining(deadline)
-        entry=cache/name
+        chosen=name;entry=cache/chosen
+        alternate=glo90_key(name)
+        # Preserve a previously verified fallback for deterministic offline
+        # resumes and artifact reconciliation; native and fallback tiles have
+        # different fixed keys and neither can overwrite the other.
+        if not (entry.exists() or entry.is_symlink()) and ((cache/alternate).exists() or (cache/alternate).is_symlink()):
+            chosen=alternate;entry=cache/chosen
         if entry.exists() or entry.is_symlink():
-            path,record=cached_dem_record(entry,name,lat,lon,deadline,validator)
+            path,record=cached_dem_record(entry,chosen,lat,lon,deadline,validator)
             records[name]=(path,record)
             total+=record["bytes"]
         else:
-            size=size_probe(name,deadline)
+            try:size=size_probe(chosen,deadline)
+            except DEMObjectMissing:
+                if chosen!=name:raise
+                chosen=alternate
+                try:size=size_probe(chosen,deadline)
+                except DEMObjectMissing as exc:
+                    raise ValueError(f"No public elevation for {name}: both GLO-30 and GLO-90 returned HTTP404; no partial DEM activated; use a licensed local DEM") from exc
+                print(f"Public GLO-30 {name} HTTP404; planned real GLO-90 {chosen} (nominal 90m, not 30m)",flush=True)
             if type(size) is not int or not 0<size<=DEM_TILE_MAX_BYTES:
-                raise ValueError(f"Invalid source size for {name}")
+                raise ValueError(f"Invalid source size for {chosen}")
             needed+=size;total+=size
-            missing.append((lat,lon,name,size))
+            missing.append((lat,lon,name,chosen,size))
+        fallbacks+=int(chosen!=name)
     budget=settings.get("download_max_bytes",0)
     if budget and total>budget:
         raise ValueError(f"DEM source plan requires {total} bytes; explicit DEM_DOWNLOAD_MAX_GIB budget {budget} bytes")
@@ -426,26 +480,27 @@ def acquire_dem_tiles(bbox,cache,settings,deadline=None,reserve=0,
     # derived DEM workspace; check again before each sequential transfer.
     workspace=reserve+DEM_RENDER_RESERVE_BYTES
     require_store_space(cache,needed,workspace)
-    print(f"DEM source preflight: {len(tiles)} native tiles, {len(missing)} missing, "
+    print(f"DEM source preflight: {len(tiles)} geographic cells ({len(tiles)-fallbacks} GLO-30, {fallbacks} GLO-90), {len(missing)} missing, "
           f"{total} bytes total, {needed} bytes to download; {workspace} bytes reserved",flush=True)
-    for lat,lon,name,size in missing:
+    for lat,lon,name,chosen,size in missing:
         remaining(deadline)
         require_store_space(cache,needed,workspace)
         with tempfile.TemporaryDirectory(prefix=".download-",dir=cache) as temp:
-            stage=Path(temp)/name
+            stage=Path(temp)/chosen
             stage.mkdir()
             path=stage/"source.tif"
-            record=(downloader(name,path,size,deadline=deadline) if downloader is download_tile
-                    else downloader(name,path,size))
+            record=(downloader(chosen,path,size,deadline=deadline) if downloader is download_tile
+                    else downloader(chosen,path,size))
             if record.get("bytes")!=size or regular(path,DEM_TILE_MAX_BYTES)!=size:
-                raise ValueError(f"DEM source size changed since preflight for {name}; retry safely")
+                raise ValueError(f"DEM source size changed since preflight for {chosen}; retry safely")
+            if chosen!=name:record={**record,**fallback_provenance(name)}
             write_json(stage/"source.json",record)
-            cached_dem_record(stage,name,lat,lon,deadline,validator)
+            cached_dem_record(stage,chosen,lat,lon,deadline,validator)
             # Atomic directory publish on the same filesystem. Never overwrite
             # an approved usable tile or nonempty prior cache entry.
-            entry=cache/name
+            entry=cache/chosen
             if entry.exists() or entry.is_symlink():
-                raise ValueError(f"DEM cache entry appeared during download: {name}; retry safely")
+                raise ValueError(f"DEM cache entry appeared during download: {chosen}; retry safely")
             stage.rename(entry)
             records[name]=(entry/"source.tif",record)
         needed-=size
@@ -664,8 +719,15 @@ def prepare_dem(bbox, data: Path, settings: dict, manual: Path | None = None, do
     else:
         raise ValueError("DEM_MODE must be auto, manual or off")
     vrt=work/"mosaic.vrt"
+    mixed_fallback=mode=="auto" and any(s.get("nominal_resolution_m")==90 for s in sources)
+    # GDAL VRT uses later source priority at overlaps. Put fallback first so
+    # the original GLO30 always wins when both real grids cover a border.
+    mosaic_paths=([p for p,s in zip(paths,sources) if s.get("nominal_resolution_m")==90]+[p for p,s in zip(paths,sources) if s.get("nominal_resolution_m")!=90]) if mixed_fallback else paths
     if mode=="auto":
-        ds=gdal.BuildVRT(str(vrt),paths)
+        # Preserve the old all-GLO30 derived recipe byte-for-byte. In a mixed
+        # mosaic avoid resampling the fine source down to an averaged grid
+        # before the independently bounded metric rendering warp.
+        ds=gdal.BuildVRT(str(vrt),mosaic_paths,resolution="highest",resampleAlg="nearest") if mixed_fallback else gdal.BuildVRT(str(vrt),paths)
         if ds is None:raise ValueError("Could not build real elevation mosaic")
         ds=None;input_path=str(vrt)
     else:
@@ -673,6 +735,11 @@ def prepare_dem(bbox, data: Path, settings: dict, manual: Path | None = None, do
     remaining(deadline)
     epsg=utm_epsg(bbox);bounds=_projected_bounds(bbox,epsg)
     resolution=settings["resolution_m"]
+    # A purely GLO90 region has no 30m source samples to preserve. Only a
+    # mixed region needs a fine derived grid for its available GLO30 data.
+    if mixed_fallback and all(s.get("nominal_resolution_m")==90 for s in sources):
+        resolution=max(resolution,90)
+        if resolution>settings["resolution_m"]:print(f"GLO-90-only source: derived DEM resolution {resolution}m, not synthetic 30m detail",flush=True)
     # Preserve the manual file's approximate native resolution (never
     # advertise upsampled DEM pixels as extra measured detail).
     if mode=="manual":
@@ -737,8 +804,7 @@ def prepare_dem(bbox, data: Path, settings: dict, manual: Path | None = None, do
     subprocess.run(["gdaldem","color-relief",str(dem),str(HERE/"relief-colors.txt"),str(data/"relief.tif"),"-alpha","-q","-co","TILED=YES","-co","COMPRESS=DEFLATE"],check=True,timeout=300)
     contour_counts=contours_from_dem(dem,data,settings["contour_interval_m"])
     height_count=sampled_heights(dem,data/"heights.geojson",bbox)
-    native=native_dem_cog(paths,bbox,data,work,deadline,reserve) if mode=="auto" and make_native else None
-    shutil.rmtree(work)
+    native=native_dem_cog(mosaic_paths,bbox,data,work,deadline,reserve) if mode=="auto" and make_native else None
     remaining(deadline)
     result={"mode":mode,"sources":sources,"target_epsg":epsg,"resolution_m":resolution,
             "requested_resolution_m":settings["resolution_m"],"coverage_fraction":coverage,
@@ -746,4 +812,13 @@ def prepare_dem(bbox, data: Path, settings: dict, manual: Path | None = None, do
             "contour_counts":contour_counts,"height_samples":height_count,
             "model":"Copernicus GLO30 public 2021 DSM" if mode=="auto" else "operator-supplied DEM"}
     if native is not None:result["native_terrain"]=native
+    if mixed_fallback:
+        result["model"]=("Copernicus GLO-90 public 2021 DSM (GLO-30 unavailable; EGM2008)" if all(s.get("nominal_resolution_m")==90 for s in sources) else "Copernicus GLO-30 public 2021 DSM with GLO-90 public missing-cell fallback (EGM2008)")
+        result["source_resolution_summary"]={"glo30_tiles":sum(s.get("nominal_resolution_m")!=90 for s in sources),"glo90_tiles":sum(s.get("nominal_resolution_m")==90 for s in sources),"nominal_resolution_m":[30,90],"source_tiles":[]}
+        if result["source_resolution_summary"]["glo30_tiles"]==0:result["source_resolution_summary"]["nominal_resolution_m"]=[90]
+        for path,source in zip(paths,sources):
+            tile=_physical_dem(Path(path),DEM_TILE_MAX_BYTES);gt=tile.GetGeoTransform()
+            result["source_resolution_summary"]["source_tiles"].append({"url":source["url"],"sha256":source["sha256"],"nominal_resolution_m":source.get("nominal_resolution_m",30),"source_spacing_degrees":[gt[1],-gt[5]]});tile=None
+    shutil.rmtree(work)
+    remaining(deadline)
     return result

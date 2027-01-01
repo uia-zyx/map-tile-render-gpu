@@ -104,13 +104,19 @@ def configure_generation(g, folder, bbox, terrain, available=None):
         if layer["id"]=="index-contours":layer["title"]+=f" · {terrain['contour_interval_m']*5} м"
         layers.append(layer)
     draft["layers"]=layers
-    if terrain["mode"]=="auto":draft["attribution"]+="; "+COPERNICUS_NOTICE
+    if terrain["mode"]=="auto":
+        coverage=terrain.get("source_resolution_summary",{})
+        count90=coverage.get("glo90_tiles",0)
+        if not count90 or coverage.get("glo30_tiles",0):draft["attribution"]+="; "+COPERNICUS_NOTICE
+        if count90:draft["attribution"]+="; "+COPERNICUS_GLO90_NOTICE
     elif terrain["mode"]=="manual":draft["attribution"]+="; "+terrain["sources"][0]["attribution"]
     elif terrain.get("requested_mode")=="auto":draft["attribution"]+="; Рельеф отключен автоматически (ограничения области или согласия; см. manifest.json и лог импорта)"
     write_json(folder/"style"/"config.json",draft)
     if terrain.get("native_terrain") is not None:
         if terrain["mode"]!="auto" or terrain["native_terrain"].get("path")!="raster/dem-native.tif":raise RuntimeError("Invalid managed native DEM provenance")
-        registry=[{"id":"regional-dem","title":"Copernicus GLO-30 · исходная DSM", "path":"raster/dem-native.tif","target_epsg":terrain["target_epsg"],"units":"metres","surface_kind":"dsm","allow_approximate_grounding":terrain["native_terrain"].get("allow_approximate_grounding") is True,"vertical_datum":"EGM2008"}]
+        coverage=terrain.get("source_resolution_summary",{})
+        native_title=("Copernicus GLO-30/GLO-90 · исходная DSM (90 м в пропусках)" if coverage.get("glo30_tiles",0) else "Copernicus GLO-90 · исходная DSM (90 м)") if coverage.get("glo90_tiles",0) else "Copernicus GLO-30 · исходная DSM"
+        registry=[{"id":"regional-dem","title":native_title, "path":"raster/dem-native.tif","target_epsg":terrain["target_epsg"],"units":"metres","surface_kind":"dsm","allow_approximate_grounding":terrain["native_terrain"].get("allow_approximate_grounding") is True,"vertical_datum":"EGM2008"}]
     else:
         registry=[{"id":"regional-dem","title":"Рельеф региона","path":"raster/dem.tif","target_epsg":terrain["target_epsg"]}] if terrain["mode"]!="off" else []
     write_json(folder/"dem-registry.json",registry)

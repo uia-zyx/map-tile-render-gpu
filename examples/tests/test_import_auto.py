@@ -101,6 +101,36 @@ class Auto(unittest.TestCase):
         self.assertEqual(band.GetUnitType(),"m");ov=band.GetOverview(0);self.assertLessEqual(ov.XSize*ov.YSize,1_000_000)
         self.assertTrue(np.all(ov.ReadAsArray(60,60,2,2)==222.))
 
+    def test_mixed_glo30_glo90_generation_retains_resolution_and_real_values(self):
+        from osgeo import gdal,osr
+        from regional_data import prepare_dem,DEMObjectMissing,dem_tile_url,sha256
+        gdal.UseExceptions();srs=osr.SpatialReference();srs.ImportFromEPSG(4326)
+        source=self.root/"mixed-inputs";source.mkdir();out=self.root/"mixed-output";out.mkdir()
+        p30="Copernicus_DSM_COG_10_N40_00_E044_00_DEM";p90="Copernicus_DSM_COG_30_N40_00_E043_00_DEM"
+        unavailable=p90.replace("_COG_30_","_COG_10_")
+        for name,n,west,value in ((p30,3600,44.,222.),(p90,1200,43.,111.)):
+            ds=gdal.GetDriverByName("GTiff").Create(str(source/(name+".tif")),n,n,1,gdal.GDT_Float32,options=["TILED=YES","COMPRESS=DEFLATE"])
+            step=1/n;ds.SetProjection(srs.ExportToWkt());ds.SetGeoTransform((west-step/2,step,0.,41.+step/2,0.,-step));band=ds.GetRasterBand(1);band.SetNoDataValue(-32767);band.SetUnitType("m");band.Fill(value);band=None;ds=None
+        heads=[];gets=[]
+        def size(name,deadline):
+            heads.append(name)
+            if name==unavailable:raise DEMObjectMissing("fixture HTTP404")
+            return (source/(name+".tif")).stat().st_size
+        def download(name,target,budget):
+            self.assertEqual(len(heads),3);gets.append(name)
+            import shutil
+            shutil.copyfile(source/(name+".tif"),target)
+            return {"url":dem_tile_url(name),"bytes":target.stat().st_size,"sha256":sha256(target),"checksum_basis":"synthetic fixture only"}
+        opts={"dem_mode":"auto","copernicus_license":True,"max_tiles":0,"download_max_bytes":0,"resolution_m":30,"contour_interval_m":20}
+        terrain=prepare_dem([43.95,40.1,44.05,40.2],out,opts,downloader=download,size_probe=size)
+        self.assertEqual(gets,[p90,p30]);self.assertEqual(terrain["source_resolution_summary"]["nominal_resolution_m"],[30,90])
+        self.assertEqual(terrain["source_resolution_summary"]["glo90_tiles"],1);self.assertEqual(terrain["source_resolution_summary"]["glo30_tiles"],1)
+        self.assertEqual(terrain["resolution_m"],30);self.assertEqual(terrain["native_terrain"]["grid_spacing_degrees"],[1/3600,1/3600])
+        ds=gdal.Open(str(out/"dem-native.tif"));gt=ds.GetGeoTransform();band=ds.GetRasterBand(1)
+        for lon,value in ((43.97,111.),(44.03,222.)):
+            x=int((lon-gt[0])/gt[1]);y=int((40.15-gt[3])/gt[5]);self.assertEqual(float(band.ReadAsArray(x,y,1,1)[0,0]),value)
+        ds=None
+
     def test_native_registry_ledger_and_exact_missing_artifact_repair(self):
         terrain={"mode":"auto","bbox":self.bbox,"target_epsg":32632,"resolution_m":120,"requested_resolution_m":30,
                  "contour_interval_m":20,"contour_counts":{},"height_samples":1,"sources":[],

@@ -8,7 +8,8 @@ import hashlib
 
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/"import"))
 from regional_data import (dem_tiles,plan_terrain,acquire_dem_tiles,dem_tile_url,
-                           retry_previous_tile_cap,retry_previous_dem_licence,DEM_LICENCE_NOT_ACCEPTED,DEM_RENDER_RESERVE_BYTES)
+                           retry_previous_tile_cap,retry_previous_dem_licence,DEM_LICENCE_NOT_ACCEPTED,DEM_RENDER_RESERVE_BYTES,
+                           DEMObjectMissing,dem_tile_size,glo90_key,fallback_provenance)
 
 BBOX=[40.67,41.01,50.8,47.8] # 11 longitude degrees x 7 latitude degrees
 SETTINGS={"dem_mode":"auto","copernicus_license":True,"max_tiles":0,"download_max_bytes":0}
@@ -72,6 +73,52 @@ class Capacity(unittest.TestCase):
         self.assertFalse(retry_previous_dem_licence({**skipped,"reason":"explicitly disabled by operator"},BBOX,SETTINGS))
         self.assertFalse(retry_previous_dem_licence({**skipped,"mode":"auto"},BBOX,SETTINGS))
         self.assertEqual(plan_terrain(BBOX,{**SETTINGS,"copernicus_license":False})[1],DEM_LICENCE_NOT_ACCEPTED)
+
+    def test_only_confirmed_missing_primary_falls_back_and_reuses_native_cache(self):
+        primary=dem_tiles(BBOX)[0][2];fallback=glo90_key(primary)
+        def probe(name,deadline):
+            if name==primary:self.heads.append(name);raise DEMObjectMissing("fixture HTTP404")
+            return self.probe(name,deadline)
+        def download(name,target,budget):
+            # All 77 primary and one alternate HEAD plans precede any GET.
+            self.assertEqual(len(self.heads),78)
+            return self.download(name,target,budget)
+        result=self.acquire(probe=probe,download=download)
+        self.assertEqual(len(result),77);self.assertEqual(len(self.downloads),77)
+        self.assertIn(fallback,self.downloads);self.assertNotIn(primary,self.downloads)
+        path,record=result[0];self.assertEqual(path.parent.name,fallback)
+        self.assertEqual(record["url"],dem_tile_url(fallback))
+        self.assertEqual({k:record[k] for k in fallback_provenance(primary)},fallback_provenance(primary))
+        self.heads.clear();self.downloads.clear()
+        self.assertEqual(self.acquire(),result);self.assertFalse(self.heads);self.assertFalse(self.downloads)
+        ledger=path.parent/"source.json";bad={**record,"nominal_resolution_m":30};ledger.write_text(__import__('json').dumps(bad))
+        with self.assertRaisesRegex(ValueError,"fallback provenance"):self.acquire()
+        self.assertEqual(path.read_bytes(),fallback.encode())
+
+    def test_absence_from_both_public_products_aborts_all_gets(self):
+        primary=dem_tiles(BBOX)[6][2];fallback=glo90_key(primary)
+        def probe(name,deadline):
+            self.heads.append(name)
+            if name in (primary,fallback):raise DEMObjectMissing("fixture HTTP404")
+            return len(name.encode())
+        with self.assertRaisesRegex(ValueError,"both GLO-30 and GLO-90.*no partial"):self.acquire(probe=probe)
+        self.assertIn(fallback,self.heads);self.assertFalse(self.downloads)
+        self.assertEqual(list((self.path/"cache").iterdir()),[])
+
+    def test_http_status_not_network_or_access_error_controls_fallback(self):
+        import urllib.error
+        name=dem_tiles(BBOX)[0][2]
+        for code in (404,403,429,500,302):
+            with patch("regional_data.urllib.request.build_opener") as opener:
+                opener.return_value.open.side_effect=urllib.error.HTTPError(dem_tile_url(name),code,"fixture",None,None)
+                with self.assertRaises(DEMObjectMissing if code==404 else ValueError) as error:dem_tile_size(name)
+                self.assertEqual(isinstance(error.exception,DEMObjectMissing),code==404)
+        with patch("regional_data.urllib.request.build_opener") as opener:
+            opener.return_value.open.side_effect=TimeoutError("fixture")
+            with self.assertRaises(ValueError) as error:dem_tile_size(name)
+            self.assertNotIsInstance(error.exception,DEMObjectMissing)
+        with self.assertRaisesRegex(ValueError,"licence"):self.acquire({**SETTINGS,"copernicus_license":False})
+        self.assertFalse(self.heads);self.assertFalse(self.downloads)
 
     def test_actual_size_and_disk_preflight_no_partial(self):
         self.free=DEM_RENDER_RESERVE_BYTES+1
