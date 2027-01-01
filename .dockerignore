@@ -20,6 +20,11 @@ store
 examples/*
 !examples/presets/
 !examples/presets/**
+!examples/scene3d/
+examples/scene3d/*
+!examples/scene3d/scene_presets.json
+!examples/scene3d/scene_styles.json
+!examples/scene3d/style.json
 !examples/tests/
 examples/tests/*
 !examples/tests/geometry_preparation_profile.rs

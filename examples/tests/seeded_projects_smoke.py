@@ -13,6 +13,8 @@ ids = {
     "example-european-topo",
 }
 
+scene_ids={"scene-natural","scene-aerial","scene-cartographic","scene-night","scene-terrain"}
+
 def request(path, payload=None):
     raw = None if payload is None else json.dumps(payload).encode()
     req = urllib.request.Request(
@@ -43,19 +45,30 @@ if mode=="retained":actual_ids.discard("ci-tegola-configured")
 if mode!="empty":
     assert projects.get("default_project")=="example-tegola-base",projects
     actual_ids.remove("example-tegola-base")
-assert actual_ids == (set() if mode == "empty" else ids), projects
+assert actual_ids == (set() if mode == "empty" else ids | scene_ids), projects
 if mode == "empty":
     print("Explicit opt-out kept a fresh project store empty")
     raise SystemExit(0)
 
 drafts = {}
-for project_id in sorted(ids):
+for project_id in sorted(ids | scene_ids):
     prefix = "/api/projects/" + project_id
     drafts[project_id] = active(project_id)
     assert drafts[project_id]["sources"] and drafts[project_id]["nodes"]
     assert request(prefix + "/healthz")["status"] == "ok"
     assert request(prefix + "/layers"), project_id
-assert len({d["title"] for d in drafts.values()}) == 4
+assert len({d["title"] for d in drafts.values()}) == 9
+for key in scene_ids:
+    scene = drafts[key]
+    assert scene["direct_sql"] is True
+    assert {s["layer_id"] for s in scene["sources"]} == {s["layer_id"] for s in drafts["example-russian-topo"]["sources"]}
+    buildings=layer(scene["nodes"],"buildings")["style"]["scene3d"]
+    assert buildings["role"]=="building" and buildings["color"]!=[0,0,0]
+    assert buildings["fixed_height_m"] is None
+    assert layer(scene["nodes"],"forest")["style"]["scene3d"]["assets"]["asset"]=="forest_mix"
+presets=request("/scene3d/gallery/presets.json")
+assert all(not x["requires_imagery"] or not x["available"] for x in presets["items"])
+assert {10,70,1000} <= {p["params"].get("gsd_cm") for p in presets["items"] if p["available"]}
 
 path = Path(evidence)
 if mode == "edit":
@@ -74,10 +87,10 @@ if mode == "edit":
     # representation. The expected user edit is 0.63, not a decimal bitstring.
     assert math.isclose(stored_layer["opacity"], 0.63, abs_tol=1e-6, rel_tol=0), stored_layer
     drafts[project_id] = actual
-    for other in ids - {project_id}:
+    for other in (ids | scene_ids) - {project_id}:
         assert active(other) == drafts[other], other
     path.write_text(json.dumps(drafts))
-    print("Default seed exposed four separate rich projects and one verified Tegola project; edit in one did not change others")
+    print("Default seed exposed four cartographic projects, five synthetic scene projects and one verified Tegola project; edit in one did not change others")
 elif mode == "retained":
     assert drafts == json.loads(path.read_text()), "Project settings changed during a server restart"
     print("All saved project settings were retained")

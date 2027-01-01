@@ -25,6 +25,7 @@ COPY sdk/examples/render_vector.rs sdk/examples/render_vector.rs
 RUN cargo fetch --locked
 COPY src src
 COPY examples/presets examples/presets
+COPY examples/scene3d/scene_presets.json examples/scene3d/scene_styles.json examples/scene3d/style.json examples/scene3d/
 COPY examples/tests/geometry_preparation_profile.rs examples/tests/geometry_preparation_profile.rs
 # Only these checked-in HTML files are embedded by Rust. Vite compiles the
 # independent Studio source above; UI-only edits no longer rebuild native Rust.

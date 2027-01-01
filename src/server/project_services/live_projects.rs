@@ -1446,6 +1446,19 @@ pub(super) async fn seed_example_presets(store: ProjectStore, base: Shared) -> R
             Err(ApiErrorData(_, message, _)) => bail!("cannot provision example project {key}: {message}"),
         }
     }
+    // Existing scene examples share the committed regional aliases and do
+    // not modify any existing project, even a project with a stock title.
+    match builtin::regional_scene_drafts(&service.base) {
+        Ok(drafts)=>for (key,draft) in drafts {
+            if service.store.read_active(&key)?.is_some(){continue;}
+            match service.activate(&key,draft,true,None).await {
+                Ok(_)=>tracing::info!(target:"map_tile_render_gpu::live_projects",project=%key,"regional synthetic scene provisioned"),
+                Err(ApiErrorData(StatusCode::CONFLICT,_,_))=>{},
+                Err(_)=>tracing::warn!(target:"map_tile_render_gpu::live_projects",project=%key,"regional synthetic scene not provisioned; existing projects retained"),
+            }
+        },
+        Err(_)=>tracing::warn!(target:"map_tile_render_gpu::live_projects","regional synthetic scene materials unavailable; ordinary map projects retained"),
+    }
     Ok(())
 }
 

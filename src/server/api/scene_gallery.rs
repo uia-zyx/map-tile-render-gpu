@@ -47,6 +47,21 @@ fn presets_valid(data:&serde_json::Value)->bool{
   params.len()<=40&&params.values().all(|p|p.is_boolean()||p.is_number()||p.as_str().is_some_and(|s|s.len()<=128))
  })
 }
+// The camera recipes are source-independent and packaged from the existing
+// canonical example. Only a genuinely configured gallery may advertise a
+// real imagery binding; bundled recipes never claim a raster is imagery.
+fn bundled_presets()->ApiResult<serde_json::Value>{
+ let mut data:serde_json::Value=serde_json::from_str(include_str!("../../../examples/scene3d/scene_presets.json")).map_err(|_|missing())?;
+ let items=data["items"].as_array_mut().ok_or_else(missing)?;
+ for item in items{
+  let needs=item["requires_imagery"].as_bool().ok_or_else(missing)?;
+  item["available"]=(!needs).into();
+  if needs{item["params"]["imagery"]="none".into();}
+ }
+ if !presets_valid(&data){return Err(missing())}
+ data["synthetic"]=true.into();
+ Ok(data)
+}
 async fn gallery_root()->ApiResult<PathBuf>{
  if request_guard::public_viewer_enabled(){return Err(missing())}
  let root=std::env::var_os("MAP_SCENE_GALLERY_DIR").ok_or_else(missing)?;
@@ -60,10 +75,15 @@ async fn root_and_catalog()->ApiResult<(PathBuf,serde_json::Value)>{
 }
 pub(super) async fn serve(AxPath(name):AxPath<String>)->ApiResult<Response>{
  if name=="presets.json"{
-  let root=gallery_root().await?;
-  let bytes=bounded(&root,"presets.json",MAX_PRESETS).await?;
-  let data:serde_json::Value=serde_json::from_slice(&bytes).map_err(|_|missing())?;
-  if !presets_valid(&data){return Err(missing())}
+  if request_guard::public_viewer_enabled(){return Err(missing())}
+  let local=async{
+   let root=gallery_root().await?;
+   let bytes=bounded(&root,"presets.json",MAX_PRESETS).await?;
+   let data:serde_json::Value=serde_json::from_slice(&bytes).map_err(|_|missing())?;
+   if !presets_valid(&data){return Err(missing())}
+   Ok::<_,ApiError>(data)
+  }.await;
+  let data=match local{Ok(data)=>data,Err(_)=>bundled_presets()?};
   return Ok(([(header::CACHE_CONTROL,"no-store")],Json(data)).into_response())
  }
  let (root,data)=root_and_catalog().await?;
@@ -85,6 +105,13 @@ pub(super) async fn serve(AxPath(name):AxPath<String>)->ApiResult<Response>{
  #[test]fn presets_only_allow_bounded_typed_manifest(){
   let mut v=serde_json::json!({"version":1,"items":[{"id":"dawn","title":"Dawn","title_ru":"Рассвет","description":"Example","description_ru":"Пример","project_style":"example-natural","mode":"both","requires_imagery":false,"experimental":false,"available":true,"params":{"lighting":"dawn","tilt":45}}]});
   assert!(presets_valid(&v));v["items"][0]["params"]["lighting"]=serde_json::json!({"nested":true});assert!(!presets_valid(&v));v["items"][0]["params"]["lighting"]="dawn".into();v["items"][0]["id"]="../secret".into();assert!(!presets_valid(&v));
+ }
+ #[test]fn ordinary_server_has_camera_recipes_but_not_fake_imagery(){
+  let data=bundled_presets().unwrap();assert!(presets_valid(&data));
+  let rows=data["items"].as_array().unwrap();assert!(rows.len()>40);
+  assert!(rows.iter().any(|r|r["params"]["gsd_cm"]==10&&r["available"]==true));
+  assert!(rows.iter().any(|r|r["params"]["gsd_cm"]==1000&&r["available"]==true));
+  assert!(rows.iter().all(|r|r["requires_imagery"]!=true||r["available"]==false&&r["params"]["imagery"]=="none"));
  }
  #[tokio::test]async fn bounded_refuses_symlink_escape(){
   let dir=tempfile::tempdir().unwrap();let outside=tempfile::NamedTempFile::new().unwrap();

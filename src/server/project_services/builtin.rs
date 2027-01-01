@@ -16,6 +16,10 @@ mod heritage_style;
 mod historical_catalog;
 #[path = "builtin_global_topo.rs"]
 mod global_topo;
+#[path = "builtin_regional_scene.rs"]
+mod regional_scene;
+
+pub(super) fn regional_scene_drafts(base:&Shared)->Result<Vec<(String,ProjectDraft)>>{regional_scene::drafts(base)}
 
 #[derive(Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "kebab-case")]
