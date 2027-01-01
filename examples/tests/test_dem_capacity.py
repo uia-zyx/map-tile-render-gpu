@@ -8,7 +8,7 @@ import hashlib
 
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/"import"))
 from regional_data import (dem_tiles,plan_terrain,acquire_dem_tiles,dem_tile_url,
-                           retry_previous_tile_cap,DEM_RENDER_RESERVE_BYTES)
+                           retry_previous_tile_cap,retry_previous_dem_licence,DEM_LICENCE_NOT_ACCEPTED,DEM_RENDER_RESERVE_BYTES)
 
 BBOX=[40.67,41.01,50.8,47.8] # 11 longitude degrees x 7 latitude degrees
 SETTINGS={"dem_mode":"auto","copernicus_license":True,"max_tiles":0,"download_max_bytes":0}
@@ -59,6 +59,19 @@ class Capacity(unittest.TestCase):
         self.assertIn("77",reason)
         self.assertTrue(retry_previous_tile_cap({"mode":"off","reason":"DEM coverage needs 77 1° tiles; cap 16"},BBOX,SETTINGS))
         self.assertFalse(retry_previous_tile_cap({"mode":"off","reason":"DEM coverage needs 77 1° tiles; cap 16"},BBOX,{**SETTINGS,"dem_mode":"off"}))
+
+    def test_explicit_licence_recovery_only_for_recorded_automatic_skip(self):
+        skipped={"mode":"off","requested_mode":"auto","reason":DEM_LICENCE_NOT_ACCEPTED}
+        self.assertTrue(retry_previous_dem_licence(skipped,BBOX,SETTINGS))
+        self.assertFalse(retry_previous_dem_licence(skipped,BBOX,{**SETTINGS,"copernicus_license":False}))
+        self.assertFalse(retry_previous_dem_licence(skipped,BBOX,{**SETTINGS,"copernicus_license":"1"}))
+        self.assertFalse(retry_previous_dem_licence(skipped,BBOX,{**SETTINGS,"dem_mode":"off"}))
+        self.assertFalse(retry_previous_dem_licence(skipped,BBOX,{**SETTINGS,"max_tiles":16}))
+        self.assertFalse(retry_previous_dem_licence(skipped,[0,0,13,1],SETTINGS))
+        self.assertFalse(retry_previous_dem_licence({**skipped,"requested_mode":"off"},BBOX,SETTINGS))
+        self.assertFalse(retry_previous_dem_licence({**skipped,"reason":"explicitly disabled by operator"},BBOX,SETTINGS))
+        self.assertFalse(retry_previous_dem_licence({**skipped,"mode":"auto"},BBOX,SETTINGS))
+        self.assertEqual(plan_terrain(BBOX,{**SETTINGS,"copernicus_license":False})[1],DEM_LICENCE_NOT_ACCEPTED)
 
     def test_actual_size_and_disk_preflight_no_partial(self):
         self.free=DEM_RENDER_RESERVE_BYTES+1

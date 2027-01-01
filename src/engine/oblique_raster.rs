@@ -90,6 +90,13 @@ impl Mesh {
     pub fn triangle_limit(&self)->usize{
         self.raster_capacity_bytes.map_or(MAX_TRIANGLES,|b|b/TRIANGLE_STORAGE_BYTES)
     }
+    /// The expanded CPU storage contract does not cover GPU vertex copies,
+    /// BVH nodes, or GLB expansion. Reject oversize input before allocating
+    /// downstream representations even when an SDK caller constructs it.
+    pub(super) fn validate_standard_triangle_budget(&self)->Result<(),Error>{
+        if self.triangles.len()>MAX_TRIANGLES{return Err(Error("3D triangle budget exceeded for this renderer; reduce requested scene"));}
+        Ok(())
+    }
     pub fn reserved_triangle_bytes(&self)->usize{
         self.triangles.capacity()*std::mem::size_of::<Triangle>()
             + (self.draped.capacity()+self.roofs.capacity()+self.canopy.capacity())*std::mem::size_of::<bool>()
@@ -515,6 +522,20 @@ mod tests {
    assert_eq!(expanded.material_surfaces.len(),limit);
    assert_eq!(expanded.foliage.len(),limit);assert_eq!(expanded.canopy.len(),limit);
    assert!(expanded.add(t).unwrap_err().to_string().contains("triangle budget exceeded"));
+   assert!(expanded.validate_standard_triangle_budget().is_err());
+   let rect=TileRect::new(19,1<<18,(1<<18)-1,1).unwrap();
+   let camera=Camera::new(0,0).unwrap();
+   let bounds=[0.,0.,100.,100.];
+   // Public SDK calls must reject the expanded mesh instead of allocating
+   // downstream buffers that were never included in the CPU byte budget.
+   assert!(super::super::live_scene::export(&expanded,bounds,"tile.glb").err().unwrap().to_string().contains("triangle budget exceeded"));
+   assert!(super::super::oblique_raytrace::render(&expanded,rect,camera,[0;3],Lighting::Day,1).err().unwrap().0.contains("triangle budget exceeded"));
+   let mut rgba=vec![0;rect.size()*rect.size()*4];
+   assert!(super::super::oblique_raytrace::apply_street_lighting(&expanded,rect,camera,Lighting::Night,&mut rgba).unwrap_err().0.contains("triangle budget exceeded"));
+   assert!(super::super::oblique_raytrace::apply_street_fog(&expanded,rect,camera,Lighting::Night,super::super::oblique_weather::WeatherOptions{weather:2,..Default::default()},&mut rgba).unwrap_err().0.contains("triangle budget exceeded"));
+   expanded.truncate(MAX_TRIANGLES);
+   assert!(expanded.validate_standard_triangle_budget().is_ok());
+
  }
  fn test_mesh()->Mesh{let mut m=Mesh::default();let ring=vec![[-120.,-60.],[120.,-60.],[120.,60.],[-120.,60.]];let roof=[ring[0],ring[1],ring[2],ring[0],ring[2],ring[3]];m.prism(&roof,&[ring],95.,[198,150,106],5).unwrap();m.road(&[[-170.,-110.],[180.,-110.]],16.,[92,93,91],3).unwrap();m}
  #[test]fn real_leaf_alpha_holes_do_not_write_depth_or_color(){

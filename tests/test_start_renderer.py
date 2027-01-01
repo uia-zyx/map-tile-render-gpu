@@ -47,6 +47,22 @@ class FakeDocker:
 
 
 class LauncherTests(unittest.TestCase):
+    def test_importer_docker_copy_sources_are_in_reviewed_context(self):
+        # The examples context is deny-by-default; every literal COPY input
+        # must be an existing path and individually allowed. This prevents a
+        # new test/source path from working on host but breaking BuildKit.
+        examples = Path(__file__).resolve().parents[1] / "examples"
+        ignore = (examples / ".dockerignore").read_text().splitlines()
+        allowed = {line[1:] for line in ignore if line.startswith("!")}
+        for dockerfile in (examples / "import/Dockerfile", examples / "import/storage/Dockerfile"):
+            for line in dockerfile.read_text().splitlines():
+                if not line.startswith("COPY "):
+                    continue
+                for source in line.split()[1:-1]:
+                    with self.subTest(dockerfile=str(dockerfile), source=source):
+                        self.assertTrue((examples / source).is_file(), source)
+                        self.assertIn(source, allowed, source)
+
     def test_https_resolved_origin_and_no_plain_renderer_ports(self):
         services={name:{"environment":{"MAP_TILEJSON_ORIGIN":"https://localhost:8443"}} for name in start.RENDERERS}
         services["https"]={"environment":{"MAP_HTTPS_HOST":"localhost"},"ports":[{"target":443,"published":"8443"}]}

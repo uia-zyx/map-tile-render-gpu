@@ -29,12 +29,18 @@ DEFAULT_JOB_SECS = 10800
 MAX_JOB_SECS = 604800
 DEM_TILE_MAX_BYTES = 128 * 1024**2
 DEM_TOTAL_MAX_BYTES = 2 * 1024**3
+# Existing native local-window renderer authorization; derived 2D DEM stays bounded separately.
+DEM_NATIVE_MAX_BYTES = 8 * GIB
+DEM_NATIVE_MAX_DIMENSION = 262_144
+DEM_NATIVE_MAX_CELLS = 16_000_000_000
+DEM_NATIVE_COARSE_CELLS = 1_000_000
 DEM_MAX_CELLS = 16_777_216
 # Space for bounded float mosaic, color raster, masks and derived products.
 DEM_RENDER_RESERVE_BYTES = 512 * 1024**2
 VECTOR_MAX_BYTES = 8 * 1024**2
 COPERNICUS_ROOT = "https://copernicus-dem-30m.s3.amazonaws.com/"
 COPERNICUS_LICENSE = "https://documentation.dataspace.copernicus.eu/APIs/SentinelHub/Data/DEM/resources/license/License-COPDEM-30.pdf"
+DEM_LICENCE_NOT_ACCEPTED = "Copernicus licence not accepted; set DEM_ACCEPT_COPERNICUS_LICENSE=1 to enable real automatic relief"
 COPERNICUS_NOTICE = (
     "produced using Copernicus WorldDEM-30 © DLR e.V. 2010-2014 and © Airbus Defence and Space GmbH "
     "2014-2018 provided under COPERNICUS by the European Union and ESA; all rights reserved. "
@@ -140,7 +146,7 @@ def plan_terrain(bbox,settings,explicit=False):
         if mode!="auto" or explicit:raise
         return {**settings,"dem_mode":"off"},str(exc)
     if mode=="auto" and not settings["copernicus_license"]:
-        return {**settings,"dem_mode":"off"},"Copernicus licence not accepted; set DEM_ACCEPT_COPERNICUS_LICENSE=1 to enable real automatic relief"
+        return {**settings,"dem_mode":"off"},DEM_LICENCE_NOT_ACCEPTED
     return settings,None
 
 
@@ -150,6 +156,18 @@ def retry_previous_tile_cap(terrain,bbox,settings):
     reason=terrain.get("reason","")
     if (terrain.get("mode")!="off" or settings["dem_mode"]!="auto"
             or not re.search(r"1° tiles; (?:explicit DEM_MAX_TILES )?cap ",reason)):
+        return False
+    effective,_=plan_terrain(bbox,settings)
+    return effective["dem_mode"]=="auto"
+
+
+def retry_previous_dem_licence(terrain,bbox,settings):
+    """Only a recorded automatic licence skip and a new explicit operator
+    acceptance can enable staged recovery. Never grant consent ourselves.
+    """
+    if (terrain.get("mode")!="off" or terrain.get("requested_mode")!="auto"
+            or terrain.get("reason")!=DEM_LICENCE_NOT_ACCEPTED
+            or settings.get("dem_mode")!="auto" or settings.get("copernicus_license") is not True):
         return False
     effective,_=plan_terrain(bbox,settings)
     return effective["dem_mode"]=="auto"
@@ -532,7 +550,96 @@ def sampled_heights(dem: Path, target: Path, bbox) -> int:
     return len(features)
 
 
-def prepare_dem(bbox, data: Path, settings: dict, manual: Path | None = None, downloader=download_tile,deadline=None,cache_dir=None,reserve=0,size_probe=dem_tile_size) -> dict:
+def native_dem_cog(paths, bbox, data, work, deadline=None, reserve=0):
+    """Materialize an independent physical, window-readable source raster.
+
+    Inputs are the exact verified native Copernicus tiles already acquired by
+    prepare_dem. A private VRT is only a build plan; the published generation
+    contains no VRT, external overview or arbitrary source references. Keep the
+    finest source grid in each dimension and nearest samples (no new measured
+    detail where the native horizontal spacing is coarser at other latitudes).
+    """
+    remaining(deadline)
+    gdal,_=_gdal()
+    spacing=[]
+    for path in paths:
+        src=_physical_dem(Path(path),DEM_TILE_MAX_BYTES)
+        gt=src.GetGeoTransform();spacing.append((abs(gt[1]),abs(gt[5])));src=None
+    if not spacing:raise ValueError("No native terrain source tiles")
+    plan=work/"native-mosaic.vrt";crop=work/"native-crop.vrt";target=data/"dem-native.tif"
+    if target.exists() or target.is_symlink():raise ValueError("Native DEM output already exists; preserve generation")
+    # The source raster grid is authoritative: crop via a nearest-neighbor
+    # pixel window on the assembled grid, not a resampled metric rectangle.
+    mosaic=gdal.BuildVRT(str(plan),paths,resolution="highest",resampleAlg="nearest",VRTNodata=-9999,strict=True)
+    if mosaic is None:raise ValueError("Could not plan native DEM mosaic")
+    west,south,east,north=bbox
+    origin_x,dx,_,origin_y,_,dy=mosaic.GetGeoTransform()
+    if dx<=0 or dy>=0:raise ValueError("Invalid native mosaic grid")
+    # GDAL projWin may round inward on older versions. Explicit integer
+    # source window snaps all sides OUTWARD to the existing native lattice.
+    x0=math.floor((west-origin_x)/dx+1.e-9);x1=math.ceil((east-origin_x)/dx-1.e-9)
+    y0=math.floor((north-origin_y)/dy+1.e-9);y1=math.ceil((south-origin_y)/dy-1.e-9)
+    # A tiny AOI still needs a 3×3 physical neighborhood for the window
+    # renderer; expansion means actual adjacent cells (nodata if absent),
+    # not creation of finer samples.
+    x1=max(x1,x0+3);y1=max(y1,y0+3)
+    clipped=gdal.Translate(str(crop),mosaic,format="VRT",srcWin=[x0,y0,x1-x0,y1-y0],resampleAlg="nearest",outputType=gdal.GDT_Float32)
+    mosaic=None
+    if clipped is None:raise ValueError("Could not plan native DEM crop")
+    w,h=clipped.RasterXSize,clipped.RasterYSize
+    if not 3<=w<=DEM_NATIVE_MAX_DIMENSION or not 3<=h<=DEM_NATIVE_MAX_DIMENSION or w*h>DEM_NATIVE_MAX_CELLS:
+        raise ValueError("Native DEM exceeds existing local window raster dimensions/cells; split region explicitly")
+    gt=clipped.GetGeoTransform();levels=0;cells=w*h;ow,oh=w,h
+    while ow*oh>DEM_NATIVE_COARSE_CELLS:
+        ow=(ow+1)//2;oh=(oh+1)//2;levels+=1;cells+=ow*oh
+    # Peak bound includes uncompressed full Float32 and overview pyramid,
+    # a second complete working/output copy and TIFF metadata headroom.
+    require_store_space(data,2*cells*4+64*1024**2,reserve+DEM_RENDER_RESERVE_BYTES)
+    clipped.GetRasterBand(1).SetUnitType("m")
+    def progress(_fraction,_message,_data):
+        return 1 if deadline is None or time.monotonic()<deadline else 0
+    old_tmp=gdal.GetConfigOption("CPL_TMPDIR")
+    try:
+        gdal.SetConfigOption("CPL_TMPDIR",str(work))
+        output=gdal.Translate(str(target),clipped,format="COG",outputType=gdal.GDT_Float32,
+            creationOptions=["COMPRESS=DEFLATE","PREDICTOR=FLOATING_POINT","BLOCKSIZE=512","BIGTIFF=IF_SAFER",
+                "NUM_THREADS=1","OVERVIEWS=IGNORE_EXISTING","OVERVIEW_RESAMPLING=AVERAGE",f"OVERVIEW_COUNT={levels}"],callback=progress)
+        if output is None:raise ValueError("Could not materialize native terrain COG")
+        output=None
+    finally:
+        clipped=None;gdal.SetConfigOption("CPL_TMPDIR",old_tmp)
+    remaining(deadline);regular(target,DEM_NATIVE_MAX_BYTES)
+    with target.open("rb") as f:
+        if f.read(4) not in (b"II*\0",b"MM\0*",b"II+\0",b"MM\0+"):raise ValueError("Native DEM is not physical TIFF")
+    check=gdal.OpenEx(str(target),gdal.OF_RASTER|gdal.OF_READONLY,allowed_drivers=["GTiff"])
+    if check is None or check.RasterCount!=1 or check.RasterXSize!=w or check.RasterYSize!=h or check.GetGeoTransform()!=gt or check.GetMetadataItem("LAYOUT","IMAGE_STRUCTURE")!="COG":
+        raise ValueError("Native DEM COG grid/physical file validation failed")
+    band=check.GetRasterBand(1)
+    if band.DataType!=gdal.GDT_Float32 or band.GetNoDataValue()!=-9999 or band.GetUnitType()!="m" or band.GetOverviewCount()!=levels or band.GetScale() not in (None,1.) or band.GetOffset() not in (None,0.):
+        raise ValueError("Native DEM COG numeric metre/nodata/overview validation failed")
+    if len(check.GetFileList())!=1:raise ValueError("Native DEM must not depend on external files")
+    if levels:
+        small=band.GetOverview(levels-1)
+        if small.XSize*small.YSize>DEM_NATIVE_COARSE_CELLS:raise ValueError("Native DEM coarse internal overview missing")
+        small=None
+    band=None;check=None
+    grid_bbox=[gt[0],gt[3]+h*gt[5],gt[0]+w*gt[1],gt[3]]
+    # Match the existing coarse-DSM approximation guard: at high latitude
+    # the finest mosaic spacing can yield <10 m projected sample spacing
+    # even where real source samples are coarser. Keep strict DSM then rather
+    # than asking the renderer for an inadmissible approximate grounding.
+    def distance(a,b):
+        a,b=[tuple(map(math.radians,p)) for p in (a,b)]
+        q=math.sin((b[1]-a[1])/2)**2+math.cos(a[1])*math.cos(b[1])*math.sin((b[0]-a[0])/2)**2
+        return 2*6371008.8*math.asin(math.sqrt(max(0.,min(1.,q))))
+    w0,s0,e0,n0=grid_bbox
+    nominal=min(distance((w0,n0),(w0,s0))/h,distance((e0,n0),(e0,s0))/h,distance((w0,n0),(e0,n0))/w,distance((w0,s0),(e0,s0))/w)
+    return {"path":"raster/dem-native.tif","grid_size":[w,h],"grid_spacing_degrees":[gt[1],-gt[5]],
+            "source_spacing_degrees":{"x":[min(p[0] for p in spacing),max(p[0] for p in spacing)],"y":[min(p[1] for p in spacing),max(p[1] for p in spacing)]},
+            "grid_bbox":grid_bbox,"overview_count":levels, "allow_approximate_grounding":nominal>=10.,
+            "source_sampling":"nearest; finer output cells do not imply extra measured detail", "overview_sampling":"average", "surface_kind":"dsm", "vertical_datum":"EGM2008"}
+
+def prepare_dem(bbox, data: Path, settings: dict, manual: Path | None = None, downloader=download_tile,deadline=None,cache_dir=None,reserve=0,size_probe=dem_tile_size,make_native=True) -> dict:
     remaining(deadline)
     mode=settings["dem_mode"]
     if mode=="off":
@@ -630,10 +737,13 @@ def prepare_dem(bbox, data: Path, settings: dict, manual: Path | None = None, do
     subprocess.run(["gdaldem","color-relief",str(dem),str(HERE/"relief-colors.txt"),str(data/"relief.tif"),"-alpha","-q","-co","TILED=YES","-co","COMPRESS=DEFLATE"],check=True,timeout=300)
     contour_counts=contours_from_dem(dem,data,settings["contour_interval_m"])
     height_count=sampled_heights(dem,data/"heights.geojson",bbox)
+    native=native_dem_cog(paths,bbox,data,work,deadline,reserve) if mode=="auto" and make_native else None
     shutil.rmtree(work)
     remaining(deadline)
-    return {"mode":mode,"sources":sources,"target_epsg":epsg,"resolution_m":resolution,
+    result={"mode":mode,"sources":sources,"target_epsg":epsg,"resolution_m":resolution,
             "requested_resolution_m":settings["resolution_m"],"coverage_fraction":coverage,
             "value_range_m":value_range,"contour_interval_m":settings["contour_interval_m"],
             "contour_counts":contour_counts,"height_samples":height_count,
             "model":"Copernicus GLO30 public 2021 DSM" if mode=="auto" else "operator-supplied DEM"}
+    if native is not None:result["native_terrain"]=native
+    return result

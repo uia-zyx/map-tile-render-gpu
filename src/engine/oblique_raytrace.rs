@@ -96,7 +96,8 @@ fn sah_partition(faces:&mut[BuildFace],bounds:Bounds)->usize{
  let mid=len/2;faces.select_nth_unstable_by(mid,|a,b|a.center[axis].total_cmp(&b.center[axis]).then(a.index.cmp(&b.index)));mid
 }
 impl<'a>Bvh<'a>{
- fn new(mesh:&'a Mesh,camera:Camera,m:f64)->Self{
+ fn new(mesh:&'a Mesh,camera:Camera,m:f64)->Result<Self,Error>{
+  mesh.validate_standard_triangle_budget()?;
   let mut build_faces=Vec::new();
   for (index,t) in mesh.triangles().iter().enumerate(){if t.shadow{continue}
    let bounds=t.vertices.into_iter().fold(Bounds::empty(),Bounds::add);
@@ -111,7 +112,7 @@ impl<'a>Bvh<'a>{
   let count=build_faces.len();if count>0{Self::build(&mut build_faces,&mut nodes,0,count);}
   let mut faces=Vec::with_capacity(count);let mut meta=Vec::with_capacity(count);
   for f in build_faces{let v=mesh.triangles()[f.index].vertices;faces.push(Face{index:f.index,v0:v[0],e1:sub(v[1],v[0]),e2:sub(v[2],v[0])});meta.push(FaceMeta{normal:f.normal,leaf_mip:f.leaf_mip,uv_footprint:f.uv_footprint});}
-  Self{mesh,faces,meta,nodes}
+  Ok(Self{mesh,faces,meta,nodes})
  }
  fn build(faces:&mut[BuildFace],nodes:&mut Vec<Node>,start:usize,len:usize)->u32{
   let bounds=faces[start..start+len].iter().fold(Bounds::empty(),|b,f|b.merge(f.bounds));
@@ -278,9 +279,10 @@ pub fn apply_street_lighting(mesh:&Mesh,rect:TileRect,camera:Camera,light:Lighti
  let mut metrics=StreetLightMetrics::default();if light!=Lighting::Night||rect.z<STREET_LIGHT_MIN_ZOOM{return Ok(metrics)}
  Camera::new(camera.tilt,camera.azimuth)?;TileRect::new(rect.z,rect.x,rect.y,rect.span)?.with_halo(rect.halo)?;
  let size=rect.size();if rgba.len()!=size*size*4{return Err(Error("invalid 3D local lighting buffer"))}
+ mesh.validate_standard_triangle_budget()?;
  let lamps=LampIndex::new(mesh,rect,camera)?;metrics.lamps=lamps.lamps.len();
  if lamps.cells.is_empty()||lamps.cells.iter().all(Vec::is_empty){return Ok(metrics)}
- let m=metres_per_pixel(rect.z);let bvh=Bvh::new(mesh,camera,m);let dir=camera_dir(camera);let [ox,oy]=rect.origin();
+ let m=metres_per_pixel(rect.z);let bvh=Bvh::new(mesh,camera,m)?;let dir=camera_dir(camera);let [ox,oy]=rect.origin();
  let top=200_000.;let limit=if mesh.dem_surface(){f64::INFINITY}else{-top/dir[2]+EPS};
  for y in 0..size{for x in 0..size{
   let candidates=lamps.at(x,y);let i=(y*size+x)*4;
@@ -312,9 +314,10 @@ pub fn apply_street_fog(mesh:&Mesh,rect:TileRect,camera:Camera,light:Lighting,op
  let mut metrics=LampFogMetrics::default();if light!=Lighting::Night||rect.z<STREET_LIGHT_MIN_ZOOM||opt.weather!=2||opt.intensity==0{return Ok(metrics)}
  opt.validate()?;Camera::new(camera.tilt,camera.azimuth)?;TileRect::new(rect.z,rect.x,rect.y,rect.span)?.with_halo(rect.halo)?;
  let size=rect.size();if rgba.len()!=size*size*4{return Err(Error("invalid 3D local fog buffer"))}
+ mesh.validate_standard_triangle_budget()?;
  let lamps=LampIndex::new(mesh,rect,camera)?;metrics.lamps=lamps.lamps.len();
  if lamps.cells.is_empty()||lamps.cells.iter().all(Vec::is_empty){return Ok(metrics)}
- let m=metres_per_pixel(rect.z);let bvh=Bvh::new(mesh,camera,m);let dir=camera_dir(camera);let eye=mul(dir,-1.);let [ox,oy]=rect.origin();
+ let m=metres_per_pixel(rect.z);let bvh=Bvh::new(mesh,camera,m)?;let dir=camera_dir(camera);let eye=mul(dir,-1.);let [ox,oy]=rect.origin();
  let source_rgb=super::building_material::NightEmission::StreetLamp.radiance(true).map(f64::from);
  let top=200_000.;let limit=if mesh.dem_surface(){f64::INFINITY}else{-top/dir[2]+EPS};
  for y in 0..size{for x in 0..size{
@@ -408,7 +411,7 @@ pub fn render_with_materials(mesh:&Mesh,rect:TileRect,camera:Camera,background:[
  if shadow_strength>100{return Err(Error("invalid ray tracing shadow strength"))}
  Camera::new(camera.tilt,camera.azimuth)?;TileRect::new(rect.z,rect.x,rect.y,rect.span)?.with_halo(rect.halo)?;
  if !matches!(samples,0|1|4){return Err(Error("invalid ray tracing sample count"))}
- let m=metres_per_pixel(rect.z);let bvh=Bvh::new(mesh,camera,m);let dir=camera_dir(camera);let sun=unit(light.solar().direction);
+ let m=metres_per_pixel(rect.z);let bvh=Bvh::new(mesh,camera,m)?;let dir=camera_dir(camera);let sun=unit(light.solar().direction);
  // Fixed above-tile world plane; identical ray lines for sibling tiles.
  let top=200_000.;let size=rect.size();let (ox,oy)=(rect.origin()[0],rect.origin()[1]);
  let samples=if samples==4{4}else{1};let offsets:&[[f64;2]]=if samples==4{&[[0.25,0.25],[0.75,0.25],[0.25,0.75],[0.75,0.75]]}else{&[[0.5,0.5]]};
@@ -595,7 +598,7 @@ fn render_pbr_inner(mesh:&Mesh,rect:TileRect,camera:Camera,background:[u8;3],lig
  if options.shadow>100||options.softness>8||options.ambient>100||options.relief>200||!matches!(samples,0|1|4){return Err(Error("invalid ray PBR settings"))}
  Camera::new(camera.tilt,camera.azimuth)?;TileRect::new(rect.z,rect.x,rect.y,rect.span)?.with_halo(rect.halo)?;
  let atlas=super::material_assets::cpu_atlas().map_err(|_|Error("built-in CPU PBR material atlas unavailable"))?;
- let m=metres_per_pixel(rect.z);let bvh=Bvh::new(mesh,camera,m);let dir=camera_dir(camera);let eye=mul(dir,-1.);let sun=unit(light.solar().direction);
+ let m=metres_per_pixel(rect.z);let bvh=Bvh::new(mesh,camera,m)?;let dir=camera_dir(camera);let eye=mul(dir,-1.);let sun=unit(light.solar().direction);
  let top=200_000.;let size=rect.size();let [ox,oy]=rect.origin();let spp=if samples==4{4}else{1};
  let offsets:&[[f64;2]]=if spp==4{&[[0.25,0.25],[0.75,0.25],[0.25,0.75],[0.75,0.75]]}else{&[[0.5,0.5]]};
  let sun_samples=if options.softness==0{1}else if samples==1{2}else{4};
@@ -879,7 +882,7 @@ fn render_pbr_inner(mesh:&Mesh,rect:TileRect,camera:Camera,background:[u8;3],lig
   let mut m=Mesh::default();m.set_dem_surface(true);
   m.triangle([[-10.,-10.,1.],[10.,-10.,1.],[0.,10.,1.]],[130,120,110],0,true).unwrap();
   m.set_imagery(ImageryGrid::new(ImageryWindow{size:2,bounds:[-10.,-10.,10.,10.]},[30,180,90,255].repeat(4),100,ImageryBlend::Normal).unwrap());
-  let d=[0.,0.,-1.];let b=Bvh::new(&m,Camera::new(0,0).unwrap(),0.15);let ray=Ray{origin:[0.,0.,20.],dir:d};
+  let d=[0.,0.,-1.];let b=Bvh::new(&m,Camera::new(0,0).unwrap(),0.15).unwrap();let ray=Ray{origin:[0.,0.,20.],dir:d};
   let h=b.trace(ray,100.,None,false,&mut 0).unwrap().unwrap();
   let s=hit_surface(&m,h,ray.at(h.t),d,0.15,Lighting::Day,RayOptions::default(),&|_|Some(RayMaterial{kind:3,..Default::default()}),super::super::material_assets::cpu_atlas().unwrap());
   assert_eq!(s.base,[30,180,90].map(linear));
@@ -924,13 +927,13 @@ fn render_pbr_inner(mesh:&Mesh,rect:TileRect,camera:Camera,background:[u8;3],lig
    let z=if i<12{0.}else{5.};
    m.triangle([[-10.,-10.,z],[10.,-10.,z],[0.,10.,z]],[i as u8;3],i,true).unwrap();
   }
-  let b=Bvh::new(&m,Camera::default(),1.);let ray=Ray{origin:[0.,0.,20.],dir:[0.,0.,-1.]};
+  let b=Bvh::new(&m,Camera::default(),1.).unwrap();let ray=Ray{origin:[0.,0.,20.],dir:[0.,0.,-1.]};
   let h=b.trace(ray,100.,None,false,&mut 0).unwrap().unwrap();assert_eq!(h.index,23);assert!((h.t-15.).abs()<1e-9);
   assert!(b.trace(ray,100.,Some(23),true,&mut 0).unwrap().is_some());
  }
  #[test]fn intersection_and_order(){
   let mut m=scene();m.triangle([[-10.,-10.,5.],[10.,-10.,5.],[0.,10.,5.]],[200;3],2,true).unwrap();
-  let b=Bvh::new(&m,Camera::default(),1.);let ray=Ray{origin:[0.,0.,20.],dir:[0.,0.,-1.]};let h=b.trace(ray,100.,None,false,&mut 0).unwrap().unwrap();assert_eq!(h.index,2);assert!((h.t-15.).abs()<1e-9);assert!((h.w.iter().sum::<f64>()-1.).abs()<1e-9);
+  let b=Bvh::new(&m,Camera::default(),1.).unwrap();let ray=Ray{origin:[0.,0.,20.],dir:[0.,0.,-1.]};let h=b.trace(ray,100.,None,false,&mut 0).unwrap().unwrap();assert_eq!(h.index,2);assert!((h.t-15.).abs()<1e-9);assert!((h.w.iter().sum::<f64>()-1.).abs()<1e-9);
   assert!(b.trace(Ray{origin:[200.,200.,5.],dir:[0.,0.,-1.]},100.,None,false,&mut 0).unwrap().is_none());
  }
  #[test]fn hard_shadow_is_geometry_intersection(){

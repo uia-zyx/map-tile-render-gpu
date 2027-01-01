@@ -667,6 +667,29 @@ mod tests{
   let grid=super::super::oblique_terrain::TerrainGrid::from_meters([0.,0.],10.,2,2,vec![Some(0.),Some(2.),Some(3.),Some(5.)],0.).unwrap();
   grid.drape(&mut m,0,&mut 0).unwrap();assert!(!m.triangles().is_empty());assert!((0..m.triangles().len()).all(|i|m.is_canopy_surface(i)&&m.is_draped(i)));
  }
+ #[test]fn expanded_cpu_source_does_not_falsely_report_reduced_forest(){
+  let tile=crate::tile::Tile::new(19,1<<18,(1<<18)-1).unwrap();
+  let bounds=tile.bounds();
+  let input=|geometry|Scene::new(serde_json::from_value(serde_json::json!({"type":"FeatureCollection","features":[{"type":"Feature","properties":{},"geometry":geometry}]})).unwrap()).unwrap();
+  let points=[[bounds[0]+5.,bounds[1]+5.],[bounds[0]+32.,bounds[1]+5.],[bounds[0]+32.,bounds[1]+32.],[bounds[0]+5.,bounds[1]+32.],[bounds[0]+5.,bounds[1]+5.]].map(crate::tile::unproject);
+  let road=input(serde_json::json!({"type":"LineString","coordinates":[points[0],points[1]]}));
+  let forest=input(serde_json::json!({"type":"Polygon","coordinates":[points]}));
+  let base=Style{fill:[0.2,0.4,0.2,1.],scene3d:Some(SceneStyle{role:Role::Ground,source_detail:true,..Default::default()}),..Default::default()};
+  let mut forest_style=base.clone();forest_style.scene3d.as_mut().unwrap().assets=Some(AssetPlacement{asset:Asset::ForestMix,spacing_m:7.,height_m:8.,min_zoom:15,detail_zoom:18,..Default::default()});
+  let mut mesh=Mesh::for_full_source_raster(64*1024*1024);
+  assert!(mesh.triangle_limit()>r::MAX_TRIANGLES+10000);
+  for _ in 0..=r::MAX_TRIANGLES{mesh.triangle([[0.,0.,0.],[1.,0.,0.],[0.,1.,0.]],[1;3],0,false).unwrap();}
+  let mut stats=SceneStats::default();
+  road.append_oblique_mesh(tile,32.,&base,false,10.,1,&mut mesh,&mut stats).unwrap();
+  assert_eq!(stats.forest_model_limited_layers,0,"a non-forest layer cannot reduce forest decoration");
+  assert_eq!(stats.roads,1);
+  let before=mesh.triangles().len();
+  forest.append_oblique_mesh(tile,32.,&forest_style,false,10.,2,&mut mesh,&mut stats).unwrap();
+  assert_eq!(stats.forest_model_limited_layers,0,"admitted expanded capacity must be honored");
+  assert_eq!(stats.canopy_aggregated,1);
+  assert!(stats.asset_instances>0);
+  assert!(mesh.triangles().len()>before+2);
+ }
  #[test]fn dense_model_budget_keeps_complete_forest_surface(){
   let tile=crate::tile::Tile::metatile(17,1<<16,(1<<16)-4,4).unwrap();let [a,b,c,d]=tile.bounds();
   let points:[[f64;2];5]=[[a,b],[c,b],[c,d],[a,d],[a,b]];let points=points.map(crate::tile::unproject);

@@ -64,6 +64,70 @@ class Auto(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError,"not the committed full snapshot"):
             m.auto_snapshot_path(self.folder,{**self.snapshot,"sha256":"0"*64},self.state,1024,self.deadline)
         self.assertFalse(target.exists())
+    def test_native_cog_is_physical_nearest_and_window_readable(self):
+        from osgeo import gdal,osr
+        import numpy as np
+        from regional_data import native_dem_cog
+        gdal.UseExceptions();srs=osr.SpatialReference();srs.ImportFromEPSG(4326)
+        work=self.root/"work";data=self.root/"native";work.mkdir();data.mkdir()
+        paths=[]
+        # Synthetic northern/southern tiles deliberately have different
+        # horizontal source sampling. No interpolation or extra elevations.
+        for name,w,top,value in (("south",1024,49.,111.),("north",512,50.,222.)):
+            path=self.root/(name+".tif");paths.append(str(path))
+            ds=gdal.GetDriverByName("GTiff").Create(str(path),w,1024,1,gdal.GDT_Float32,options=["TILED=YES","COMPRESS=DEFLATE"])
+            ds.SetProjection(srs.ExportToWkt());ds.SetGeoTransform((10.,1/w,0.,top,0.,-1/1024))
+            band=ds.GetRasterBand(1);band.SetNoDataValue(-32767);band.SetUnitType("m");band.Fill(value)
+            band.WriteArray(np.full((8,8),-32767,dtype=np.float32),20,20);band=None;ds=None
+        with patch("regional_data.shutil.disk_usage") as disk:
+            disk.return_value=type("Usage",(),{"free":1024})()
+            with self.assertRaisesRegex(ValueError,"Insufficient host store space"):native_dem_cog(paths,[10,48,11,50],data,work)
+        self.assertFalse((data/"dem-native.tif").exists())
+        meta=native_dem_cog(paths,[10,48,11,50],data,work)
+        self.assertEqual(meta["grid_size"],[1024,2048]);self.assertEqual(meta["overview_count"],1)
+        self.assertEqual(meta["source_spacing_degrees"]["x"],[1/1024,1/512])
+        self.assertEqual(meta["grid_spacing_degrees"],[1/1024,1/1024])
+        self.assertEqual(meta["grid_bbox"],[10.,48.,11.,50.]);self.assertTrue(meta["allow_approximate_grounding"])
+        # A physical COG is independent of private VRT and its sources. All
+        # subsequent reads are tiny windows, including exact nodata and LOD.
+        import shutil
+        shutil.rmtree(work)
+        for path in paths:Path(path).unlink()
+        target=data/"dem-native.tif";ds=gdal.OpenEx(str(target),gdal.OF_RASTER,allowed_drivers=["GTiff"])
+        self.assertEqual(ds.GetFileList(),[str(target)]);self.assertEqual(ds.GetMetadataItem("LAYOUT","IMAGE_STRUCTURE"),"COG")
+        band=ds.GetRasterBand(1)
+        self.assertTrue(np.all(band.ReadAsArray(100,100,4,4)==222.));self.assertTrue(np.all(band.ReadAsArray(100,1124,4,4)==111.))
+        self.assertTrue(np.all(band.ReadAsArray(40,20,8,8)==-9999));self.assertTrue(np.all(band.ReadAsArray(20,1044,8,8)==-9999))
+        self.assertEqual(band.GetUnitType(),"m");ov=band.GetOverview(0);self.assertLessEqual(ov.XSize*ov.YSize,1_000_000)
+        self.assertTrue(np.all(ov.ReadAsArray(60,60,2,2)==222.))
+
+    def test_native_registry_ledger_and_exact_missing_artifact_repair(self):
+        terrain={"mode":"auto","bbox":self.bbox,"target_epsg":32632,"resolution_m":120,"requested_resolution_m":30,
+                 "contour_interval_m":20,"contour_counts":{},"height_samples":1,"sources":[],
+                 "native_terrain":{"path":"raster/dem-native.tif","grid_size":[900,900],"source_sampling":"nearest","allow_approximate_grounding":True}}
+        self.state["terrain"]=terrain
+        for name in ("dem.tif","relief.tif","dem-native.tif"):(self.folder/"raster"/name).write_bytes(("fixture:"+name).encode())
+        (self.folder/"vector/heights.geojson").write_text('{"type":"FeatureCollection","features":[]}')
+        m.configure_generation(self.g,self.folder,self.bbox,terrain)
+        registry=json.loads((self.folder/"dem-registry.json").read_text());self.assertEqual(registry,[{"id":"regional-dem","title":"Copernicus GLO-30 · исходная DSM","path":"raster/dem-native.tif","target_epsg":32632,"units":"metres","surface_kind":"dsm","allow_approximate_grounding":True,"vertical_datum":"EGM2008"}])
+        old={k:v for k,v in terrain.items() if k!="native_terrain"}
+        self.assertNotIn("raster/dem-native.tif",m.artifact_paths(old));self.assertIn("raster/dem-native.tif",m.artifact_paths(terrain))
+        prior=self.root/"legacy-terrain";prior.mkdir()
+        for kind in ("style","raster","vector"):(prior/kind).mkdir()
+        m.configure_generation(self.g,prior,self.bbox,old)
+        self.assertEqual(json.loads((prior/"dem-registry.json").read_text()),[{"id":"regional-dem","title":"Рельеф региона","path":"raster/dem.tif","target_epsg":32632}])
+
+        with self.assertRaisesRegex(RuntimeError,"native DEM provenance"):m.artifact_paths({**terrain,"native_terrain":{"path":"../arbitrary.vrt"}})
+        self.state["artifacts"]=m.artifact_records(self.folder,terrain,self.deadline)
+        target=self.folder/"raster/dem-native.tif";before=target.read_bytes();target.unlink()
+        dem=self.folder/"raster/dem.tif";old_mtime=dem.stat().st_mtime_ns
+        def regenerate(bbox,data,settings,manual,**kw):
+            self.assertTrue(kw["make_native"]);(data/"dem-native.tif").write_bytes(before)
+            return {k:v for k,v in terrain.items() if k!="bbox"}
+        with patch.object(m,"prepare_dem",side_effect=regenerate):self.reconcile()
+        self.assertEqual(target.read_bytes(),before);self.assertEqual(dem.stat().st_mtime_ns,old_mtime)
+        self.assertEqual(m.artifact_records(self.folder,terrain,self.deadline),self.state["artifacts"])
+
     def test_legacy_provenance_checked(self):
         del self.state["artifacts"]
         target=self.folder/"source.sha256";target.unlink();self.reconcile()

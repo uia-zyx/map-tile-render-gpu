@@ -129,6 +129,7 @@ fn canopy_texture(bounds:[f64;4])->Result<Vec<u8>>{
 pub struct Export {pub glb:Vec<u8>,pub tileset:Value,pub triangles:usize}
 pub fn export(mesh:&Mesh,bounds:[f64;4],content_uri:&str)->Result<Export>{export_with_reference(mesh,bounds,content_uri,0.)}
 pub fn export_with_reference(mesh:&Mesh,bounds:[f64;4],content_uri:&str,reference_m:f64)->Result<Export>{
+ mesh.validate_standard_triangle_budget()?;
  if bounds.iter().any(|v|!v.is_finite())||bounds[0]>=bounds[2]||bounds[1]>=bounds[3]||(bounds[2]-bounds[0])>50_000.||(bounds[3]-bounds[1])>50_000.{bail!("invalid or oversized live 3D region")}
  let frame=Frame::new(bounds);
  if !reference_m.is_finite(){bail!("invalid scene reference elevation")}

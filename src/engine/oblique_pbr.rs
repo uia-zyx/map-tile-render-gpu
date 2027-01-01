@@ -362,6 +362,7 @@ impl GpuPbrRenderer{
     /// Runtime quality selection reuses prebuilt pipelines and one device.
     /// 0=auto/default, 1=performance, 4=high (capability fallback to 1).
     pub fn render_with_quality_and_shadows(&mut self,mesh:&Mesh,rect:TileRect,camera:Camera,bg:[u8;3],light:Lighting,palette:&MaterialPalette,textures_enabled:bool,terrain_shadows:bool,requested_samples:u32)->Result<PbrRendered>{
+        mesh.validate_standard_triangle_budget()?;
         ensure!(matches!(requested_samples,0|1|4),"3D AA samples must be auto(0), 1 or 4");
         let mut samples=if requested_samples==0{self.sample_count}else{requested_samples.min(self.max_sample_count)};
         Camera::new(camera.tilt,camera.azimuth)?;TileRect::new(rect.z,rect.x,rect.y,rect.span)?.with_halo(rect.halo)?;

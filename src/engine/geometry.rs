@@ -1714,7 +1714,12 @@ impl Scene {
                 }
             }
         }
-        if forest_models_limited||mesh.triangles().len().saturating_add(forest_mesh.triangles().len())>r::MAX_TRIANGLES{
+        // Only optional forest geometry can trigger this diagnostic. Previously a
+        // large, otherwise complete flat CPU source mesh falsely reported a
+        // missing forest on every non-forest layer. Honor its admitted byte-
+        // budgeted capacity and keep the forest addition transactional.
+        if forest_models_limited||(!forest_mesh.triangles().is_empty()
+            &&mesh.triangles().len().saturating_add(forest_mesh.triangles().len())>mesh.triangle_limit()){
             stats.forest_model_limited_layers+=1;
         }else{
             for (i,t) in forest_mesh.triangles().iter().copied().enumerate(){
