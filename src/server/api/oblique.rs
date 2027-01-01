@@ -103,7 +103,8 @@ fn key(tile:Tile,ids:&[usize],camera:r::Camera,night:bool,fallback:u16,render_st
  tile_cache::Key::Oblique{version:VERSION,tile,layers:ids.to_vec(),tilt:camera.tilt,azimuth:camera.azimuth,night,fallback,render_stamp,source_stamp:stamp}
 }
 fn reduced_stamp(base:[u8;32])->[u8;32]{use sha2::{Digest,Sha256};let mut h=Sha256::new();h.update(base);h.update(b"reduced-decoration-v1");h.finalize().into()}
-fn flat_preview_stamp(base:[u8;32])->[u8;32]{use sha2::{Digest,Sha256};let mut h=Sha256::new();h.update(base);h.update(b"dem-no-measured-facets-vector-preview-v1");h.finalize().into()}
+fn flat_preview_stamp(base:[u8;32])->[u8;32]{use sha2::{Digest,Sha256};let mut h=Sha256::new();h.update(base);h.update(b"dem-no-measured-facets-vector-preview-v2-road-winding");h.finalize().into()}
+fn update_terrain_stamp(h:&mut sha2::Sha256,dem:Option<&[u8;32]>){use sha2::Digest;if let Some(d)=dem{h.update(d)}else{h.update(b"flat");h.update(b"flat-road-upward-winding-v1")}}
 async fn cached_with_detail(app:&Shared,full:&tile_cache::Key,reduced:&tile_cache::Key)->Option<(Arc<Vec<u8>>,&'static str)>{
  if let Some(hit)=cached(app,full).await{return Some((hit,"full"))}
  cached(app,reduced).await.map(|hit|(hit,"reduced-decoration"))
@@ -188,7 +189,7 @@ pub(super) async fn tile(State(app):State<Shared>,AxPath((z,x,y)):AxPath<(u8,u32
  if real_imagery&&dem.is_none(){return Err(work_limit("3D georeferenced imagery requires a measured DEM"));}
  let render_stamp={use sha2::{Digest,Sha256};let mut h=Sha256::new();h.update(b"physical-dem-v2-flat-preview");h.update(material_stamp);if !light.is_legacy(){h.update(b"solar-directional-water-haze-v1");h.update(p.lighting.as_bytes());}if raytrace{h.update(b"cpu-bvh-photoscan-pbr-v3-foliage-transmission");if light==r::Lighting::Night{h.update(b"ray-night-direct-tint-v1");}h.update([p.shadow,p.shadow_softness,p.ambient]);h.update(p.ray_relief.to_le_bytes());}if real_imagery{h.update(imagery.stamp(&app).map_err(fail)?);if p.imagery_roofs{h.update(b"roof-source-projection-v1");}}
  if geometry_relief_cm>0{h.update(b"supplied-roof-pinned-geometry-relief-v1");h.update([geometry_relief_cm]);h.update(include_bytes!("../../engine/material_assets/roof_tiles-height-ao.png"));h.update(include_bytes!("../../engine/material_assets/concrete_wall_005-height-ao.png"));}
- if let Some(d)=&dem{h.update(d.identity)}else{h.update(b"flat")}if sensor.mode!=0{h.update(b"synthetic-optical-v5");h.update(sensor.bytes());}h.update(aa_samples.to_le_bytes());if light_options.quality!=0{h.update(b"geometry-lighting-v1");h.update(light_options.bytes());}if weather.active(){h.update(b"volumetric-cloud-v9-continuous-lod-warp");h.update(weather.bytes());h.update([cloud_type as u8]);}let result:[u8;32]=h.finalize().into();result};
+ update_terrain_stamp(&mut h,dem.as_ref().map(|d|&d.identity));if sensor.mode!=0{h.update(b"synthetic-optical-v5");h.update(sensor.bytes());}h.update(aa_samples.to_le_bytes());if light_options.quality!=0{h.update(b"geometry-lighting-v1");h.update(light_options.bytes());}if weather.active(){h.update(b"volumetric-cloud-v9-continuous-lod-warp");h.update(weather.bytes());h.update([cloud_type as u8]);}let result:[u8;32]=h.finalize().into();result};
  let policy=if imagery.versioned(){composite::final_source_stamp(&app,t,&ids).ok()}else{None};
  let night=light==r::Lighting::Night;let cache_key=key(t,&ids,camera,night,p.fallback_height,render_stamp,policy.and_then(|v|v.stamp));
  let reduced_key=key(t,&ids,camera,night,p.fallback_height,reduced_stamp(render_stamp),policy.and_then(|v|v.stamp));
@@ -349,6 +350,19 @@ mod overview_coverage_tests{
   let opts=style.scene3d.unwrap();assert_eq!(opts.role,Role::Ground);assert!(opts.assets.is_none()&&opts.building_appearance.is_none()&&opts.fixed_height_m.is_none());
   assert_eq!(opts.material.unwrap().kind,MaterialKind::Unlit);
   let stamp=[19;32];assert_ne!(flat_preview_stamp(stamp),stamp);assert_ne!(flat_preview_stamp(stamp),reduced_stamp(stamp));
+ }
+ #[test]fn road_winding_revisions_only_invalidate_flat_and_fallback_tiles(){
+  use sha2::{Digest,Sha256};
+  let dem=[37;32];let seed=b"example-render-identity";
+  let mut old=Sha256::new();old.update(seed);old.update(dem);
+  let mut current=Sha256::new();current.update(seed);update_terrain_stamp(&mut current,Some(&dem));
+  let measured:[u8;32]=old.finalize().into();assert_eq!(measured,<[u8;32]>::from(current.finalize()));
+  let mut old=Sha256::new();old.update(seed);old.update(b"flat");
+  let mut current=Sha256::new();current.update(seed);update_terrain_stamp(&mut current,None);
+  assert_ne!(old.finalize(),current.finalize());
+  let mut old=Sha256::new();old.update(measured);old.update(b"dem-no-measured-facets-vector-preview-v1");
+  assert_ne!(<[u8;32]>::from(old.finalize()),flat_preview_stamp(measured));
+  assert_ne!(measured,flat_preview_stamp(measured));
  }
  #[test]fn regional_source_at_coarse_and_fine_zoom_never_invents_coverage(){
   use map_tile_render_gpu::engine::oblique_terrain::TerrainGrid;

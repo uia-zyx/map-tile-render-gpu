@@ -111,8 +111,12 @@ try{
  assert.equal(await evaluate("localStorage.getItem('map-tile-gpu.language')"),null);
  await evaluate('(()=>{const e=document.querySelector(".studio-language");e.value="ru";e.dispatchEvent(new Event("change",{bubbles:true}));return true;})()');
  await until('document.documentElement.lang==="ru" && localStorage.getItem("map-tile-gpu.language")==="ru"','explicit Russian preference');
- await until('!!document.querySelector(".data-workspace button[aria-label=\\"Создать проект\\"]")','project creation page');
- await click('button[aria-label="Создать проект"]');
+ // The picker renders its create control disabled while /api/projects is
+ // pending. A DOM click on a disabled button is silently ignored. Acquire
+ // and click the enabled control in one browser operation, then wait for
+ // the real form rather than assuming React committed it synchronously.
+ await waitFor(()=>evaluate(`(()=>{const b=document.querySelector('.data-workspace button[aria-label="Создать проект"]');if(!b||b.disabled)return false;b.click();return true;})()`),'enabled project creation button');
+ await until('!!document.querySelector(".project-form input[aria-label=\\"Название проекта\\"]")','project creation form');
  await enter('input[aria-label="Название проекта"]','Проверка студии');
  assert.equal(await evaluate(`document.querySelector('input[aria-label="Идентификатор проекта"]')?.value`),'proverka-studii','project ID is generated from Russian title before user override');
  await enter('input[aria-label="Идентификатор проекта"]',project);

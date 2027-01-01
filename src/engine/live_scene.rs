@@ -240,6 +240,21 @@ pub fn export_with_reference(mesh:&Mesh,bounds:[f64;4],content_uri:&str,referenc
 }
 #[cfg(test)]mod tests{use super::*;
  #[test]fn clips_and_exports_valid_glb(){let mut m=Mesh::default();m.triangle([[-10.,0.,0.],[8.,0.,0.],[0.,12.,4.]],[180,120,0],1,true).unwrap();let a=export(&m,[-5.,-5.,5.,5.],"model.glb").unwrap();assert_eq!(&a.glb[..4],b"glTF");assert_eq!(u32::from_le_bytes(a.glb[8..12].try_into().unwrap())as usize,a.glb.len());assert!(a.triangles>=2);assert_eq!(a.tileset["asset"]["version"],"1.1");assert_eq!(a.tileset["root"]["transform"][12],R);assert!(export(&m,[-1e6,-1e6,1e6,1e6],"model.glb").is_err());}
+ #[test]fn flat_road_glb_normals_face_up_without_changing_pickable_geometry(){
+  let mut m=Mesh::default();m.road(&[[-40.,0.],[0.,0.],[45.,20.]],8.,[170,120,70],1).unwrap();
+  let out=export(&m,[-70.,-70.,70.,70.],"model.glb").unwrap();assert_eq!(out.triangles,20);
+  let jlen=u32::from_le_bytes(out.glb[12..16].try_into().unwrap())as usize;
+  let j:Value=serde_json::from_slice(&out.glb[20..20+jlen]).unwrap();let bin=&out.glb[28+jlen..];
+  let primitives=j["meshes"][0]["primitives"].as_array().unwrap();let mut vertices=0;
+  for p in primitives{
+   let get=|attr:&str|{let a=&j["accessors"][p["attributes"][attr].as_u64().unwrap()as usize];let v=&j["bufferViews"][a["bufferView"].as_u64().unwrap()as usize];let start=v["byteOffset"].as_u64().unwrap()as usize;let len=v["byteLength"].as_u64().unwrap()as usize;&bin[start..start+len]};
+   let pos=get("POSITION");let ns=get("NORMAL");assert_eq!(pos.len(),ns.len());vertices+=pos.len()/12;
+   // Local GLB axis Y is up. Angles differ by the real ECEF curvature,
+   // but every flat road face (strip and round joint) faces the same sky.
+   for n in ns.chunks_exact(12){let y=f32::from_le_bytes(n[4..8].try_into().unwrap());assert!(y>0.999,"road GLB normal faces the wrong side: {y}");}
+  }
+  assert_eq!(vertices,60);
+ }
  #[test]fn drape_layer_order_does_not_move_physical_meshes(){
   use super::super::oblique_raster::Triangle;
   let mut m=Mesh::default();let v=[[0.,0.,4.],[1.,0.,4.],[0.,1.,4.]];

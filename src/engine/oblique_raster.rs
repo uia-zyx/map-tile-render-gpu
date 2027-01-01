@@ -223,7 +223,15 @@ impl Mesh {
         }
         for p in points.windows(2){let a=p[0];let b=p[1];let d=[b[0]-a[0],b[1]-a[1]];let l=d[0].hypot(d[1]);if l==0.{continue}
             let n=[-d[1]*width*0.5/l,d[0]*width*0.5/l];
-            self.quad([a[0]+n[0],a[1]+n[1],0.],[b[0]+n[0],b[1]+n[1],0.],[b[0]-n[0],b[1]-n[1],0.],[a[0]-n[0],a[1]-n[1],0.],color,order,false)?;
+            // The flat strip and its round joints are the same upward-
+            // facing road surface. Keep the existing diagonal/triangle
+            // order but reverse the strip winding (previously downward).
+            // Otherwise directional and geometry lighting create bright
+            // circles at segment starts and dark bands between them.
+            let al=[a[0]+n[0],a[1]+n[1],0.];let bl=[b[0]+n[0],b[1]+n[1],0.];
+            let br=[b[0]-n[0],b[1]-n[1],0.];let ar=[a[0]-n[0],a[1]-n[1],0.];
+            self.triangle([al,br,bl],color,order,false)?;
+            self.triangle([al,ar,br],color,order,false)?;
             // A bounded 8-gon joint prevents open cracks at bends.
             let r=width*0.5;for k in 0..8{let p1=k as f64*std::f64::consts::TAU/8.;let p2=(k+1) as f64*std::f64::consts::TAU/8.;
                 self.triangle([[a[0],a[1],0.],[a[0]+r*p1.cos(),a[1]+r*p1.sin(),0.],[a[0]+r*p2.cos(),a[1]+r*p2.sin(),0.]],color,order,false)?;
@@ -503,6 +511,21 @@ mod tests {
   m.truncate(1);m.triangle(v,[99;3],2,true).unwrap();assert!(!m.is_draped(1));
  }
  #[test]fn explicit_meshes_and_bounds(){let mut m=Mesh::default();m.terrain_grid([0.,0.],[10.,10.],2,2,&[0.,5.,8.,12.],[130,160,91],1).unwrap();m.obj("v 0 0 0\nv 5 0 0\nv 0 5 3\nf 1 2 3\n",[0.,0.,0.],1.,[200,140,110],2).unwrap();assert_eq!(m.triangles().len(),3);assert!(Camera::new(90,0).is_err());assert!(TileRect::new(23,0,0,1).is_err());assert!(m.obj("v 0 0 0\nf 1 2 3",[0.;3],1.,[0;3],1).is_err());}
+ #[test]fn flat_road_strip_and_round_joint_have_consistent_upward_lighting(){
+  let mut m=Mesh::default();m.road(&[[-40.,0.],[0.,0.],[45.,20.]],8.,[170,120,70],1).unwrap();
+  let rect=TileRect::new(19,(1<<18)-1,(1<<18)-1,2).unwrap();let camera=Camera::new(0,0).unwrap();
+  let mpp=metres_per_pixel(rect.z);let pixel=|x:f64,y:f64|(((256.-y/mpp).round()as usize)*512+(256.+x/mpp).round()as usize)*4;
+  let joint=pixel(-40.,0.);let segment=pixel(-20.,0.);
+  for light in [Lighting::Bright,Lighting::Dawn,Lighting::Sunset]{
+   let mut a=render_with_quality(&m,rect,camera,[1;3],light,1).unwrap();
+   assert_eq!(&a.rgba[joint..joint+4],&a.rgba[segment..segment+4],"same road material must not form bright circles at joints in {light:?}");
+   // CPU server uses geometry-light quality >=1 for these presets.
+   super::super::oblique_lighting::apply(&m,rect,camera,light,super::super::oblique_lighting::LightingOptions{quality:1,..Default::default()},&mut a.rgba).unwrap();
+   assert_eq!(&a.rgba[joint..joint+4],&a.rgba[segment..segment+4],"geometry normals must also agree");
+  }
+  assert_eq!(m.triangles().len(),20);
+  assert!(m.triangles().iter().all(|t|normal(t.vertices)[2]>0.&&!t.lit&&!t.shadow));
+ }
  #[test]fn building_material_sidecar_tracks_mesh_mutations(){
   use super::super::building_material::{BuildingMaterial,MaterialSurface};
   let mut m=Mesh::default();let v=[[0.,0.,1.],[2.,0.,1.],[2.,2.,1.]];
