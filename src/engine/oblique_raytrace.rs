@@ -299,6 +299,88 @@ pub fn apply_street_lighting(mesh:&Mesh,rect:TileRect,camera:Camera,light:Lighti
  Ok(metrics)
 }
 
+/// Add single-scattered lamp radiance to the already atmospherically shaded
+/// image. Each integration interval is the intersection of the actual camera
+/// segment and a finite source sphere; foreground triangle visibility clips
+/// the interval, and each scattering point is shadow-tested against the
+/// actual mesh. This is not a projected glow sprite or multiple scattering.
+/// The same deterministic native CPU pass is used by all surface backends.
+#[derive(Default,Debug)]pub struct LampFogMetrics{pub lamps:usize,pub view_rays:u64,pub scatter_samples:u64,pub visibility_rays:u64,pub illuminated_pixels:u64,pub tested_work:u64}
+const FOG_STEPS:usize=6;
+pub fn apply_street_fog(mesh:&Mesh,rect:TileRect,camera:Camera,light:Lighting,opt:super::oblique_weather::WeatherOptions,rgba:&mut[u8])->Result<LampFogMetrics,Error>{
+ let charge=|work:&mut u64,n:u64|->Result<(),Error>{*work+=n;if *work>MAX_WORK{Err(Error("3D local lamp fog work budget exceeded; zoom in"))}else{Ok(())}};
+ let mut metrics=LampFogMetrics::default();if light!=Lighting::Night||rect.z<STREET_LIGHT_MIN_ZOOM||opt.weather!=2||opt.intensity==0{return Ok(metrics)}
+ opt.validate()?;Camera::new(camera.tilt,camera.azimuth)?;TileRect::new(rect.z,rect.x,rect.y,rect.span)?.with_halo(rect.halo)?;
+ let size=rect.size();if rgba.len()!=size*size*4{return Err(Error("invalid 3D local fog buffer"))}
+ let lamps=LampIndex::new(mesh,rect,camera)?;metrics.lamps=lamps.lamps.len();
+ if lamps.cells.is_empty()||lamps.cells.iter().all(Vec::is_empty){return Ok(metrics)}
+ let m=metres_per_pixel(rect.z);let bvh=Bvh::new(mesh,camera,m);let dir=camera_dir(camera);let eye=mul(dir,-1.);let [ox,oy]=rect.origin();
+ let source_rgb=super::building_material::NightEmission::StreetLamp.radiance(true).map(f64::from);
+ let top=200_000.;let limit=if mesh.dem_surface(){f64::INFINITY}else{-top/dir[2]+EPS};
+ for y in 0..size{for x in 0..size{
+  let candidates=lamps.at(x,y);let i=(y*size+x)*4;if candidates.is_empty()||rgba[i+3]==0{continue}
+  let p=[((ox+x as i64)as f64+0.5)*m-WORLD,WORLD-((oy+y as i64)as f64+0.5)*m,0.];
+  let ray=Ray{origin:add(p,mul(dir,top/dir[2])),dir};metrics.view_rays+=1;
+  let Some(hit)=bvh.trace(ray,limit,None,false,&mut metrics.tested_work)?else{continue};
+  let surface=ray.at(hit.t);
+  // Use world-relative geometry so clipping and quadrature knots are
+  // identical across arbitrary metatile boundaries. Retain at most the
+  // four closest intersecting sources, with deterministic tie order.
+  let mut strongest=[(f64::INFINITY,usize::MAX,0.,0.);LAMP_NEIGHBORS];
+  for &idx in candidates{
+   charge(&mut metrics.tested_work,1)?;
+   let lamp=lamps.lamps[idx];let r=STREET_LIGHT_REACH_M*lamp.scale;
+   let delta=sub(lamp.center,surface);let center=dot(delta,eye);let d2=(dot(delta,delta)-center*center).max(0.);
+   if d2>=r*r{continue}
+   let span=(r*r-d2).sqrt();let lo=(center-span).max(0.);
+   // Lamp emits downward; clip exactly at the aperture plane and the
+   // camera-visible receiver, never integrate behind opaque geometry.
+   let hi=(center+span).min((lamp.center[2]-surface[2])/eye[2]);if hi<=lo{continue}
+   let distance=dot(delta,delta)-2.*center*center.clamp(lo,hi)+center.clamp(lo,hi).powi(2);
+   let rank=distance/(lamp.scale*lamp.scale);
+   for j in 0..LAMP_NEIGHBORS{if (rank,idx)<(strongest[j].0,strongest[j].1){for k in (j+1..LAMP_NEIGHBORS).rev(){strongest[k]=strongest[k-1];}strongest[j]=(rank,idx,lo,hi);break}}
+  }
+  // Positive-only scattering gives a safe unoccluded upper bound.
+  // If even that bound cannot alter the quantized RGB image, no shadow
+  // test can alter it either; avoid thousands of invisible shadow rays.
+  let mut samples=[([0.;3],[0.;3],0.,0.);FOG_STEPS*LAMP_NEIGHBORS];let mut len=0;let mut upper=0.;
+  for (_,idx,lo,hi) in strongest{if idx==usize::MAX{continue}
+   let lamp=lamps.lamps[idx];let step=(hi-lo)/FOG_STEPS as f64;
+   for n in 0..FOG_STEPS{
+    charge(&mut metrics.tested_work,1)?;metrics.scatter_samples+=1;
+    let sample=add(surface,mul(eye,lo+(n as f64+0.5)*step));let delta=sub(lamp.center,sample);let length=dot(delta,delta).sqrt();let distance=length/lamp.scale;
+    if distance<=0.05||distance>=STREET_LIGHT_REACH_M{continue}
+    let toward=mul(delta,length.recip());let emitter=toward[2].max(0.);if emitter==0.{continue}
+    let (sigma,column)=super::oblique_weather::local_fog_coefficients(sample,lamp.scale,opt);if sigma<=1e-8{continue}
+    // Single scattering with a modest forward phase (HG g=0.25),
+    // normalized over solid angle. The existing direct lamp power is
+    // diffuse irradiance convention, hence PI conversion here. Distance
+    // and extinction are physical metres, not screen pixels.
+    let cosine=dot(toward,dir).clamp(-1.,1.);let g=0.25f64;
+    let phase=(1.-g*g)/(4.*std::f64::consts::PI*(1.+g*g-2.*g*cosine).powf(1.5));
+    let cutoff=(1.-(distance/STREET_LIGHT_REACH_M).powi(2)).powi(2);
+    let (mid_sigma,_)=super::oblique_weather::local_fog_coefficients(mul(add(sample,lamp.center),0.5),lamp.scale,opt);
+    let transmission=(-mid_sigma*distance-column/eye[2]).exp();
+    let weight=std::f64::consts::PI*LAMP_POWER*emitter*cutoff/(distance*distance+1.)*phase*transmission*(1.-(-sigma*step/lamp.scale).exp());
+    if weight<1e-7{continue}
+    samples[len]=(sample,toward,length,weight);len+=1;upper+=weight;
+   }
+  }
+  if upper<=0.{continue}
+  let original=[rgba[i],rgba[i+1],rgba[i+2]];let base=original.map(linear);
+  if (0..3).all(|k|srgb(base[k]+upper*source_rgb[k])==original[k]){continue}
+  let mut result=0.;
+  for &(point,toward,length,weight) in &samples[..len]{
+   metrics.visibility_rays+=1;
+   if bvh.trace(Ray{origin:add(point,mul(toward,EPS*8.)),dir:toward},(length-EPS*16.).max(0.),None,true,&mut metrics.tested_work)?.is_none(){result+=weight;}
+  }
+  if result<=0.{continue}
+  let next=std::array::from_fn::<_,3,_>(|k|srgb(base[k]+result*source_rgb[k]));
+  if next!=original{rgba[i..i+3].copy_from_slice(&next);metrics.illuminated_pixels+=1;}
+ }}
+ Ok(metrics)
+}
+
 fn base_color(mesh:&Mesh,h:Hit,p:V)->[u8;3]{
  let t=&mesh.triangles()[h.index];
  let mut c=t.color;
@@ -606,6 +688,35 @@ fn render_pbr_inner(mesh:&Mesh,rect:TileRect,camera:Camera,background:[u8;3],lig
 }
 #[cfg(test)]mod tests{
  use super::*;
+
+ #[test]fn street_lamp_fog_scattering_is_finite_shadowed_and_seam_stable(){
+  use super::super::{oblique_raster as r,oblique_weather::{self,WeatherOptions},scene_assets::{Asset,AssetPlacement,Placement,PlacementBudget}};
+  let scene=|emitting:bool,wall:bool,roof:bool|{
+    let mut mesh=Mesh::default();mesh.quad([-32.,-32.,0.],[32.,-32.,0.],[32.,32.,0.],[-32.,32.,0.],[180,178,170],2,false).unwrap();
+    if emitting{let asset=AssetPlacement{asset:Asset::Streetlight,placement:Placement::Points,spacing_m:12.,height_m:6.,seed:4,min_zoom:18,detail_zoom:18};assert!(PlacementBudget::default().point_grounded_heading(&asset,[-4.,0.],19,3,None,&mut mesh,None,None).unwrap());}
+    if wall{mesh.quad([0.,-13.,0.],[0.,13.,0.],[0.,13.,9.],[0.,-13.,9.],[90;3],4,true).unwrap();}
+    if roof{mesh.quad([-11.,-2.,9.],[-4.5,-2.,9.],[-4.5,2.,9.],[-11.,2.,9.],[90;3],4,true).unwrap();}
+    mesh
+  };
+  let mesh=scene(true,false,false);let blocked=scene(true,true,false);let rooftop=scene(true,false,true);let empty=scene(false,false,false);
+  let mid=1<<18;let rect=r::TileRect::new(19,mid-1,mid-1,2).unwrap();let camera=r::Camera::new(0,135).unwrap();let fog=WeatherOptions{weather:2,intensity:100,season:0,seed:42};let light=r::Lighting::Night;
+  let baseline=|m:&Mesh,t:r::TileRect,cam:r::Camera|{let mut rgba=r::render_with_quality(m,t,cam,[120;3],light,1).unwrap().rgba;apply_street_lighting(m,t,cam,light,&mut rgba).unwrap();oblique_weather::apply(t,cam,light,fog,&mut rgba).unwrap();rgba};
+  let before=baseline(&mesh,rect,camera);let mut after=before.clone();let metrics=apply_street_fog(&mesh,rect,camera,light,fog,&mut after).unwrap();
+  assert_eq!(metrics.lamps,1);assert!(metrics.illuminated_pixels>100&&metrics.visibility_rays>0&&metrics.tested_work<=MAX_WORK);
+  let coords=|p:[f64;2]|{let m=metres_per_pixel(rect.z);let [x,y]=rect.origin();let px=((p[0]+WORLD)/m-x as f64).floor()as usize;let py=((WORLD-p[1])/m-y as f64).floor()as usize;(py*rect.size()+px)*4};
+  let near=coords([-5.,0.]);let across=coords([1.,0.]);let far=coords([27.,0.]);
+  let changed=before.chunks_exact(4).zip(after.chunks_exact(4)).filter(|(a,b)|a!=b).count();let max=before.chunks_exact(4).zip(after.chunks_exact(4)).map(|(a,b)|b[0].saturating_sub(a[0])).max().unwrap();
+  eprintln!("street fog: {:?}; near red {} -> {}; across {} -> {}; changed {changed} max {max}",metrics,before[near],after[near],before[across],after[across]);
+  assert!(after[near]>before[near]);assert!(after[across]>before[across]);assert_eq!(&after[far..far+4],&before[far..far+4]);
+  let wall_before=baseline(&blocked,rect,camera);let mut wall_after=wall_before.clone();apply_street_fog(&blocked,rect,camera,light,fog,&mut wall_after).unwrap();assert_eq!(&wall_before[across..across+4],&wall_after[across..across+4]);assert!(wall_after[near]>wall_before[near]);
+  let roof_before=baseline(&rooftop,rect,camera);let mut roof_after=roof_before.clone();apply_street_fog(&rooftop,rect,camera,light,fog,&mut roof_after).unwrap();assert_eq!(&roof_before[near..near+4],&roof_after[near..near+4],"camera ray cannot integrate fog behind foreground roof");
+  for (m,l,o) in [(&empty,light,fog),(&mesh,r::Lighting::Day,fog),(&mesh,light,WeatherOptions{weather:0,..fog}),(&mesh,light,WeatherOptions{intensity:0,..fog})]{let mut same=before.clone();assert_eq!(apply_street_fog(m,rect,camera,l,o,&mut same).unwrap().tested_work,0);assert_eq!(same,before);}
+  for cam in [camera,r::Camera::new(45,135).unwrap()]{
+   let mut whole=baseline(&mesh,rect,cam);apply_street_fog(&mesh,rect,cam,light,fog,&mut whole).unwrap();
+   for dy in 0..2u32{for dx in 0..2u32{let tile=r::TileRect::new(19,mid-1+dx,mid-1+dy,1).unwrap();let mut part=baseline(&mesh,tile,cam);apply_street_fog(&mesh,tile,cam,light,fog,&mut part).unwrap();for yy in 0..256usize{let src=((dy as usize*256+yy)*512+dx as usize*256)*4;assert_eq!(&part[yy*1024..(yy+1)*1024],&whole[src..src+1024]);}}}
+  }
+  if let Ok(dir)=std::env::var("RUSTMAP_LAMP_FOG_PROOF_DIR"){let dir=std::path::Path::new(&dir);std::fs::create_dir_all(dir).unwrap();for (name,rgba) in [("before",&before),("after",&after),("wall-before",&wall_before),("wall-after",&wall_after),("roof-before",&roof_before),("roof-after",&roof_after)]{image::save_buffer(dir.join(format!("{name}.png")),rgba,rect.size() as u32,rect.size() as u32,image::ColorType::Rgba8).unwrap();}}
+ }
 
  #[test]fn street_lamp_direct_transfer_is_world_stable_occluded_and_night_only(){
   use super::super::{oblique_raster as r,scene_assets::{Asset,AssetPlacement,Placement,PlacementBudget},building_material::NightEmission};

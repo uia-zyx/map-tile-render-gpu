@@ -468,6 +468,19 @@ impl RayAtmosphere{
   }))
  }
 }
+/// Extinction in the same synthetic low atmospheric layer used by the
+/// hit-aware weather integrator. Per-metre coefficient and local vertical
+/// column above the sample; horizontal density is held locally constant
+/// along the column (not a measured atmospheric profile).
+pub(super) fn local_fog_coefficients(point:[f64;3],scale:f64,opt:WeatherOptions)->(f64,f64){
+ if opt.weather!=2||opt.intensity==0{return (0.,0.)}
+ let h=(point[2]/scale).max(0.);if h>=1600.{return (0.,0.)}
+ let horizontal=f64::from(0.5+noise(point[0],point[1],3200.,opt.seed.wrapping_add(51)));
+ let k=0.008*f64::from(opt.intensity)/100.*horizontal;
+ let low=(-h/35.).exp();let high=(-h/260.).exp();
+ let taper=f64::from(smooth(((1600.-h)/280.)as f32));
+ (k*(0.85*low+0.15*high)*taper,k*(0.85*35.*low+0.15*260.*high)*taper)
+}
 /// Apply after geometry lighting and before the sensor. Native CPU
 /// volume is evaluated on a globally anchored, scale-aware lattice and
 /// interpolated. No-data/coverage alpha is untouched. The ground projection
