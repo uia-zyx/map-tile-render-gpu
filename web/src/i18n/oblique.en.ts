@@ -1,4 +1,15 @@
 export default {
+ 'Очередь рендера занята, ожидаем…':'Render queue busy, waiting…',
+ 'Очередь рендера занята. Повторите через несколько секунд.':'Render queue busy. Try again in a few seconds.',
+ 'Геометрия за границей тайла получена из SQL того же поколения.':'Geometry beyond the tile was retrieved from SQL of the same generation.',
+
+ 'Live 3D требует источник z11 или подробнее. Увеличьте максимальный зум Tegola или используйте SQL без кеша.':'Live 3D requires source zoom 11 or higher. Increase the Tegola maximum zoom or use direct SQL.',
+ 'В этой области нет поддерживаемой 3D-геометрии. Уменьшите зум или выберите соседнюю область.':'No supported 3D geometry in this area. Zoom out or choose a neighboring region.',
+ 'Физический зум Tegola':'Tegola physical source zoom',
+ 'Показана более крупная область':'Showing a larger source region',
+ 'Часть слоёв плоская: нет полной геометрии Tegola. Для объёма используйте полный источник или SQL.':'Some layers are flat: Tegola lacks complete geometry. For extruded buildings, use a complete geometry source or direct SQL.',
+ 'Нет измеренного рельефа в этой области. Показаны только плоские векторные данные.':'No measured terrain in this area. Only flat vector data is shown.',
+
  '3D-тайлы':'3D tiles','3D PNG':'3D PNG','День':'Day','Ночь':'Night','Освещение':'Lighting','Наклон 3D':'3D tilt','Азимут камеры':'Camera azimuth','Оценка высоты, м':'Estimated height, m',
  'Экспериментальный CPU · сохранённые стили':'Experimental CPU · saved styles','3D-объекты':'3D objects','Тип 3D-объекта':'3D object type','Авто по данным':'Auto from data','Плоская поверхность':'Flat surface','3D-здание':'3D building','3D-дерево':'3D tree','Скрыть в 3D':'Hide in 3D','Поле высоты':'Height field','Поле этажности':'Building levels field','Высота этажа, м':'Floor height, m','Заданная высота, м':'Fixed height, m','Оценка при отсутствии высоты':'Estimate if height is missing','Цвет 3D-объекта':'3D object color','Использовать отдельный цвет':'Use separate color','Сохраните проект, чтобы изменить 3D-тайлы.':'Save the project to update 3D tiles.',
  'Экспериментальные 3D · серверные стили':'Experimental 3D · server styles','PBR-материал (GPU)':'PBR material (GPU)','Автоматический материал':'Automatic material','Нейтральный':'Neutral','Вода':'Water','Трава':'Grass','Почва':'Ground','Камень / фасад':'Masonry / facade','Асфальт':'Asphalt','Без освещения':'Unlit','Шероховатость':'Roughness','Металличность':'Metallic','Окклюзия':'Occlusion','Сила рельефа нормалей':'Normal bump strength','Свечение R / G / B':'Emission R / G / B','Свечение':'Emission','PBR работает в GPU-режиме; смещение высоты требует сетки DEM.':'PBR uses GPU mode; vertex displacement requires a DEM mesh.',

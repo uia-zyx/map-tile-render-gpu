@@ -957,6 +957,7 @@ pub struct Scene {
     metadata: SceneMetadata,
     _large_source_budget:Option<Arc<crate::sources::LargeTileBudget>>,
     native_measured:bool,
+    auto_volume:bool,
 }
 /// Only caller-approved scalar fields; no IDs, nested tag dictionaries,
 /// foreign members or arbitrary raw source properties.
@@ -1152,6 +1153,7 @@ impl Scene {
         anyhow::ensure!(measures.as_ref().is_none_or(|v|v.len()==0),"unused generation-validated line measures");
         let mut count = 0usize;
         let mut parts = [0usize; 3];
+        let mut auto_volume=false;
         let mut items = Vec::with_capacity(shapes.len());
         for (order, (shape, (building, properties,native_measure))) in shapes.into_iter().zip(flags).enumerate() {
             let mut lo = [f64::INFINITY; 2];
@@ -1184,6 +1186,11 @@ impl Scene {
                 return Err(anyhow::Error::new(crate::source_failure::SourceFailure(crate::source_failure::SourceFailureKind::FeatureBudget)).context("source has too many vertices"));
             }
             if lo[0].is_finite() {
+                if !auto_volume{auto_volume=match &shape{
+                    Shape::Polygon{..}=>building,
+                    Shape::Point(_)=>feature_property(&properties,"natural").and_then(|v|v.as_str())==Some("tree"),
+                    Shape::Line(_)=>false,
+                };}
                 parts[match &shape {
                     Shape::Point(_) => 0,
                     Shape::Line(_) => 1,
@@ -1213,7 +1220,7 @@ impl Scene {
         };
         Ok(Self {
             tree: RTree::bulk_load(items),
-            _large_source_budget:reservation,native_measured,
+            _large_source_budget:reservation,native_measured,auto_volume,
             metadata: SceneMetadata {
                 geometry_type,
                 feature_count,
@@ -1233,7 +1240,7 @@ impl Scene {
         let vertices=|i:&Item|match &i.shape{Shape::Point(_)=>1,Shape::Line(l)=>l.len(),Shape::Polygon{rings,..}=>rings.iter().map(Vec::len).sum()};
         let mut total=0usize;
         for (tree,shift) in [(&self.tree,0),(&overlay.tree,offset)] {for i in tree.iter(){total=total.saturating_add(vertices(i));if total>MAX_VERTICES{return Err(anyhow::Error::new(crate::source_failure::SourceFailure(crate::source_failure::SourceFailureKind::FeatureBudget)).context("source has too many vertices"));}let mut item=i.clone();item.order=item.order.saturating_add(shift);items.push(item);}}
-        Ok(Self{tree:RTree::bulk_load(items),_large_source_budget:self._large_source_budget.clone(),native_measured:self.native_measured,metadata:SceneMetadata{geometry_type:if a.geometry_type=="Unknown"{b.geometry_type}else{a.geometry_type},feature_count:a.feature_count+b.feature_count,point_parts:a.point_parts+b.point_parts,line_parts:a.line_parts+b.line_parts,polygon_parts:a.polygon_parts+b.polygon_parts}})
+        Ok(Self{tree:RTree::bulk_load(items),_large_source_budget:self._large_source_budget.clone(),native_measured:self.native_measured,auto_volume:self.auto_volume||overlay.auto_volume,metadata:SceneMetadata{geometry_type:if a.geometry_type=="Unknown"{b.geometry_type}else{a.geometry_type},feature_count:a.feature_count+b.feature_count,point_parts:a.point_parts+b.point_parts,line_parts:a.line_parts+b.line_parts,polygon_parts:a.polygon_parts+b.polygon_parts}})
     }
     /// Conservative retained heap charge for a processed scene. Includes all
     /// ring/triangle capacities, recursively allocated attributes and generous
@@ -1254,6 +1261,24 @@ impl Scene {
     pub fn metadata(&self) -> SceneMetadata {
         self.metadata
     }
+    /// Potential volume from the loaded original geometry, computed just once
+    /// on ingestion. A flat background polygon does not count as a 3D source.
+    pub fn oblique_volume_capable(&self,style:&Style,building_hint:bool)->bool{
+        use super::{oblique_scene::Role,scene_assets::Placement};
+        let m=self.metadata;let opts=style.scene3d.as_ref();
+        let role=opts.map_or(Role::Auto,|v|v.role);
+        if role==Role::Omit{return false;}
+        if opts.and_then(|v|v.assets.as_ref()).is_some_and(|a|match a.placement{
+            Placement::Points=>m.point_parts>0,Placement::Scatter=>m.polygon_parts>0,
+        }){return true;}
+        match role{
+            Role::Building=>m.polygon_parts>0,
+            Role::Tree=>m.point_parts>0,
+            Role::Auto=>self.auto_volume||building_hint&&m.polygon_parts>0,
+            Role::Ground|Role::Omit=>false,
+        }
+    }
+
 
     /// Bounded schema hints from the already loaded, authorized local vector
     /// scene. No filesystem access, geometry coordinates, feature IDs or raw
@@ -5585,5 +5610,22 @@ mod expression_geometry_tests {
         assert!(style.expressions.as_ref().unwrap().opacity.is_some());
         style.validate().unwrap();
         assert!(!style.mvt_supported(5));
+    }
+}
+
+#[cfg(test)]
+mod live_volume_capability_tests{
+    use super::*;
+    #[test]
+    fn plain_paper_cannot_disable_clipped_source_cap(){
+        let plain=Scene::new(r#"{"type":"Feature","properties":{},"geometry":{"type":"Polygon","coordinates":[[[0.0,0.0],[0.001,0.0],[0.001,0.001],[0.0,0.0]]]}}"#.parse().unwrap()).unwrap();
+        let building=Scene::new(r#"{"type":"Feature","properties":{"building":"yes"},"geometry":{"type":"Polygon","coordinates":[[[0.0,0.0],[0.001,0.0],[0.001,0.001],[0.0,0.0]]]}}"#.parse().unwrap()).unwrap();
+        let style=Style::default();
+        assert!(!plain.oblique_volume_capable(&style,false));
+        assert!(plain.oblique_volume_capable(&style,true));
+        assert!(building.oblique_volume_capable(&style,false));
+        assert!(plain.joined_drawing(&building,"Polygon").unwrap().oblique_volume_capable(&style,false));
+        let ground=Style{scene3d:Some(super::super::oblique_scene::SceneStyle{role:super::super::oblique_scene::Role::Ground,..Default::default()}),..Default::default()};
+        assert!(!building.oblique_volume_capable(&ground,false));
     }
 }

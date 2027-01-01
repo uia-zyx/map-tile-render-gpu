@@ -12,7 +12,7 @@ use futures_util::StreamExt;
 use serde_json::{json, Value};
 use std::{
     collections::{HashMap, VecDeque},
-    sync::{Arc, Mutex, OnceLock},
+    sync::{Arc, Mutex, OnceLock, atomic::{AtomicBool, Ordering}},
     time::{Duration, Instant},
 };
 use tokio::sync::Notify;
@@ -149,6 +149,7 @@ struct QueueState {
     rejected: u64,
     timed_out: u64,
     cancelled: u64,
+    disconnected_admitted: u64,
     wait_ms: u64,
     limit:usize,
     healthy:u8,
@@ -247,7 +248,7 @@ impl Admission {
         tracing::debug!(target: super::observability::TARGET, request_id=super::observability::request_id(),
             class=class.name(), queue_wait_ms=super::observability::milliseconds(start.elapsed()),
             active=state.active, queued=state.bulk.len()+state.interactive.len(), "render_admitted");
-        Arc::new(Lease { owner: self.clone(), class,completed_ok:std::sync::atomic::AtomicBool::new(false) })
+        Arc::new(Lease { owner: self.clone(), class,completed_ok:AtomicBool::new(false),client:Arc::new(ClientCancellation::default()) })
     }
     async fn acquire(self: &Arc<Self>, class: Class) -> Result<Arc<Lease>, Reject> {
         let start = Instant::now();
@@ -326,7 +327,7 @@ impl Admission {
             "interactive_burst": self.config.burst, "active": s.active,
             "active_bulk": s.active_bulk, "active_prefetch":s.active_prefetch,"prefetch_admitted":s.prefetch_admitted,"prefetch_skipped":s.prefetch_skipped,"queued_interactive": s.interactive.len(),
             "queued_bulk": s.bulk.len(), "admitted": s.admitted, "rejected": s.rejected,
-            "timed_out": s.timed_out, "cancelled_queued": s.cancelled, "total_queue_wait_ms": s.wait_ms,
+            "timed_out": s.timed_out, "cancelled_queued": s.cancelled, "disconnected_admitted":s.disconnected_admitted, "total_queue_wait_ms": s.wait_ms,
         })
     }
 }
@@ -348,7 +349,34 @@ impl Waiter {
 }
 impl Drop for Waiter { fn drop(&mut self) { self.remove(false); } }
 
-pub(crate) struct Lease { owner: Arc<Admission>, class: Class,completed_ok:std::sync::atomic::AtomicBool }
+/// A client disconnect is a cooperative stop request, never proof native work
+/// has stopped. Only safe wait points and phase boundaries observe this flag.
+#[derive(Default)]
+pub(crate) struct ClientCancellation { cancelled:AtomicBool, changed:Notify }
+impl ClientCancellation {
+    pub(crate) fn is_cancelled(&self)->bool { self.cancelled.load(Ordering::Acquire) }
+    fn cancel(&self) {
+        self.cancelled.store(true,Ordering::Release);
+        self.changed.notify_waiters();
+    }
+    async fn cancelled(&self) {
+        let wake=self.changed.notified();
+        tokio::pin!(wake);
+        wake.as_mut().enable();
+        if !self.is_cancelled(){wake.await;}
+    }
+}
+struct DisconnectWatch { owner:Arc<Admission>, client:Arc<ClientCancellation>, armed:bool }
+impl Drop for DisconnectWatch {
+    fn drop(&mut self){
+        if self.armed{
+            self.client.cancel();
+            let mut s=self.owner.state.lock().unwrap();
+            s.disconnected_admitted=s.disconnected_admitted.saturating_add(1);
+        }
+    }
+}
+pub(crate) struct Lease { owner: Arc<Admission>, class: Class,completed_ok:AtomicBool,client:Arc<ClientCancellation> }
 impl Drop for Lease {
     fn drop(&mut self) {
         let feedback=if self.class==Class::Interactive{self.owner.config.resources.map(|r|(map_tile_render_gpu::postgis_pool_pressure(),r.memory_pressure()))}else{None};
@@ -396,6 +424,21 @@ tokio::task_local! { static ACTIVE_LEASE: Arc<Lease>; }
 /// An export producer outlives the HTTP handler. Retain the same admission
 /// lease there so that aborting its response body cannot release it early.
 pub(crate) fn retain() -> Option<Arc<Lease>> { ACTIVE_LEASE.try_with(Arc::clone).ok() }
+/// Capturable by native workers; the parent handler still owns the lease until
+/// the worker joins. The token grants no new admission and no data authority.
+pub(crate) fn client_cancellation()->Option<Arc<ClientCancellation>>{
+    ACTIVE_LEASE.try_with(|lease|lease.client.clone()).ok()
+}
+pub(crate) fn client_cancelled()->bool{
+    ACTIVE_LEASE.try_with(|lease|lease.client.is_cancelled()).unwrap_or(false)
+}
+/// Use exclusively for cancellation-safe *acquisition* futures (mutex/semaphore
+/// waits). Never wrap GDAL, SQL source loads, GPU or spawn_blocking work here.
+pub(crate) async fn client_wait<F:std::future::Future>(future:F)->Option<F::Output>{
+    if let Some(client)=client_cancellation(){
+        tokio::select!{biased; _=client.cancelled()=>None,result=future=>Some(result)}
+    }else{Some(future.await)}
+}
 tokio::task_local! { static INHERITED_PREFETCH: bool; }
 pub(crate) fn is_prefetch()->bool{
     ACTIVE_LEASE.try_with(|lease|lease.class==Class::Prefetch).unwrap_or(false)
@@ -512,7 +555,10 @@ pub(crate) async fn guard(State(queue): State<Arc<Admission>>, req: Request, nex
     // Once admitted, do not pretend cancellation stopped native GPU/GDAL or
     // spawn_blocking work. Detached handler keeps its lease until it returns.
     // Queued futures, on the other hand, drop immediately on client disconnect.
-    match tokio::spawn(super::observability::inherited(async move {
+    // The outer HTTP future owns only a disconnect watch. Dropping it signals
+    // detached cooperative handlers, but does not drop their active lease.
+    let mut watch=DisconnectWatch{owner:queue.clone(),client:lease.client.clone(),armed:true};
+    let joined=tokio::spawn(super::observability::inherited(async move {
         let mut response = ACTIVE_LEASE.scope(lease.clone(), next.run(req)).await;
         lease.completed_ok.store(response.status().is_success()&&!response.headers().contains_key("x-map-partial"),std::sync::atomic::Ordering::Relaxed);
         if matches!(response.status(), StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE) && !response.headers().contains_key(header::RETRY_AFTER) {
@@ -529,7 +575,9 @@ pub(crate) async fn guard(State(queue): State<Arc<Admission>>, req: Request, nex
             response = Response::from_parts(parts, Body::from_stream(stream));
         }
         response
-    })).await {
+    })).await;
+    watch.armed=false;
+    match joined {
         Ok(response) => response,
         Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error":"Render task failed"}))).into_response(),
     }
@@ -713,4 +761,45 @@ mod tests {
         release.notify_one();
         until(|| q.snapshot()["active"] == 0).await;
     }
+    #[tokio::test]
+    async fn disconnected_3d_waiter_releases_only_its_slot_and_native_work_keeps_lease(){
+        use axum::{routing::get,Router};
+        use tower::ServiceExt;
+        let q=test_queue(2,8,500,2);
+        let cold=Arc::new(tokio::sync::Mutex::new(()));
+        let native_started=Arc::new(Notify::new());
+        let release_native=Arc::new(Notify::new());
+        let later=Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let cold2=cold.clone();let started2=native_started.clone();let release2=release_native.clone();let later2=later.clone();
+        let app=Router::new().route("/tiles3d/{z}/{x}/{y}",get(move ||{
+            let cold=cold2.clone();let started=started2.clone();let release=release2.clone();let later=later2.clone();
+            async move {
+                let Some(_cold)=client_wait(cold.lock()).await else{return "cancelled waiting"};
+                // Simulates a running non-cancellable native/source operation.
+                started.notify_one();release.notified().await;
+                if client_cancelled(){return "cancelled before next stage"}
+                later.fetch_add(1,Ordering::Relaxed);"done"
+            }
+        })).route("/tiles/{id}/{z}/{x}/{y}",get(||async{"2d"}))
+          .layer(axum::middleware::from_fn_with_state(q.clone(),guard));
+        let req=||Request::builder().uri("/tiles3d/12/123/456.png").body(Body::empty()).unwrap();
+        let running=tokio::spawn(app.clone().oneshot(req()));
+        native_started.notified().await;
+        let waiting=tokio::spawn(app.clone().oneshot(req()));
+        until(||q.snapshot()["active"]==2).await;
+        waiting.abort();assert!(waiting.await.err().unwrap().is_cancelled());
+        until(||q.snapshot()["active"]==1).await;
+        assert_eq!(q.snapshot()["disconnected_admitted"],1);
+        // Foreground 2D can proceed even before the old native stage finishes.
+        let response=tokio::time::timeout(Duration::from_millis(100),app.clone().oneshot(Request::builder().uri("/tiles/a/1/1/1").body(Body::empty()).unwrap())).await.unwrap().unwrap();
+        assert_eq!(response.status(),StatusCode::OK);
+        running.abort();assert!(running.await.err().unwrap().is_cancelled());
+        assert_eq!(q.snapshot()["active"],1,"must not release native stage early");
+        release_native.notify_one();
+        until(||q.snapshot()["active"]==0).await;
+        assert_eq!(later.load(Ordering::Relaxed),0,"no obsolete next stage");
+        assert_eq!(q.snapshot()["disconnected_admitted"],2);
+    }
+
 }
+

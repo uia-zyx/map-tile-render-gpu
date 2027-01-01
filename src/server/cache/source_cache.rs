@@ -389,6 +389,67 @@ fn query_context(app:&Shared,idx:usize,identity:SourceIdentity,bbox:[f64;4],zoom
 pub(super) fn saved_composite_bbox(style:&map_tile_render_gpu::geometry::Style,tile:map_tile_render_gpu::tile::Tile)->[f64;4]{
     tile.lonlat_bounds(style.query_padding_for_zoom(tile.z).max(map_tile_render_gpu::shared_overlay::SHARED_QUERY_PADDING))
 }
+/// 3D-only source acquisition. A full projected scene cannot shrink its
+/// source halo to fit a 2D MVT buffer. Online immutable managed sources may
+/// use the same authorized catalog table/filter and actual-zoom selection.
+/// The caller receives explicit provenance and MUST NOT cache the final
+/// render under the native Tegola cache identity when this path was used.
+pub(super) async fn fetch_oblique_vector(app:&Shared,idx:usize,bbox:[f64;4],view:map_tile_render_gpu::tile::Tile,memo:&FailureMemo)->Result<(FetchedVector,bool),SourceRenderFailure>{
+    let cancelled=||SourceRenderFailure::Fatal(super::ApiErrorData::typed(axum::http::StatusCode::SERVICE_UNAVAILABLE,"3D request cancelled by disconnected client","render_cancelled",true));
+    if super::admission::client_cancelled(){return Err(cancelled());}
+    let layer=&app.layers[idx];
+    let style=&layer.cfg.style;
+    let zoom=style.feature_zoom.as_ref().map(|r|(r,view.z));
+    if layer.cfg.source_store.is_some()||!super::tegola_live::required(app,layer){
+        return fetch_vector_diagnostic_with_tile(app,idx,bbox,zoom,None,false,Some(memo),Some(view),None,None).await.map(|raw|(raw,false));
+    }
+    let started=Instant::now();
+    let runtime=super::tegola_live::active(app).map_err(SourceRenderFailure::Fatal)?;
+    match runtime.source(app,idx,view,bbox,style,Some(memo.tegola_memo())).await{
+        Ok(data)=>{
+            let at=Instant::now();memo.record_oldest_hit(at);memo.record_deadline(at,Duration::from_secs(86400));
+            super::observability::layer_stage("postgis_source",&layer.cfg.id,idx,started.elapsed(),"tegola_cache");
+            Ok((data,false))
+        },
+        Err(error)=>{
+            // A disconnected request may finish its already-started source
+            // read, but must not start a second SQL halo query afterwards.
+            if super::admission::client_cancelled(){return Err(cancelled());}
+            if !runtime.authorize_oblique_halo_sql(app,idx,view,bbox,style,&error).map_err(|e|SourceRenderFailure::Fatal(super::tegola_live::source_error(app,Some(idx),view,e)))?{
+                return Err(super::tegola_live::source_failure(app,idx,view,error,Some(memo.tegola_memo())));
+            }
+            let binding=layer.catalog_leaf.as_ref().ok_or_else(||SourceRenderFailure::Fatal(bad("missing authorized 3D catalog binding")))?;
+            let dsn=layer.dsn.as_deref().ok_or_else(||SourceRenderFailure::Fatal(bad("missing authorized 3D source")))?;
+            let simplify=overview_effective_simplification(layer,style,view.z);
+            let area=overview_bbox_threshold(style,view.z,simplify);
+            if super::admission::client_cancelled(){return Err(cancelled());}
+            let cache=&app.source_cache;
+            cache.queries.fetch_add(1,Ordering::Relaxed);
+            // Do not tighten or truncate the oblique bbox, and use the ordinary
+            // bounded SQL decoder, never expanded render admission.
+            let data=sources::postgis_composite_data(dsn,&binding.table,bbox,None,binding.filter.as_ref(),zoom,simplify,area).await;
+            let mut data=data.map_err(|e|{
+                cache.failures.fetch_add(1,Ordering::Relaxed);
+                super::observability::layer_stage("postgis_source",&layer.cfg.id,idx,started.elapsed(),"oblique_sql_halo_error");
+                super::observability::source_failed(&layer.cfg.id,idx,super::observability::source_error(&e));
+                SourceRenderFailure::Fatal(fail(e).at("postgis_source",Some(&layer.cfg.id)))
+            })?;
+            if super::admission::client_cancelled(){
+                // The bounded SQL query reached a successful result; discard
+                // it without further canonicalization or geometry assembly.
+                cache.completed.fetch_add(1,Ordering::Relaxed);
+                return Err(cancelled());
+            }
+            runtime.verify_stamp(app).map_err(|e|SourceRenderFailure::Fatal(super::tegola_live::source_error(app,Some(idx),view,e)))?;
+            canonicalize(&mut data.geojson);
+            cache.completed.fetch_add(1,Ordering::Relaxed);
+            super::observability::layer_stage("postgis_source",&layer.cfg.id,idx,started.elapsed(),"oblique_sql_halo_fallback");
+            tracing::info!(target:"map_tile_render_gpu::oblique",request_id=super::observability::request_id(),layer=super::observability::safe_id(&layer.cfg.id),z=view.z,x=view.x,y=view.y,"authorized managed SQL 3D halo fallback; not a Tegola cache hit");
+            let raw=if !data.cacheable{let reservation=data.large_budget.take().ok_or_else(||SourceRenderFailure::Fatal(fail(anyhow::anyhow!("large ordinary source missing reservation"))))?;FetchedVector::reserved(data.geojson,reservation)}else{FetchedVector::plain(data.geojson)};
+            Ok((raw,true))
+        }
+    }
+}
 /// Render-only payload. Managed regional projects require an active Tegola generation; external direct sources remain uncached.
 pub(super) async fn fetch_vector_diagnostic_with_tile(app:&Shared,idx:usize,bbox:[f64;4],zoom:Option<(&FeatureZoom,u8)>,mask_filter:Option<&MaskFilter>,fresh:bool,memo:Option<&FailureMemo>,tile:Option<map_tile_render_gpu::tile::Tile>,group:Option<&GroupBatch>,style:Option<&map_tile_render_gpu::geometry::Style>)->Result<FetchedVector,SourceRenderFailure>{
     let l = &app.layers[idx];

@@ -14,6 +14,7 @@ on:
       - 'tests/tegola_mask_atlas_live.py'
       - 'tests/tegola_original_rich_live.py'
       - 'tests/tegola_scheduled_original_live.py'
+      - 'tests/tegola_oblique_halo_live.py'
       - 'tests/tegola_page_sql_perf.py'
       - 'tests/tegola_page_viewport_selection.py'
       - 'src/server/project_services/tegola_original_sql.rs'
@@ -210,6 +211,7 @@ jobs:
           MAP_REGION_DSN="$MAP_TILE_TEST_POSTGIS_DSN" MAP_POSTGIS_FINAL_STATIC_GENERATION=0123456789abcdef MAP_POSTGIS_FINAL_STATIC_POINTER="$RUNNER_TEMP/managed-property-active" "$RUNNER_TEMP/tegola-python/bin/python" tests/tegola_original_rich_live.py target/debug/map-tile-render-gpu "$RUNNER_TEMP/rms-tegola-ipc" "$container" "$RUNNER_TEMP/tegola-original-rich"
           MAP_TEGOLA_ADAPTIVE_XYZ=0 MAP_REGION_DSN="$MAP_TILE_TEST_POSTGIS_DSN" MAP_POSTGIS_FINAL_STATIC_GENERATION=0123456789abcdef MAP_POSTGIS_FINAL_STATIC_POINTER="$RUNNER_TEMP/managed-property-active" "$RUNNER_TEMP/tegola-python/bin/python" tests/tegola_original_rich_live.py target/debug/map-tile-render-gpu "$RUNNER_TEMP/rms-tegola-ipc" "$container" "$RUNNER_TEMP/tegola-original-rich-legacy-control"
           MAP_REGION_DSN="$MAP_TILE_TEST_POSTGIS_DSN" MAP_POSTGIS_FINAL_STATIC_GENERATION=0123456789abcdef MAP_POSTGIS_FINAL_STATIC_POINTER="$RUNNER_TEMP/managed-property-active" "$RUNNER_TEMP/tegola-python/bin/python" tests/tegola_scheduled_original_live.py target/debug/map-tile-render-gpu "$RUNNER_TEMP/rms-tegola-ipc" "$container" "$RUNNER_TEMP/tegola-scheduled-original"
+          MAP_REGION_DSN="$MAP_TILE_TEST_POSTGIS_DSN" MAP_POSTGIS_FINAL_STATIC_GENERATION=0123456789abcdef MAP_POSTGIS_FINAL_STATIC_POINTER="$RUNNER_TEMP/managed-property-active" "$RUNNER_TEMP/tegola-python/bin/python" tests/tegola_oblique_halo_live.py target/debug/map-tile-render-gpu "$RUNNER_TEMP/rms-tegola-ipc" "$container" "$RUNNER_TEMP/tegola-oblique-halo"
           MAP_REGION_DSN="$MAP_TILE_TEST_POSTGIS_DSN" MAP_POSTGIS_FINAL_STATIC_GENERATION=0123456789abcdef MAP_POSTGIS_FINAL_STATIC_POINTER="$RUNNER_TEMP/managed-property-active" "$RUNNER_TEMP/tegola-python/bin/python" tests/tegola_page_sql_perf.py target/debug/map-tile-render-gpu "$RUNNER_TEMP/rms-tegola-ipc" "$container" "$RUNNER_TEMP/tegola-page-sql-perf"
           MAP_REGION_DSN="$MAP_TILE_TEST_POSTGIS_DSN" MAP_POSTGIS_FINAL_STATIC_GENERATION=0123456789abcdef MAP_POSTGIS_FINAL_STATIC_POINTER="$RUNNER_TEMP/managed-property-active" "$RUNNER_TEMP/tegola-python/bin/python" tests/tegola_page_viewport_selection.py target/debug/map-tile-render-gpu "$RUNNER_TEMP/rms-tegola-ipc" "$container" "$RUNNER_TEMP/tegola-page-viewport-selection"
           "$RUNNER_TEMP/tegola-python/bin/python" tests/tegola_required_http_smoke.py target/debug/map-tile-render-gpu "$container"

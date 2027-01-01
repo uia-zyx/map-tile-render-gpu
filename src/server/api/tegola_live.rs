@@ -302,6 +302,10 @@ pub(in crate::server) fn original_profile_anchor(target:Tile,cap:u8,bbox:[f64;4]
  ensure!(bbox.iter().all(|v|v.is_finite())&&bbox[0]<=bbox[2]&&bbox[1]<=bbox[3]&&bbox[0]>=coverage[0]&&bbox[1]>=coverage[1]&&bbox[2]<=coverage[2]&&bbox[3]<=coverage[3],"Tegola encoded parent does not cover this style search buffer");
  Ok(target)
 }
+fn is_oblique_halo_fault(error:&anyhow::Error,target:Tile)->bool{
+    let fault=CacheFault::from_error(error,"oblique_source",Some(target));
+    fault.class==CacheFaultClass::Coverage&&fault.cause=="source_halo_not_covered"
+}
 fn source_coverage_bbox(target:Tile,bbox:[f64;4],style:&Style,kind:map_tile_render_gpu::mvt_decode::MvtGeometryKind,source_simplification:bool,circle_halo:Option<f64>)->[f64;4]{
     if !target.is_metatile()&&bbox==super::source_cache::saved_composite_bbox(style,target){
         if regular_geometry_coverage_supported(style,kind,target.z)||super::live_projects::tegola_compile::scheduled_geometry_only(style,kind,target.z,source_simplification){
@@ -552,6 +556,21 @@ impl Runtime{
         let bbox=if style.spatial_mask.is_some()&&bbox==super::source_cache::saved_composite_bbox(style,target){source_coverage_bbox(target,super::source_cache::saved_composite_bbox(&plain,target),&plain,kind,self.zoom_policies.contains_key(&idx),None)}else{source_coverage_bbox(target,bbox,style,kind,self.zoom_policies.contains_key(&idx),circle_halo)};
         ensure!(bbox[0]>=coverage[0]&&bbox[1]>=coverage[1]&&bbox[2]<=coverage[2]&&bbox[3]<=coverage[3],"Tegola encoded parent does not cover this style search buffer");
         Ok((spec,anchor))
+    }
+    /// 3D projection has a larger geometric search than 2D MVT buffers.
+    /// Only an online, immutable managed catalog may read its authorized
+    /// SQL geometry for an actual source-anchor coverage failure. Never
+    /// retry corrupt/missing/busy/stale cache data or an arbitrary query.
+    pub(super) fn authorize_oblique_halo_sql(&self,app:&App,idx:usize,target:Tile,bbox:[f64;4],style:&Style,error:&anyhow::Error)->Result<bool>{
+        if self.active.offline_only||super::request_guard::public_viewer_enabled()||super::admission::is_prefetch()||self.active.preview_binding.is_some()||target.is_metatile(){return Ok(false)}
+        let layer=&app.layers[idx];
+        if layer.query.is_some()||layer.catalog_leaf.is_none()||layer.overlay.is_some()||source_cache::managed_regional_generation(layer).as_deref()!=Some(self.active.data_revision.as_str()){return Ok(false)}
+        if !is_oblique_halo_fault(error,target){return Ok(false)}
+        self.verify(app)?;
+        self.verify_style(app,idx,style)?;
+        // Prove the fault occurs in pre-acquisition geometric coverage, not
+        // a provider error that merely has a coverage-class diagnostic.
+        Ok(self.checked_source_anchor(app,idx,target,bbox,style,None).is_err_and(|e|is_oblique_halo_fault(&e,target)))
     }
     /// Reject a multi-key or uncovered expanded request before any vector
     /// read/cold build. The metatile remains a single shared label/geometry
@@ -1269,6 +1288,20 @@ pub(super) fn document(app:&Shared,headers:&axum::http::HeaderMap,query:TileQuer
     Ok(([(header::CACHE_CONTROL,"no-store")],Json(doc)).into_response())
 }
 
+// Only potential volume from complete geometry exempts an active clipped
+// source from the source-area cap. Local paper/backgrounds and complete lines
+// are not a promise of 3D objects; no DB probe or per-health geometry scan.
+fn live3d_volume_source(rt:&Runtime,idx:usize,l:&Layer)->bool{
+    use map_tile_render_gpu::{engine::oblique_scene::Role,mvt_decode::MvtGeometryKind};
+    let hint=super::oblique::building_hint(&l.cfg.id);
+    if let Some(scene)=&l.scene{return scene.oblique_volume_capable(&l.cfg.style,hint);}
+    let Some(kind)=rt.binding_name(idx).and_then(|name|rt.cache.original_geometry_source(name))else{return false;};
+    if kind!=MvtGeometryKind::Polygon{return false;}
+    let opts=l.cfg.style.scene3d.as_ref();
+    let role=opts.map_or(Role::Auto,|v|v.role);
+    role==Role::Building||role!=Role::Omit&&opts.is_some_and(|v|v.assets.is_some())||
+       role==Role::Auto&&(hint||rt.binding_name(idx).and_then(|name|rt.cache.specs().iter().find(|s|s.layer.name==name)).is_some_and(|spec|spec.layer.fields.keys().any(|name|matches!(name.as_str(),"building"|"building:part"|"tags"|"tags.building"|"tags.building:part"|"kind"))))
+}
 pub(super) fn status(app:&App)->serde_json::Value{
     if app.direct_sql{return serde_json::json!({"activation_enabled":false,"selected":false,"available":false,"direct_sql":true,"required":false});}
     // The PNG client must distinguish a managed or saved-query source from
@@ -1276,13 +1309,23 @@ pub(super) fn status(app:&App)->serde_json::Value{
     let required=app.layers.iter().any(source_cache::requires_tegola);
     let activation_enabled=cfg!(target_os="linux")&&std::env::var("MAP_TEGOLA_ACTIVATION").as_deref()==Ok("1")&&!super::request_guard::public_viewer_enabled();
     match &app.tegola{
-        Some(rt)=>serde_json::json!({"activation_enabled":activation_enabled,"required":required,"selected":true,"available":rt.verify(app).is_ok(),"map":rt.map(),"maxzoom":rt.maxzoom(),"style_revision":rt.active.style_revision,"data_revision":rt.active.data_revision,"native_lossless":false,"native_fidelity_issues":rt.native_fidelity_issues,"maplibre_unsupported":rt.maplibre_unsupported,"maplibre_preview_available":preview_allowed(rt).is_ok()}),
+        Some(rt)=>serde_json::json!({"activation_enabled":activation_enabled,"required":required,"selected":true,"available":rt.verify(app).is_ok(),"map":rt.map(),"maxzoom":rt.maxzoom(),"style_revision":rt.active.style_revision,"data_revision":rt.active.data_revision,"native_lossless":false,"live3d_volume_source_ids":app.layers.iter().enumerate().filter(|(idx,l)|live3d_volume_source(rt,*idx,l)).map(|(_,l)|l.cfg.id.as_str()).collect::<Vec<_>>(),"live3d_clipped_source_ids":app.layers.iter().enumerate().filter(|(idx,l)|l.scene.is_none()&&rt.binding_name(*idx).is_some()&&!rt.oblique_complete_geometry(*idx)&&l.cfg.style.scene3d.as_ref().is_none_or(|v|v.role!=map_tile_render_gpu::engine::oblique_scene::Role::Omit)).map(|(_,l)|l.cfg.id.as_str()).collect::<Vec<_>>(),"native_fidelity_issues":rt.native_fidelity_issues,"maplibre_unsupported":rt.maplibre_unsupported,"maplibre_preview_available":preview_allowed(rt).is_ok()}),
         None=>serde_json::json!({"activation_enabled":activation_enabled,"required":required,"selected":app.tegola_activation_error,"available":false,"activation_error":app.tegola_activation_error}),
     }
 }
 
 #[cfg(test)]
 mod coverage_tests{
+ #[test]fn oblique_halo_fault_is_precise(){
+  let target=Tile::new(11,1280,740).unwrap();
+  let bbox=target.lonlat_bounds(128.);
+  let encoded=target.lonlat_bounds(sources::MVT_BUFFER_PX);
+  assert!(bbox[0]<encoded[0]&&bbox[1]<encoded[1]&&bbox[2]>encoded[2]&&bbox[3]>encoded[3]);
+  assert!(is_oblique_halo_fault(&anyhow::anyhow!("Tegola encoded parent does not cover this style search buffer"),target));
+  for e in ["offline/speculative Tegola parent is not ready","Tegola generation replaced","Tegola publication proof mismatch","Tegola native cache workers busy","Tegola metatile spans multiple active physical source keys","native measure decoded layer budget exceeded","Tegola source zoom schedule changed; recompile source"] {
+   assert!(!is_oblique_halo_fault(&anyhow::anyhow!(e),target),"{e}");
+  }
+ }
  use super::*;
  use map_tile_render_gpu::mvt_decode::MvtGeometryKind;
  #[test]fn solid_homogeneous_regular_bbox_keeps_actual_required_padding(){
