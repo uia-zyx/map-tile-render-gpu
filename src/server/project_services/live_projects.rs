@@ -1393,7 +1393,13 @@ pub(super) async fn seed_example_presets(store: ProjectStore, base: Shared) -> R
         cache_budget: CacheBudget::new(tile_cache::ALL_PROJECT_BYTES),
         default_project: None,
     };
-    for preset in builtin::Preset::LEGACY {
+    // For an attested regional example, pre-create all nine existing
+    // cartographic families in addition to the comprehensive 3D catalog.
+    // Generic/external catalogues keep the historical four seed contract.
+    let scenes=builtin::regional_scene_drafts(&service.base);
+    let managed_region=scenes.as_ref().is_ok_and(|drafts|!drafts.is_empty());
+    let presets=if managed_region{&builtin::Preset::ALL[..]}else{&builtin::Preset::LEGACY[..]};
+    for &preset in presets {
         let key = format!("example-{}", preset.slug());
         if let Some((mut existing,revision)) = service.store.read_active_revision(&key)? {
             if tegola_example_enabled(){continue;}
@@ -1434,7 +1440,14 @@ pub(super) async fn seed_example_presets(store: ProjectStore, base: Shared) -> R
             }
             continue;
         }
-        let draft = builtin::project_draft(preset, &service.base, preset.title().into())?;
+        let draft = match builtin::project_draft(preset, &service.base, preset.title().into()) {
+            Ok(draft)=>draft,
+            Err(_) if !builtin::Preset::LEGACY.contains(&preset)=>{
+                tracing::warn!(target:"map_tile_render_gpu::live_projects",project=%key,"regional cartographic preset unavailable; existing projects retained");
+                continue;
+            },
+            Err(error)=>return Err(error),
+        };
         match service.activate(&key, draft, true, Some(preset)).await {
             Ok(_) => {
                 if service.store.mark_stock_curve_upgrade(&key).is_err(){tracing::warn!(target: "map_tile_render_gpu::live_projects", project=%key,"stock label migration marker unavailable");}
@@ -1443,12 +1456,15 @@ pub(super) async fn seed_example_presets(store: ProjectStore, base: Shared) -> R
             Err(ApiErrorData(StatusCode::CONFLICT, _, _)) => {
                 // A concurrent create won; never overwrite it.
             }
+            Err(ApiErrorData(_, _, _)) if !builtin::Preset::LEGACY.contains(&preset)=>{
+                tracing::warn!(target:"map_tile_render_gpu::live_projects",project=%key,"regional cartographic preset not provisioned; existing projects retained");
+            },
             Err(ApiErrorData(_, message, _)) => bail!("cannot provision example project {key}: {message}"),
         }
     }
     // Existing scene examples share the committed regional aliases and do
     // not modify any existing project, even a project with a stock title.
-    match builtin::regional_scene_drafts(&service.base) {
+    match scenes {
         Ok(drafts)=>for (key,draft) in drafts {
             if service.store.read_active(&key)?.is_some(){continue;}
             match service.activate(&key,draft,true,None).await {

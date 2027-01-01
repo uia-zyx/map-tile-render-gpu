@@ -102,8 +102,11 @@ mod tests{
     #[test]fn existing_material_catalog_drives_real_regional_aliases(){
         let materials:Value=serde_json::from_str(MATERIALS).unwrap();
         let profiles:Value=serde_json::from_str(PROFILES).unwrap();
-        let entries=profiles["profiles"].as_array().unwrap();assert_eq!(entries.len(),5);
+        let entries=profiles["profiles"].as_array().unwrap();assert_eq!(entries.len(),16);
+        let mut palettes=std::collections::HashSet::new();
         for profile in entries{
+            let palette=["paper-background","water","forest","buildings","major-roads"].map(|id|scene_paint(&materials,profile,id).unwrap().color.unwrap());
+            assert!(palettes.insert(palette),"duplicate material palette");
             let ground=scene_paint(&materials,profile,"paper-background").unwrap();
             assert_eq!(ground.role,Role::Ground);assert_ne!(ground.color,Some([255;3]));
             let building=scene_paint(&materials,profile,"buildings").unwrap();
@@ -117,3 +120,4 @@ mod tests{
         }
     }
 }
+

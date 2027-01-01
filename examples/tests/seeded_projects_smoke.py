@@ -11,9 +11,16 @@ ids = {
     "example-osm-overview",
     "example-usgs-civil",
     "example-european-topo",
+    "example-city-light",
+    "example-city-night",
+    "example-soviet-civil",
+    "example-swiss-topo",
+    "example-us-topo",
 }
 
-scene_ids={"scene-natural","scene-aerial","scene-cartographic","scene-night","scene-terrain"}
+scene_ids={"scene-natural","scene-aerial","scene-cartographic","scene-night","scene-terrain",
+           "scene-mineral","scene-slate","scene-silver","scene-alpine","scene-spring","scene-autumn",
+           "scene-frost","scene-arid","scene-coast","scene-urban","scene-ruby"}
 
 def request(path, payload=None):
     raw = None if payload is None else json.dumps(payload).encode()
@@ -42,6 +49,8 @@ projects = request("/api/projects")
 assert projects["enabled"] is True, projects
 actual_ids={p["id"] for p in projects["projects"]}
 if mode=="retained":actual_ids.discard("ci-tegola-configured")
+if mode=="retained-with-test-projects":
+    actual_ids={p for p in actual_ids if not p.startswith("ci-")}
 if mode!="empty":
     assert projects.get("default_project")=="example-tegola-base",projects
     actual_ids.remove("example-tegola-base")
@@ -57,7 +66,7 @@ for project_id in sorted(ids | scene_ids):
     assert drafts[project_id]["sources"] and drafts[project_id]["nodes"]
     assert request(prefix + "/healthz")["status"] == "ok"
     assert request(prefix + "/layers"), project_id
-assert len({d["title"] for d in drafts.values()}) == 9
+assert len({d["title"] for d in drafts.values()}) == len(ids | scene_ids)
 for key in scene_ids:
     scene = drafts[key]
     assert scene["direct_sql"] is True
@@ -66,7 +75,9 @@ for key in scene_ids:
     assert buildings["role"]=="building" and buildings["color"]!=[0,0,0]
     assert buildings["fixed_height_m"] is None
     assert layer(scene["nodes"],"forest")["style"]["scene3d"]["assets"]["asset"]=="forest_mix"
+assert len({tuple(tuple(layer(drafts[key]["nodes"],id)["style"]["scene3d"]["color"]) for id in ("paper-background","water","forest","buildings","major-roads")) for key in scene_ids}) == len(scene_ids)
 presets=request("/scene3d/gallery/presets.json")
+assert {p["project_style"] for p in presets["items"]} >= scene_ids
 assert all(not x["requires_imagery"] or not x["available"] for x in presets["items"])
 assert {10,70,1000} <= {p["params"].get("gsd_cm") for p in presets["items"] if p["available"]}
 
@@ -90,9 +101,10 @@ if mode == "edit":
     for other in (ids | scene_ids) - {project_id}:
         assert active(other) == drafts[other], other
     path.write_text(json.dumps(drafts))
-    print("Default seed exposed four cartographic projects, five synthetic scene projects and one verified Tegola project; edit in one did not change others")
-elif mode == "retained":
+    print("Default seed exposed nine cartographic projects, sixteen synthetic scene projects and one verified Tegola project; edit in one did not change others")
+elif mode in ("retained","retained-with-test-projects"):
     assert drafts == json.loads(path.read_text()), "Project settings changed during a server restart"
     print("All saved project settings were retained")
 else:
     raise ValueError(mode)
+

@@ -12,14 +12,33 @@ from regional_sources import sha
 class ReadyProjectTests(unittest.TestCase):
  def test_camera_presets_ray_and_imagery(self):
     empty=catalog();full=catalog('real-imagery');items=full['items'];ids={i['id'] for i in items}
-    self.assertEqual(len(ids),len(items));self.assertEqual(len(items),69)
-    self.assertEqual(len(profiles()),5)
+    self.assertEqual(len(ids),len(items));self.assertEqual(len(items),80)
+    self.assertEqual(len(profiles()),16)
     self.assertTrue(all(not i['available'] for i in empty['items'] if i['requires_imagery']))
     self.assertTrue(all(i['available'] and i['params']['imagery']=='real-imagery' for i in items if i['requires_imagery']))
     for i in [i for i in items if i['params'].get('renderer')=='raytrace']:
         self.assertTrue(i['experimental']);self.assertEqual(i['mode'],'png');self.assertEqual(i['params']['light_quality'],0)
     self.assertTrue({'43-dawn','44-sunset','45-bright','13-mono','14-pan-070','15-pan-143'}<=ids)
     self.assertTrue(any(i['mode']=='live' for i in items));self.assertEqual({i['params']['cloud_type'] for i in items if 'cloud_type' in i['params']},{'cumulus','stratus','cirrus','cumulonimbus'});self.assertTrue(all(i.get('gallery_opt_in') and i.get('min_zoom')==19 and i['mode']=='png' for i in items if 'geometry_relief_cm' in i['params']));self.assertTrue(all('sensor' not in i['params'] for i in items if i['mode']=='live'))
+
+ def test_new_material_styles_are_distinct_and_selectable(self):
+    styles=profiles();new=styles[5:]
+    self.assertEqual(len(new),11)
+    self.assertEqual(len({tuple(sorted(x['colors'].items())) for x in new}),11)
+    expected=set(styles[1]['colors'])
+    for item in new:
+        self.assertEqual(set(item['colors']),expected)
+        self.assertNotEqual(item['colors']['land'],item['colors']['water'])
+        self.assertNotEqual(item['colors']['urban'],item['colors']['forest'])
+    linked={i['project_style']:i for i in catalog()['items'] if i['id'][:2].isdigit() and int(i['id'][:2])>=70}
+    self.assertEqual(set(linked),{p['id'] for p in new})
+    self.assertTrue(all(i['available'] and not i['requires_imagery'] and i['gallery_opt_in'] for i in linked.values()))
+    self.assertEqual(linked['scene-silver']['params']['sensor'],'pan')
+    self.assertEqual(linked['scene-frost']['params']['season'],'winter')
+    self.assertEqual(linked['scene-autumn']['params']['season'],'autumn')
+    self.assertEqual(linked['scene-spring']['params']['season'],'spring')
+    self.assertEqual(linked['scene-ruby']['params']['sensor'],'none')
+    self.assertEqual(sum(i['available'] for i in catalog()['items']),69)
 
  def test_group_order_and_style_definitions(self):
     ids=['land','sea','forest','major-roads','streams','buildings','trees','lamps','real-imagery']
@@ -44,9 +63,10 @@ class ReadyProjectTests(unittest.TestCase):
                 elif method=='PUT':
                     self.writes+=1;assert revision==self.projects[key]['revision'];self.projects[key]={'revision':'2-'+'b'*64,'active':body,'applied':True}
                 return copy.deepcopy(self.projects[key])
-        api=Mock();first=provision('http://127.0.0.1:8087',manifest,api);self.assertEqual(len(first['projects']),5);self.assertEqual(api.writes,10)
+        api=Mock();first=provision('http://127.0.0.1:8087',manifest,api);self.assertEqual(len(first['projects']),16);self.assertEqual(api.writes,32)
         changed=api.projects['scene-natural'];changed['active']['title']='Operator edit';changed['revision']='3-'+'c'*64
-        second=provision('http://127.0.0.1:8087',manifest,api);self.assertEqual(api.writes,10);preserved=next(p for p in second['projects'] if p['id']=='scene-natural');self.assertEqual(preserved['title'],'Operator edit');self.assertEqual(preserved['revision'],changed['revision'])
+        second=provision('http://127.0.0.1:8087',manifest,api);self.assertEqual(api.writes,32);preserved=next(p for p in second['projects'] if p['id']=='scene-natural');self.assertEqual(preserved['title'],'Operator edit');self.assertEqual(preserved['revision'],changed['revision'])
         self.assertTrue((root/'gallery'/'projects.json').exists())
 
 if __name__=='__main__':unittest.main()
+

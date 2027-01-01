@@ -35,6 +35,227 @@
       "description": "Warm exposed soil, muted construction and clear hydrography; relief comes from the registered DSM.",
       "description_ru": "Тёплая почва, спокойные здания и различимая гидрография; настоящий рельеф из зарегистрированного DSM.",
       "colors": {"land":"#b2a58c","sea":"#355f80","water":"#568ba7","streams":"#548cab","urban":"#b7b0a1","forest":"#497454","parks":"#849969","rock":"#b7a08a","major-roads":"#71706b","minor-roads":"#8c867c","paths":"#ae9a7e","buildings":"#aaa398"}
+    },
+    {
+      "id": "scene-mineral",
+      "title": "RustMap · Mineral / Светлый минеральный",
+      "description": "Quiet pale land, restrained warm streets and cool water for overlays.",
+      "description_ru": "Светлая нейтральная земля, спокойные тёплые улицы и холодная вода для визуализации.",
+      "colors": {
+        "land": "#e0ded3",
+        "sea": "#b1c7d0",
+        "water": "#9fbcc9",
+        "streams": "#6d95a6",
+        "urban": "#c9c8c0",
+        "forest": "#a5b19e",
+        "parks": "#bbc9ad",
+        "rock": "#b5b4aa",
+        "major-roads": "#a19c8f",
+        "minor-roads": "#c3c1b6",
+        "paths": "#b4b0a1",
+        "buildings": "#858882"
+      }
+    },
+    {
+      "id": "scene-slate",
+      "title": "RustMap · Slate / Графит",
+      "description": "Deep slate surfaces with amber roads and cyan water; a material palette, not night lighting.",
+      "description_ru": "Графитовые поверхности, янтарные дороги и бирюзовая вода; палитра материалов, а не ночное освещение.",
+      "colors": {
+        "land": "#454d54",
+        "sea": "#203b4b",
+        "water": "#325b69",
+        "streams": "#5d9fa8",
+        "urban": "#62666b",
+        "forest": "#365954",
+        "parks": "#52766c",
+        "rock": "#676b70",
+        "major-roads": "#c7a16b",
+        "minor-roads": "#92999d",
+        "paths": "#838c90",
+        "buildings": "#b0b6bc"
+      }
+    },
+    {
+      "id": "scene-silver",
+      "title": "RustMap · Silver / Серебряный монохром",
+      "description": "Grayscale surface values; the recommended PNG pan camera also removes residual texture and asset chroma.",
+      "description_ru": "Серые тона поверхностей; рекомендуемая PNG панхроматическая камера также убирает цвет текстур и моделей.",
+      "colors": {
+        "land": "#acacac",
+        "sea": "#444444",
+        "water": "#5b5b5b",
+        "streams": "#747474",
+        "urban": "#b6b6b6",
+        "forest": "#555555",
+        "parks": "#858585",
+        "rock": "#a5a5a5",
+        "major-roads": "#696969",
+        "minor-roads": "#8e8e8e",
+        "paths": "#979797",
+        "buildings": "#c5c5c5"
+      }
+    },
+    {
+      "id": "scene-alpine",
+      "title": "RustMap · Alpine / Альпийский",
+      "description": "Pale mineral ground, cool blue water and green woodland emphasize existing terrain. Relief only where loaded.",
+      "description_ru": "Светлая каменистая земля, холодная вода и лес подчёркивают имеющийся рельеф. Высоты только из загруженного источника.",
+      "colors": {
+        "land": "#d5cdb5",
+        "sea": "#4c89af",
+        "water": "#62a4ba",
+        "streams": "#4697b9",
+        "urban": "#c0b9a7",
+        "forest": "#44715a",
+        "parks": "#8da772",
+        "rock": "#b4b6b5",
+        "major-roads": "#a98559",
+        "minor-roads": "#b5a78c",
+        "paths": "#ab977a",
+        "buildings": "#8d8680"
+      }
+    },
+    {
+      "id": "scene-spring",
+      "title": "RustMap · Spring / Весенняя зелень",
+      "description": "Fresh yellow-green parks and differentiated darker woods; seasonal rendering remains configurable.",
+      "description_ru": "Свежая жёлто-зелёная трава и более тёмный лес; сезон рендера можно менять.",
+      "colors": {
+        "land": "#aea383",
+        "sea": "#3b6979",
+        "water": "#507e83",
+        "streams": "#679ca0",
+        "urban": "#b3a591",
+        "forest": "#52854a",
+        "parks": "#a8bd65",
+        "rock": "#9b9683",
+        "major-roads": "#62584c",
+        "minor-roads": "#9f907c",
+        "paths": "#b5a88a",
+        "buildings": "#beb1a0"
+      }
+    },
+    {
+      "id": "scene-autumn",
+      "title": "RustMap · Autumn / Осенний лес",
+      "description": "Sienna and ochre ground, warm woodland tones and cool water. Seasonal rendering remains configurable.",
+      "description_ru": "Сиена, охра, тёплый лес и прохладная вода. Сезон рендера можно менять.",
+      "colors": {
+        "land": "#b8a07b",
+        "sea": "#324657",
+        "water": "#416878",
+        "streams": "#608c93",
+        "urban": "#b4a18c",
+        "forest": "#8c623f",
+        "parks": "#b5a45a",
+        "rock": "#b29c86",
+        "major-roads": "#64574d",
+        "minor-roads": "#958171",
+        "paths": "#a99576",
+        "buildings": "#b7a095"
+      }
+    },
+    {
+      "id": "scene-frost",
+      "title": "RustMap · Frost / Зимняя изморозь",
+      "description": "Cool pale ground, dark woods and blue-gray water; use the winter camera for procedural snow.",
+      "description_ru": "Светлая холодная земля, тёмный лес и серо-синяя вода; зимняя камера включает процедурный снежный вид.",
+      "colors": {
+        "land": "#d9dedb",
+        "sea": "#355768",
+        "water": "#658f9e",
+        "streams": "#7ca5b5",
+        "urban": "#c6cbd0",
+        "forest": "#4c645f",
+        "parks": "#a2b6af",
+        "rock": "#b3bdc2",
+        "major-roads": "#757c82",
+        "minor-roads": "#9ea9ae",
+        "paths": "#b5bdc0",
+        "buildings": "#dddcda"
+      }
+    },
+    {
+      "id": "scene-arid",
+      "title": "RustMap · Arid / Сухая степь",
+      "description": "Dry terracotta, sand and low vegetation contrast; only existing mapped vegetation is drawn.",
+      "description_ru": "Сухая терракота, песок и сдержанная зелень; показывается только имеющаяся растительность.",
+      "colors": {
+        "land": "#ccb38c",
+        "sea": "#3c667d",
+        "water": "#527e86",
+        "streams": "#72909b",
+        "urban": "#c4a58c",
+        "forest": "#737b46",
+        "parks": "#9c9b57",
+        "rock": "#b98a65",
+        "major-roads": "#66574a",
+        "minor-roads": "#9b826b",
+        "paths": "#b99c79",
+        "buildings": "#c8b09a"
+      }
+    },
+    {
+      "id": "scene-coast",
+      "title": "RustMap · Coast / Морское побережье",
+      "description": "Turquoise water, pale sand and muted vegetation for existing coastal or inland-water geometry. No invented bathymetry.",
+      "description_ru": "Бирюзовая вода, светлый песок и спокойная зелень для существующей береговой и речной геометрии. Без вымышленных глубин.",
+      "colors": {
+        "land": "#d7c6a9",
+        "sea": "#21738c",
+        "water": "#4b9eaa",
+        "streams": "#6ab7bb",
+        "urban": "#c6b8a6",
+        "forest": "#50775a",
+        "parks": "#8da878",
+        "rock": "#b3a290",
+        "major-roads": "#666665",
+        "minor-roads": "#9d9b8e",
+        "paths": "#c2b5a0",
+        "buildings": "#c6c2b9"
+      }
+    },
+    {
+      "id": "scene-urban",
+      "title": "RustMap · Urban / Городской контраст",
+      "description": "Readable gray built-up areas, pale roofs, high-contrast road hierarchy and green spaces.",
+      "description_ru": "Читаемые серые городские территории, светлые крыши, контраст дорог и зелёные зоны.",
+      "colors": {
+        "land": "#bfc0b6",
+        "sea": "#315a70",
+        "water": "#50788d",
+        "streams": "#6fa3ac",
+        "urban": "#a6a5a2",
+        "forest": "#5d815f",
+        "parks": "#92ae74",
+        "rock": "#a4a39a",
+        "major-roads": "#535d66",
+        "minor-roads": "#969a9e",
+        "paths": "#b8b6aa",
+        "buildings": "#d9d4ca"
+      }
+    },
+    {
+      "id": "scene-ruby",
+      "title": "RustMap · Ruby vegetation / Рубиновая растительность",
+      "description": "A deliberately stylized red vegetation class palette, not infrared measurements or vegetation health.",
+      "description_ru": "Условная рубиновая палитра классов растительности, не инфракрасные измерения и не оценка её состояния.",
+      "colors": {
+        "land": "#8e9883",
+        "sea": "#23566b",
+        "water": "#3f8291",
+        "streams": "#69a6ae",
+        "urban": "#9aa7ad",
+        "forest": "#a43350",
+        "parks": "#d56b79",
+        "rock": "#9c909b",
+        "major-roads": "#526069",
+        "minor-roads": "#898e99",
+        "paths": "#b9adb0",
+        "buildings": "#c7d4da"
+      }
     }
   ]
 }
+
