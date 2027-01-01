@@ -35,7 +35,7 @@ export function StudioSearch({value,onChange,label,icon}:{value:string;onChange:
 export function StudioSelect({label,value,options,onChange,disabled=false,id,help}:{label:string;value:string;options:{value:string;label:string;disabled?:boolean}[];onChange:(v:string)=>void;disabled?:boolean;id?:string;help?:ToolHelpId}){
  const active=useGlassEnabled(),fallback=<label className="field">{label}<select id={id} aria-label={label} data-tool-help={help} value={value} disabled={disabled} onChange={e=>onChange(e.target.value)}>{options.map(o=><option key={o.value} value={o.value} disabled={o.disabled}>{o.label}</option>)}</select></label>;
  if(!active)return fallback;
- return <div data-tool-help={help} className="studio-liquid-field"><GlassFallback fallback={fallback}><GlassSelect label={label} value={value} options={options} disabled={disabled} className="studio-liquid-select" onValueChange={v=>{if(v!==null)onChange(v);}}/></GlassFallback></div>;
+ return <div data-tool-help={help} className="studio-liquid-field"><GlassFallback fallback={fallback}><GlassSelect label={label} value={value} options={options} disabled={disabled} className="studio-liquid-select" opaquePopup onValueChange={v=>{if(v!==null)onChange(v);}}/></GlassFallback></div>;
 }
 export function StudioCheck({label,checked,onChange,disabled=false,help,switchControl=false}:{label:string;checked:boolean;onChange:(b:boolean)=>void;disabled?:boolean;help?:ToolHelpId;switchControl?:boolean}){
  const active=useGlassEnabled(),fallback=<label className="checkbox-row"><input data-tool-help={help} type="checkbox" checked={checked} disabled={disabled} onChange={e=>onChange(e.target.checked)}/> {label}</label>;
@@ -72,3 +72,4 @@ export function StudioPopover({label,children}:{label:string;children:ReactNode}
  const active=useGlassEnabled(),fallback=<details className="composition-help"><summary>{label}</summary>{children}</details>;
  return active?<GlassFallback fallback={fallback}><LibraryPopover label={label} children={children}/></GlassFallback>:fallback;
 }
+

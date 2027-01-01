@@ -62,6 +62,10 @@ export type GlassSelectProps = {
   /** Which glass the control is made of: `hybrid`, the kit's own `liquid` or the milky `frosted` (see glass-surface.tsx). Default: the nearest GlassSurfaceProvider's, else `hybrid`. */
   surface?: GlassSurface
   className?: string
+  /** Readable non-sampling popup for dense editor forms. Keeps SDK placement,
+   * keyboard navigation, typeahead and focus while avoiding a refracted
+   * snapshot of the form's text under the option list. */
+  opaquePopup?: boolean
 }
 
 /** Where `query` is in `text`, as UI SDK's own filter finds it: case and accents by the rules of the browser's language. */
@@ -73,7 +77,7 @@ const matched = (text: string, query: string) => {
   return ranges.length ? matchSegments(text, ranges).map((s, i) => (s.match ? s.text : <span key={i} className="opacity-60">{s.text}</span>)) : text
 }
 
-export function GlassSelect({ label, options, value, defaultValue, onValueChange, placeholder, search, empty = 'No results', disabled, name, tempo, surface, className = '' }: GlassSelectProps) {
+export function GlassSelect({ label, options, value, defaultValue, onValueChange, placeholder, search, empty = 'No results', disabled, name, tempo, surface, className = '', opaquePopup = false }: GlassSelectProps) {
   const popup = useGlassPopup({ matchWidth: true, tempo, surface })
   const controlled = value !== undefined ? { value } : {}
   const initial = defaultValue !== undefined ? { defaultValue } : {}
@@ -144,10 +148,10 @@ export function GlassSelect({ label, options, value, defaultValue, onValueChange
       <div className={`flex w-64 flex-col gap-2 ${className}`}>
         <SelectLabel className="text-sm font-medium text-neutral-900 dark:text-white">{label}</SelectLabel>
         <SelectTrigger
-          data-glass-host=""
-          className="flex h-12 w-full cursor-pointer items-center justify-between rounded-full border border-black/10 bg-white/60 pr-4 pl-5 text-[15px] font-medium text-neutral-900 outline-none select-none focus-visible:ring-2 focus-visible:ring-[#3291FF] focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-40 dark:border-white/15 dark:bg-white/10 dark:text-white data-[glass-tone=dark]:text-white data-[glass-tone=light]:text-neutral-900"
+          data-glass-host={opaquePopup ? undefined : ""}
+          className={"flex h-12 w-full cursor-pointer items-center justify-between rounded-full border border-black/10 bg-white/60 pr-4 pl-5 text-[15px] font-medium text-neutral-900 outline-none select-none disabled:cursor-not-allowed disabled:opacity-40 dark:border-white/15 dark:bg-white/10 dark:text-white data-[glass-tone=dark]:text-white data-[glass-tone=light]:text-neutral-900" + (opaquePopup ? " studio-liquid-select-trigger" : " focus-visible:ring-2 focus-visible:ring-[#3291FF] focus-visible:ring-offset-2")}
         >
-          <GlassPopupAnchor popup={popup} />
+          {!opaquePopup && <GlassPopupAnchor popup={popup} />}
           <SelectValue />
           <svg aria-hidden viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" className="size-4 shrink-0 opacity-60">
             <path d="m6 9 6 6 6-6" />
@@ -155,12 +159,12 @@ export function GlassSelect({ label, options, value, defaultValue, onValueChange
         </SelectTrigger>
       </div>
       <SelectContent
-        data-glass-popup=""
+        data-glass-popup={opaquePopup ? undefined : ""}
         data-glass-skip=""
         sideOffset={12}
-        className="rounded-3xl p-1.5 text-[15px] text-neutral-900 outline-none data-[glass-tone=dark]:text-white data-[glass-tone=light]:text-neutral-900"
+        className={"rounded-3xl p-1.5 text-[15px] text-neutral-900 outline-none data-[glass-tone=dark]:text-white data-[glass-tone=light]:text-neutral-900" + (opaquePopup ? " studio-liquid-select-popup" : "")}
       >
-        <GlassPopupSurface popup={popup} />
+        {!opaquePopup && <GlassPopupSurface popup={popup} />}
         {search ? (
           // One content for the glass to carry: the field and the list arrive and leave together.
           <div data-glass-list="">
@@ -194,3 +198,4 @@ export function GlassSelect({ label, options, value, defaultValue, onValueChange
 }
 
 export default GlassSelect
+
