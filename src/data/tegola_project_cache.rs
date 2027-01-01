@@ -790,6 +790,29 @@ mod fault_tests{
         let e=anyhow::anyhow!("unknown private attribute content");let f=CacheFault::from_error(&e,"native_decode",None);
         assert_eq!(f.cause,"native_payload_rejected");assert!(!f.to_string().contains("private"));
     }
+    #[test]fn actual_sparse_mvt_distinct_values_classified_before_native_allocation(){
+        use geozero::mvt::{Tile as MvtTile,Message,tile};
+        let anchor=Tile::new(14,5000,5000).unwrap();
+        let count=60_001usize;
+        assert!(count<mvt_decode::MAX_WIRE_FEATURES);
+        let mut features=Vec::with_capacity(count);
+        let mut values=Vec::with_capacity(2*count+1);
+        values.push(tile::Value{bool_value:Some(true),..Default::default()});
+        for i in 0..count {
+            let name=values.len() as u32;
+            values.push(tile::Value{string_value:Some(format!("point-{i}")),..Default::default()});
+            let rank=values.len() as u32;
+            values.push(tile::Value{int_value:Some(i as i64),..Default::default()});
+            features.push(tile::Feature{id:None,tags:vec![0,0,1,name,2,rank],r#type:Some(1),geometry:vec![9,0,0]});
+        }
+        assert!(values.len()>mvt_decode::MAX_WIRE_FEATURES);
+        let layer=tile::Layer{version:2,name:"points".into(),features,keys:vec!["active".into(),"name".into(),"rank".into()],values,extent:Some(4096)};
+        let bytes=MvtTile{layers:vec![layer]}.encode_to_vec();
+        let spec=ProjectMvtLayerSpec{layer:MvtLayerSpec{name:"points".into(),fields:BTreeMap::from([("active".into(),"Boolean".into()),("name".into(),"String".into()),("rank".into(),"Number".into())]),filter:None},geometry_kind:MvtGeometryKind::Point};
+        let error=mvt_decode::validate_project_bytes(anchor,&bytes,&[spec]).err().expect("over-limit dictionary must be refused");
+        let fault=CacheFault::from_error(&error,"native_decode",Some(anchor));
+        assert_eq!((fault.cause,fault.class,fault.anchor),("native_value_count",CacheFaultClass::Budget,Some(anchor)));
+    }
     #[test]fn actual_excessive_mvt_features_classified_before_native_allocation(){
         use geozero::mvt::{Tile as MvtTile,Message,tile};
         let anchor=Tile::new(9,321,187).unwrap();

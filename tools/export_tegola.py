@@ -88,7 +88,8 @@ def export(spec,base_url,cache_cap=14,port=8080):
             paint.append(dict(common,id=lid+':line',type='line',layout={**common['layout'],'line-cap':'round','line-join':'round'},paint={'line-color':line,'line-width':width,'line-opacity':la*opacity}))
         if radius and pa and l['geometry_type'].endswith('Point'):paint.append(dict(common,id=lid+':circle',type='circle',paint={'circle-color':point,'circle-radius':radius,'circle-opacity':pa*opacity}))
     require(paint,'no renderable basic paint')
-    limits={'compressed_bytes':2*1024*1024,'expanded_bytes':8*1024*1024,'features':20000,'vertices_per_layer':250000,'command_varints':750000,'tags':500000,'decoded_layer_bytes':8*1024*1024,'decoded_project_bytes':32*1024*1024}
+    # Match the current Rust/Go wire profile; keep native decoded budgets separate.
+    limits={'compressed_bytes':16*1024*1024,'expanded_bytes':32*1024*1024,'features':100000,'vertices_per_layer':250000,'command_varints':3000000,'tags':2000000,'decoded_layer_bytes':8*1024*1024,'decoded_project_bytes':32*1024*1024}
     identity={'project':spec['project'],'source_id':spec['source_id'],'data_revision':spec['data_revision'],'cap':cap,'layers':normalized,'validation_profile':'rust-native-mvt-v1','consumer_limits':limits,'anchor_policy':{'logical_region_zoom':14,'physical_maxzoom':cap,'addressing':'sparse_actual_xyz'}}
     if cap<14:identity.pop('anchor_policy') # legacy overview-only exports
     canonical=json.dumps(identity,sort_keys=True,separators=(',',':'),ensure_ascii=False).replace('\u2028','\\u2028').replace('\u2029','\\u2029')

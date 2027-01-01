@@ -29,10 +29,13 @@ async fn actual_sparse_detail_tiers()->anyhow::Result<()>{
         let err=cache.acquire(start).await.err().context("dense z14 physical parent accepted unexpectedly")?;
         ensure!(cache.read_ready(start)?.is_none(),"rejected dense source published");
         // Exact typed production refusal: a dense physical MVT parent
-        // exceeded the native feature count, not a producer/transport fault.
+        // exceeded the native dictionary value count: 60,001 unique names plus
+        // 60,001 unique ranks (and one shared boolean) exceed 100,000 values.
+        // The separate shared-cache fixture exercises 100,001 feature rows
+        // with constant attributes; do not conflate these two bounds.
         // Do not match the pre-typed free-form error string.
         let fault=err.downcast_ref::<CacheFault>().context("dense rejection lacks typed native admission fault")?;
-        ensure!(fault.class==CacheFaultClass::Budget&&fault.cause=="native_feature_count"&&fault.phase=="native_decode"&&fault.anchor==Some(logical),"unexpected dense rejection class or physical anchor: {fault}");
+        ensure!(fault.class==CacheFaultClass::Budget&&fault.cause=="native_value_count"&&fault.phase=="native_decode"&&fault.anchor==Some(logical),"unexpected dense rejection class or physical anchor: {fault}");
         let record=json!({"cap":cap,"logical_region":[14,5000,5000],"rejected":true,"reason":fault.to_string(),"cause":fault.cause,"phase":fault.phase,"class":"Budget","source_anchor":[logical.z,logical.x,logical.y]});
         std::fs::write(output.join("reject.json"),serde_json::to_vec_pretty(&record)?)?;
         println!("TEGOLA_SPARSE_DENSE_REJECT {record}");return Ok(())
