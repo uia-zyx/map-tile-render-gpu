@@ -798,7 +798,11 @@ pub(in crate::server) fn native_group_batch_budget(error:&anyhow::Error,anchor:T
  native_group_batch_fault(&fault)
 }
 fn native_group_batch_fault(fault:&CacheFault)->bool{
- fault.class==CacheFaultClass::Budget&&matches!(fault.cause,"producer_compressed_bytes"|"producer_group_compressed_budget"|"producer_expanded_bytes"|"encoded_bytes"|"native_expanded_bytes"|"native_aggregate_bytes"|"native_feature_count"|"native_tag_count"|"native_command_count")
+ // A wire tile may fit the larger transport profile but still exhaust
+ // the restored original geometry admission. Split the exact group batch,
+ // then use its existing authorized pages if available; do not relax any
+ // per-feature, decoded-memory or request bbox bound.
+ fault.class==CacheFaultClass::Budget&&matches!(fault.cause,"producer_compressed_bytes"|"producer_group_compressed_budget"|"producer_expanded_bytes"|"encoded_bytes"|"native_expanded_bytes"|"native_aggregate_bytes"|"native_feature_count"|"native_tag_count"|"native_command_count"|"native_original_geometry_budget")
 }
 // Weak, request-owned coordination only. Once the final overlapping renderer
 // drops its parent, there is no retained decoded payload or dense permit.
@@ -1401,6 +1405,33 @@ mod coverage_tests{
   for name in selected{memo.slot_groups(anchor,Some(&BTreeSet::from([name]))).unwrap();}
   memo.slot(Tile::new(11,1237,655).unwrap()).unwrap();memo.slot(Tile::new(11,1236,655).unwrap()).unwrap();
   assert!(memo.slot(Tile::new(11,1235,655).unwrap()).is_err());
+ }
+ #[test]fn restored_original_budget_routes_to_existing_safe_batch_and_paged_fallback(){
+  let anchor=Tile::new(11,1238,655).unwrap();let memo=RequestMemo::default();
+  // Same typed failure emitted by the real Tula composite after a larger
+  // ordinary wire tile passed admission. The bad staged batch is aborted
+  // by the cache validator before this routing decision.
+  for message in ["original packet admission exceeded","original geometry aggregate admission exceeded","original geometry layer admission exceeded","original geometry vertex admission exceeded","WKB vertex budget"]{
+   let err=CacheFault::at(anyhow::anyhow!(message),"original_geometry_validate",Some(anchor),Some(6_276_174));
+   let fault=CacheFault::from_error(&err,"native_scene",None);
+   assert_eq!((fault.class,fault.cause,fault.anchor,fault.encoded_bytes),(CacheFaultClass::Budget,"native_original_geometry_budget",Some(anchor),Some(6_276_174)));
+   assert!(native_group_batch_fault(&fault));
+   assert!(native_group_batch_budget(&err,anchor));
+   assert!(native_single_page_budget(&err,anchor));
+  }
+  memo.mark_batch_overflow(anchor).unwrap();
+  assert!(memo.batch_overflowed(anchor).unwrap());
+  memo.mark_page_fallback(anchor,"l_landuse").unwrap();
+  assert!(memo.page_fallback(anchor,"l_landuse").unwrap());
+  assert!(!memo.page_fallback(anchor,"l_other").unwrap());
+  assert!(!memo.page_fallback(Tile::new(11,1239,655).unwrap(),"l_landuse").unwrap());
+  // Integrity, authorization and shared admission failures remain fatal
+  // for strict requests; a failed paged selection is never papered over.
+  for message in ["original page digest mismatch","original geometry feature outside declared data predicate","Tegola generation replaced","Tegola dense decode admission busy","selected original page scratch budget exceeded"]{
+   let err=CacheFault::at(anyhow::anyhow!(message),"original_geometry_validate",Some(anchor),None);
+   assert!(!native_group_batch_budget(&err,anchor));
+   assert!(!native_single_page_budget(&err,anchor));
+  }
  }
  #[test]fn measured_split_keeps_detail_and_bounded_distinct_request_keys(){
   let target=Tile::new(22,1280255,1280128).unwrap();
