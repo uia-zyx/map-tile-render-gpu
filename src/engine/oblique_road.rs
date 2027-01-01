@@ -12,13 +12,16 @@ pub struct RoadAppearance{
  pub width_field:String,pub lanes_field:String,pub class_field:String,
  pub fixed_width_m:Option<f64>,pub fallback_width_m:Option<f64>,pub lane_width_m:f64,
  pub markings:Markings,pub marking_min_zoom:u8,
+ /// Procedural illustrative vehicles per kilometre, never observed traffic.
+ #[serde(skip_serializing_if="Option::is_none")]
+ pub illustrative_vehicles_per_km:Option<f64>,
 }
-impl Default for RoadAppearance{fn default()->Self{Self{width_field:"width".into(),lanes_field:"lanes".into(),class_field:"highway".into(),fixed_width_m:None,fallback_width_m:None,lane_width_m:3.2,markings:Markings::None,marking_min_zoom:19}}}
+impl Default for RoadAppearance{fn default()->Self{Self{width_field:"width".into(),lanes_field:"lanes".into(),class_field:"highway".into(),fixed_width_m:None,fallback_width_m:None,lane_width_m:3.2,markings:Markings::None,marking_min_zoom:19,illustrative_vehicles_per_km:None}}}
 impl RoadAppearance{
  pub fn validate(&self)->Result<(),Error>{
   let width=|v:f64|v.is_finite()&&(0.5..=60.).contains(&v);
   let field=|v:&str|!v.is_empty()&&v.len()<=128&&v.chars().all(|c|c.is_alphanumeric()||matches!(c,'_'|':'|'.'|'-'));
-  if !self.fixed_width_m.is_none_or(width)||!self.fallback_width_m.is_none_or(width)||!self.lane_width_m.is_finite()||!(2.0..=4.5).contains(&self.lane_width_m)||!(16..=22).contains(&self.marking_min_zoom)||!field(&self.width_field)||!field(&self.lanes_field)||!field(&self.class_field){return Err(Error("invalid 3D physical road appearance"))}Ok(())
+  if !self.fixed_width_m.is_none_or(width)||!self.fallback_width_m.is_none_or(width)||!self.lane_width_m.is_finite()||!(2.0..=4.5).contains(&self.lane_width_m)||!(16..=22).contains(&self.marking_min_zoom)||!field(&self.width_field)||!field(&self.lanes_field)||!field(&self.class_field)||self.illustrative_vehicles_per_km.is_some_and(|n|!n.is_finite()||!(0.0..=30.).contains(&n)){return Err(Error("invalid 3D physical road appearance"))}Ok(())
  }
 }
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
@@ -101,7 +104,105 @@ pub fn append(mesh:&mut Mesh,points:&[[f64;2]],road:ResolvedRoad,opts:&RoadAppea
  }
  Ok(count)
 }
+/// Procedural decoration derived from full road geometry, not observed
+/// vehicles, traffic conditions or routing. Keep source geometry untouched.
+pub const VEHICLE_MIN_ZOOM:u8=17;
+pub const VEHICLE_MAX_PER_LAYER:usize=384;
+const VEHICLE_MAX_SEGMENTS:usize=500_000;
+pub fn vehicle_order(layer_order:u32)->u32{0x10000+layer_order}
+#[derive(Clone,Copy,Debug,PartialEq)]
+pub struct IllustrativeVehicle{pub xy:[f64;2],pub heading_deg:f64,pub van:bool}
+#[derive(Default)]
+pub struct VehicleSampler{segments:usize,seen:std::collections::HashSet<(u64,u64)>,pub limited:bool}
+fn mix(mut x:u64)->u64{x^=x>>30;x=x.wrapping_mul(0xbf58476d1ce4e5b9);x^=x>>27;x=x.wrapping_mul(0x94d049bb133111eb);x^(x>>31)}
+fn unit(x:u64)->f64{(x>>11) as f64/(1u64<<53) as f64}
+pub fn illustrative_vehicle_eligible(class:Option<&str>,tunnel:Option<&str>,bridge:Option<&str>,access:Option<&str>,motor_vehicle:Option<&str>)->bool{
+ matches!(class,Some("motorway"|"trunk"|"primary"|"secondary"|"tertiary"|"motorway_link"|"trunk_link"|"primary_link"|"secondary_link"|"tertiary_link"|"residential"|"living_street"|"unclassified"|"service"))
+ &&matches!(tunnel,None|Some("no"))&&matches!(bridge,None|Some("no"))
+ &&!matches!(access,Some("no"|"private"|"agricultural"|"forestry"|"customers"))
+ &&!matches!(motor_vehicle,Some("no"|"private"|"agricultural"|"forestry"|"customers"))
+}
+fn clip_segment(a:[f64;2],b:[f64;2],bounds:[f64;4],margin:f64)->Option<(f64,f64)>{
+ let (mut lo,mut hi)=(0f64,1f64);
+ for k in 0..2{let delta=b[k]-a[k];let min=bounds[k]-margin;let max=bounds[2+k]+margin;
+  if delta.abs()<1e-12{if a[k]<min||a[k]>max{return None}}
+  else{let t0=(min-a[k])/delta;let t1=(max-a[k])/delta;lo=lo.max(t0.min(t1));hi=hi.min(t0.max(t1));}
+ }(lo<hi).then_some((lo,hi))
+}
+impl VehicleSampler{
+ /// World-stable full-line distance phase. Only visible/halo intervals are
+ /// visited, without splitting original source features or accumulating
+ /// unbounded samples from a long road. Reversing an ordinary two-way line
+ /// yields the same illustrative distribution. No positions off the road.
+ pub fn samples(&mut self,points:&[[f64;2]],road:ResolvedRoad,density:f64,z:u8,bounds:[f64;4],oneway:Option<&str>)->Vec<IllustrativeVehicle>{
+  if self.limited||z<VEHICLE_MIN_ZOOM||!(0.0..=30.).contains(&density)||density==0.||road.width_m<3.0||points.len()<2{return vec![]}
+  if points.len()>VEHICLE_MAX_SEGMENTS-self.segments{self.limited=true;return vec![]}
+  self.segments+=points.len();
+  let first=points[0];let last=points[points.len()-1];
+  let reverse=(first[0],first[1])>(last[0],last[1])||(first==last&&(points[1][0],points[1][1])>(points[points.len()-2][0],points[points.len()-2][1]));
+  let at=|i:usize|if reverse{points[points.len()-1-i]}else{points[i]};
+  let distance=|a:[f64;2],b:[f64;2]|(b[0]-a[0]).hypot(b[1]-a[1])/mercator_height(1.,(a[1]+b[1])*0.5);
+  let total=(0..points.len()-1).map(|i|distance(at(i),at(i+1))).sum::<f64>();
+  if !total.is_finite()||!(25.0..=2_000_000.).contains(&total){return vec![]}
+  let key=(0..points.len()).fold(mix(points.len() as u64),|h,i|{let p=at(i);mix(h^p[0].to_bits()^p[1].to_bits().rotate_left(21))});
+  let step=1000./density;let phase=5.+unit(key)*step;let mut prefix=0.;let mut out=Vec::new();
+  for i in 0..points.len()-1{
+   let a=at(i);let b=at(i+1);let length=distance(a,b);
+   if length<1e-6{continue}
+   let dx=b[0]-a[0];let dy=b[1]-a[1];let projected=dx.hypot(dy);
+   let scale=mercator_height(1.,(a[1]+b[1])*0.5);
+   if let Some((lo,hi))=clip_segment(a,b,bounds,road.width_m*scale*0.5){
+    let mut n=((prefix+lo*length-phase)/step).ceil().max(0.) as u64;
+    let end=(prefix+hi*length).min(total-5.);
+    while phase+n as f64*step<end{
+     let distance=phase+n as f64*step;let identity=(key,n);let h=mix(key^n.wrapping_mul(0x9e3779b97f4a7c15));
+     n+=1;
+     let fraction=((distance-prefix)/length).clamp(0.,1.);
+     // One-way follows the source direction; ordinary two-way placements
+     // choose a seeded side. Unknown lane counts only justify a conservative
+     // width-contained lane offset, not invented lane observations.
+     let backwards=match oneway{Some("yes"|"true"|"1")=>reverse,Some("-1")=>!reverse,_=>h&1!=0};
+     let sign=if backwards{-1.}else{1.};let side=if road.width_m>=5.5&&road.lanes!=Some(1){road.width_m*0.22*scale*sign}else{0.};
+     let p=[a[0]+dx*fraction+dy/projected*side,a[1]+dy*fraction-dx/projected*side];
+     if p[0]<bounds[0]||p[0]>bounds[2]||p[1]<bounds[1]||p[1]>bounds[3]{continue}
+     // Deduplicate only identical full-road/sample geometry. Mutually
+     // suppressing cars from *different* intersecting roads would make a
+     // child tile depend on which unrelated road arrived in another halo.
+     if self.seen.contains(&identity){continue}
+     if self.seen.len()>=VEHICLE_MAX_PER_LAYER{self.limited=true;return out}
+     self.seen.insert(identity);
+     let heading=(dx.atan2(dy).to_degrees()+if backwards{180.}else{0.}).rem_euclid(360.);
+     out.push(IllustrativeVehicle{xy:p,heading_deg:heading,van:h%10==0});
+    }
+   }
+   prefix+=length;
+  }
+  out
+ }
+}
 #[cfg(test)]mod tests{use super::*;
+ #[test]fn illustrative_vehicles_are_bounded_stable_and_inside_carriageway(){
+  let road=resolve(&RoadAppearance::default(),Hints{class:Some("residential"),width:Some(8.),lanes:Some(2),..Default::default()}).unwrap();
+  let line=[[0.,0.],[500.,0.],[1000.,0.]];
+  let produce=|line:&[[f64;2]],bounds,z|VehicleSampler::default().samples(line,road,20.,z,bounds,None);
+  let full=produce(&line,[-10.,-10.,1010.,10.],19);
+  assert!(!full.is_empty()&&full.len()<30,"vehicle count {}",full.len());
+  assert_eq!(full,produce(&[line[2],line[1],line[0]],[-10.,-10.,1010.,10.],21));
+  let child=produce(&line,[250.,-10.,750.,10.],19);
+  assert_eq!(child,full.iter().copied().filter(|v|(250.0..=750.0).contains(&v.xy[0])).collect::<Vec<_>>());
+  assert!(full.iter().all(|v|v.xy[1].abs()<road.width_m*0.5&&(v.heading_deg==90.||v.heading_deg==270.)));
+  assert!(produce(&line,[-10.,-10.,1010.,10.],16).is_empty());
+  assert!(!illustrative_vehicle_eligible(Some("footway"),None,None,None,None));
+  assert!(!illustrative_vehicle_eligible(Some("primary"),Some("yes"),None,None,None));
+  assert!(!illustrative_vehicle_eligible(Some("primary"),None,Some("yes"),None,None));
+  assert!(!illustrative_vehicle_eligible(Some("service"),None,None,Some("private"),None));
+  assert!(illustrative_vehicle_eligible(Some("primary"),None,None,None,None));
+  let crossing=[[500.,-500.],[500.,500.]];
+  let produce_both=|bounds,z|{let mut gen=VehicleSampler::default();let mut result=gen.samples(&line,road,20.,z,bounds,None);result.extend(gen.samples(&crossing,road,20.,z,bounds,None));result};
+  let parent=produce_both([-10.,-510.,1010.,510.],19);
+  let child=produce_both([250.,-125.,750.,125.],19);
+  assert_eq!(child,parent.iter().copied().filter(|v|(250.0..=750.0).contains(&v.xy[0])&&(-125.0..=125.0).contains(&v.xy[1])).collect::<Vec<_>>(),"other roads do not change shared halo positions");
+ }
  #[test]fn source_priority_and_bounds(){
  let o=RoadAppearance::default();assert_eq!(parse_width("7.5 m"),Some(7.5));assert!((parse_width("12 ft").unwrap()-3.6576).abs()<1e-8);assert_eq!(parse_width("3;7"),None);assert_eq!(parse_lanes(2.5),None);
  let h=Hints{class:Some("primary"),width:Some(9.),lanes:Some(4),..Default::default()};let r=resolve(&o,h).unwrap();assert_eq!(r.width_m,9.);assert_eq!(r.source,WidthSource::Tagged);assert!(!r.markings);

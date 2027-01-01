@@ -124,7 +124,7 @@ pub fn apply(mesh:&mut Mesh,z:u8,cm:u8)->Result<ReliefReport,Error>{
  fn face_mesh()->Mesh{
   let mut m=Mesh::default();m.enable_roof_relief();
   let r=[[0.,0.,4.],[8.,0.,4.],[8.,8.,4.],[0.,8.,4.]];let u=[[0.,0.],[2.,0.],[2.,2.],[0.,2.]];
-  for inds in [[0,1,2],[0,2,3]]{m.roof_triangle(inds.map(|i|r[i]),[170,135,110],3).unwrap();let skin=MaterialSurface{kind:BuildingMaterial::Tiles,uv:inds.map(|i|u[i]),repeat_m:4.,strength:1.};m.set_material_surface(m.triangles().len()-1,Some(skin));}
+  for inds in [[0,1,2],[0,2,3]]{m.roof_triangle(inds.map(|i|r[i]),[170,135,110],3).unwrap();let skin=MaterialSurface{kind:BuildingMaterial::Tiles,uv:inds.map(|i|u[i]),repeat_m:4.,strength:1.,night_emission:crate::engine::building_material::NightEmission::Off};m.set_material_surface(m.triangles().len()-1,Some(skin));}
   m.mark_known_roof_faces(0,0.3);m
  }
  #[test]fn real_atlas_moves_interior_and_keeps_source_boundaries(){
@@ -144,7 +144,7 @@ pub fn apply(mesh:&mut Mesh,z:u8,cm:u8)->Result<ReliefReport,Error>{
   let t=Triangle{vertices:[[0.,0.,0.],[4.,0.,0.],[4.,4.,0.]],color:[80,100,60],order:1,lit:true,shadow:false};
   m.add_draped(t).unwrap();let leaf=Triangle{vertices:[[0.,0.,1.],[4.,0.,1.],[4.,4.,1.]],..t};let uv=[[0.,0.],[1.,0.],[1.,1.]];m.add_foliage(leaf,uv).unwrap();
   // Untagged estimated building should not become eligible.
-  let unknown=[[20.,20.,5.],[24.,20.,5.],[24.,24.,5.]];m.roof_triangle(unknown,[100;3],4).unwrap();m.set_material_surface(4,Some(MaterialSurface{kind:BuildingMaterial::Tiles,uv,repeat_m:4.,strength:1.}));
+  let unknown=[[20.,20.,5.],[24.,20.,5.],[24.,24.,5.]];m.roof_triangle(unknown,[100;3],4).unwrap();m.set_material_surface(4,Some(MaterialSurface{kind:BuildingMaterial::Tiles,uv,repeat_m:4.,strength:1.,night_emission:crate::engine::building_material::NightEmission::Off}));
   apply(&mut m,22,30).unwrap();let i=m.triangles().len()-3;
   assert_eq!(m.triangles()[i].vertices,t.vertices);assert!(m.is_draped(i));
   assert_eq!(m.triangles()[i+1].vertices,leaf.vertices);assert_eq!(m.foliage_uv(i+1),Some(uv));
@@ -153,7 +153,7 @@ pub fn apply(mesh:&mut Mesh,z:u8,cm:u8)->Result<ReliefReport,Error>{
  #[test]fn budget_and_bad_sample_leave_mesh_unchanged(){
   let mut m=Mesh::default();m.enable_roof_relief();
   let t=[[0.,0.,4.],[8.,0.,4.],[8.,8.,4.]];let uv=[[0.,0.],[2.,0.],[2.,2.]];
-  for _ in 0..800{m.roof_triangle(t,[100;3],2).unwrap();m.set_material_surface(m.triangles().len()-1,Some(MaterialSurface{kind:BuildingMaterial::Tiles,uv,repeat_m:4.,strength:1.}));}
+  for _ in 0..800{m.roof_triangle(t,[100;3],2).unwrap();m.set_material_surface(m.triangles().len()-1,Some(MaterialSurface{kind:BuildingMaterial::Tiles,uv,repeat_m:4.,strength:1.,night_emission:crate::engine::building_material::NightEmission::Off}));}
   m.mark_known_roof_faces(0,0.3);assert!(plan(&m,22,30).is_err());assert_eq!(m.triangles().len(),800);
   let mut m=face_mesh();let (p,r)=plan(&m,22,30).unwrap();assert!(apply_plan(&mut m,p,r,&|_,_,_|f64::NAN).is_err());assert_eq!(m.triangles().len(),2);
  }
@@ -168,7 +168,7 @@ pub fn apply(mesh:&mut Mesh,z:u8,cm:u8)->Result<ReliefReport,Error>{
   let p=[[2.*m,510.*m,4.],[510.*m,510.*m,4.],[510.*m,2.*m,4.],[2.*m,2.*m,4.]];
   let mut mesh=Mesh::default();mesh.enable_roof_relief();
   mesh.add(Triangle{vertices:p[..3].try_into().unwrap(),color:[0;3],order:0,lit:false,shadow:true}).unwrap();
-  for indices in [[0,2,1],[0,3,2]]{let v=indices.map(|i|p[i]);mesh.roof_triangle(v,[165,139,112],3).unwrap();mesh.set_material_surface(mesh.triangles().len()-1,Some(MaterialSurface{kind:BuildingMaterial::Tiles,uv:v.map(|p|[(p[0]/4.)as f32,(p[1]/4.)as f32]),repeat_m:4.,strength:1.}));}
+  for indices in [[0,2,1],[0,3,2]]{let v=indices.map(|i|p[i]);mesh.roof_triangle(v,[165,139,112],3).unwrap();mesh.set_material_surface(mesh.triangles().len()-1,Some(MaterialSurface{kind:BuildingMaterial::Tiles,uv:v.map(|p|[(p[0]/4.)as f32,(p[1]/4.)as f32]),repeat_m:4.,strength:1.,night_emission:crate::engine::building_material::NightEmission::Off}));}
   mesh.mark_known_roof_faces(0,0.3);mesh.clear_flat_shadow_geometry();
   let report=apply(&mut mesh,z,30).unwrap();assert_eq!(report.source_faces,2);
   let c=Camera::new(0,135).unwrap();let full=render_with_quality(&mesh,TileRect::new(z,tx,ty,2).unwrap(),c,[190;3],Lighting::Day,1).unwrap();

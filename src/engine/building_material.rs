@@ -11,6 +11,27 @@ impl BuildingMaterial {
  /// Repeat size in real metres, not EPSG:3857 or screen pixels.
  pub fn repeat_m(self)->f64{match self{Self::Stone|Self::Brick=>2.,Self::Vegetation=>8.,_=>4.}}
 }
+/// Synthetic night-only emission on explicitly tagged faces: illustrative
+/// facade panes or real selected light-fixture geometry. Never infer emission
+/// from general glass material, roof glazing or observed illumination.
+#[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
+pub enum NightEmission{#[default] Off,Warm,Amber,Neutral,StreetLamp}
+impl NightEmission{
+ /// Approximate self-emitted linear RGB, not point lights or indirect GI.
+ pub fn radiance(self,night:bool)->[f32;3]{
+  if !night{return [0.;3]}
+  match self{Self::Off=>[0.;3],Self::Warm=>[0.87,0.44,0.13],Self::Amber=>[0.63,0.23,0.045],Self::Neutral=>[0.49,0.58,0.64],Self::StreetLamp=>[0.98,0.64,0.20]}
+ }
+ /// Window center in the original full, ungrounded building chart. Centimetre
+ /// quantization and a building seed keep both triangles, winding and tiles
+ /// coherent. This is a fixed synthetic occupancy pattern, not a time series.
+ pub fn window_at(center:[f64;3],seed:u64)->Self{
+  let q=center.map(|v|(v*100.).round() as i64 as u64);
+  let h=hash(seed^q[0].rotate_left(17)^q[1].rotate_left(37)^q[2].rotate_left(51)^0x9cdb_7a40_8325_1109);
+  if h%100>=42{return Self::Off}
+  match (h>>19)%10{0=>Self::Neutral,1..=4=>Self::Amber,_=>Self::Warm}
+ }
+}
 #[derive(Clone,Copy,Debug,PartialEq)]
 pub struct MaterialSurface{
  pub kind:BuildingMaterial,
@@ -19,6 +40,13 @@ pub struct MaterialSurface{
  pub repeat_m:f32,
  /// 0 disables texture while allowing semantic surface roughness.
  pub strength:f32,
+ /// Explicit synthetic illumination semantic; independent of texture.
+ pub night_emission:NightEmission,
+}
+impl MaterialSurface{
+ /// Use for an existing light fixture face: the Auto kind is a sidecar-only
+ /// marker, leaving its original layer paint and reflective profile alone.
+ pub fn emitter(night_emission:NightEmission)->Self{Self{kind:BuildingMaterial::Auto,uv:[[0.;2];3],repeat_m:4.,strength:0.,night_emission}}
 }
 fn hash(mut h:u64)->u64{h=(h^(h>>30)).wrapping_mul(0xbf58476d1ce4e5b9);h=(h^(h>>27)).wrapping_mul(0x94d049bb133111eb);h^(h>>31)}
 fn unit(h:u64)->f64{(h>>11)as f64/(1u64<<53)as f64}
@@ -81,7 +109,7 @@ pub fn chart(kind:BuildingMaterial,v:[[f64;3];3],anchor:[f64;2],roof_axis:[f64;2
  let phase=[unit(hash(seed)),unit(hash(seed^0x9e3779b97f4a7c15))];
  let uv=v.map(|p|{let a=[p[0]-anchor[0],p[1]-anchor[1],p[2]];[(dot(a,t)/projected+phase[0])as f32,(dot(a,b)/projected+phase[1])as f32]});
  if uv.iter().flatten().any(|v|!v.is_finite()){return None}
- Some(MaterialSurface{kind,uv,repeat_m:repeat as f32,strength:strength.clamp(0.,1.)as f32})
+ Some(MaterialSurface{kind,uv,repeat_m:repeat as f32,strength:strength.clamp(0.,1.)as f32,night_emission:NightEmission::Off})
 }
 // Small native CPU reference texture with smoothly band-limited frequencies.
 // It does not purport to reproduce the actual GPU CC0 photo texture samples.
@@ -133,5 +161,5 @@ pub fn shade_albedo(color:[u8;3],surface:&MaterialSurface,uv:[f64;2],footprint:f
   assert!((u.uv[1][0]-u.uv[0][0]-1.).abs()<1e-5);assert_eq!(u.uv[1],v.uv[0]);assert_eq!(u.uv[2],v.uv[2]);
   let w=chart(BuildingMaterial::Metal,[p,q,[q[0],q[1],4.*scale]],a,[1.,0.],scale,2.,4,1.).unwrap();assert!((w.uv[2][1]-w.uv[0][1]-0.5).abs()<1e-5);
  }
- #[test]fn different_surfaces_and_antialias(){let c=[130,130,130];let mut a=MaterialSurface{kind:BuildingMaterial::Tiles,uv:[[0.;2];3],repeat_m:4.,strength:1.};let x=shade_albedo(c,&a,[0.109,0.091],0.001);a.kind=BuildingMaterial::Metal;assert_ne!(shade_albedo(c,&a,[0.109,0.091],0.001),x);assert_eq!(shade_albedo(c,&a,[0.109,0.091],4.),c);a.strength=0.;assert_eq!(shade_albedo(c,&a,[0.4,0.9],0.001),c);}
+ #[test]fn different_surfaces_and_antialias(){let c=[130,130,130];let mut a=MaterialSurface{kind:BuildingMaterial::Tiles,uv:[[0.;2];3],repeat_m:4.,strength:1.,night_emission:crate::engine::building_material::NightEmission::Off};let x=shade_albedo(c,&a,[0.109,0.091],0.001);a.kind=BuildingMaterial::Metal;assert_ne!(shade_albedo(c,&a,[0.109,0.091],0.001),x);assert_eq!(shade_albedo(c,&a,[0.109,0.091],4.),c);a.strength=0.;assert_eq!(shade_albedo(c,&a,[0.4,0.9],0.001),c);}
 }

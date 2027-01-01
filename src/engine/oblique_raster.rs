@@ -318,6 +318,14 @@ fn shade_rgb(color:[u8;3],factor:f64,light:Lighting)->[u8;3]{
     let color=color.map(|v|(v as f64*factor).round().clamp(0.,255.)as u8);match light{Lighting::Day=>color,Lighting::Night=>[
     (color[0] as f64*0.34).round() as u8,(color[1] as f64*0.43).round() as u8,(color[2] as f64*0.57+9.).round().min(255.) as u8],_=>unreachable!()
 }}
+/// The simple CPU reference uses its existing surface tint plus the same
+/// synthetic linear emitted window radiance as both PBR renderers. Only
+/// emitter faces take this new path; no day or nonwindow pixels change.
+fn emit_window(color:[u8;3],emission:[f32;3])->[u8;3]{
+    if emission==[0.;3]{return color}
+    let (decode,encode)=color_tables();
+    std::array::from_fn(|i|{let v=f64::from(decode[color[i]as usize])/65535.+f64::from(emission[i]);let mapped=v/(1.+v*0.22);encode[(mapped*65535.).round().clamp(0.,65535.)as usize]})
+}
 #[derive(Debug)]
 pub struct Rendered { pub rgba:Vec<u8>,pub size:usize,pub triangles:usize,pub tested_samples:u64,pub aa_samples:u32 }
 /// Bounded depth-buffer rasterization. Pixels are globally indexed before
@@ -399,7 +407,9 @@ fn render_sample(mesh:&Mesh,rect:TileRect,camera:Camera,background:[u8;3],lighti
         let miny=((a[1].min(b[1]).min(c[1])-offset[1]).ceil() as i64).max(oy);let maxy=((a[1].max(b[1]).max(c[1])-offset[1]).floor() as i64).min(oy+size as i64-1);
         if minx>maxx||miny>maxy{continue}work=work.saturating_add(((maxx-minx+1)*(maxy-miny+1)) as u64);if work>MAX_SAMPLE_WORK{return Err(Error("3D raster work budget exceeded; zoom in"))}
         let factor=surface_factor(t,lighting);let color=shade_rgb(t.color,factor,lighting);
-        let surface=mesh.material_surface(index).filter(|s|s.strength>0.);
+        let semantic=mesh.material_surface(index);
+        let emission=semantic.map_or([0.;3],|s|s.night_emission.radiance(lighting==Lighting::Night));
+        let surface=semantic.filter(|s|s.strength>0.);
         let uv_footprint=surface.map(|s|{
             let x1=b[0]-a[0];let y1=b[1]-a[1];let x2=c[0]-a[0];let y2=c[1]-a[1];let det=x1*y2-y1*x2;
             let d=|axis:usize|{let u=f64::from(s.uv[1][axis]-s.uv[0][axis]);let v=f64::from(s.uv[2][axis]-s.uv[0][axis]);[(u*y2-v*y1)/det,(x1*v-x2*u)/det]};
@@ -426,6 +436,7 @@ fn render_sample(mesh:&Mesh,rect:TileRect,camera:Camera,background:[u8;3],lighti
                     let y=w0*t.vertices[0][1]+w1*t.vertices[1][1]+w2*t.vertices[2][1];
                     shade_rgb(im.composite(base,x,y),factor,lighting)
                 }else if surface.is_some(){shade_rgb(base,factor,lighting)}else{color};
+                let color=emit_window(color,emission);
                 if equal&&t.order==orders[i]&&color<=rgba[4*i..4*i+3].try_into().unwrap_or([0;3]){continue}
                 depths[i]=d;orders[i]=t.order;rgba[4*i..4*i+3].copy_from_slice(&color);rgba[4*i+3]=255;
             }
@@ -529,7 +540,7 @@ mod tests {
  #[test]fn building_material_sidecar_tracks_mesh_mutations(){
   use super::super::building_material::{BuildingMaterial,MaterialSurface};
   let mut m=Mesh::default();let v=[[0.,0.,1.],[2.,0.,1.],[2.,2.,1.]];
-  m.roof_triangle(v,[100;3],2).unwrap();let skin=MaterialSurface{kind:BuildingMaterial::Tiles,uv:[[0.,0.],[1.,0.],[1.,1.]],repeat_m:4.,strength:1.};m.set_material_surface(0,Some(skin));
+  m.roof_triangle(v,[100;3],2).unwrap();let skin=MaterialSurface{kind:BuildingMaterial::Tiles,uv:[[0.,0.],[1.,0.],[1.,1.]],repeat_m:4.,strength:1.,night_emission:crate::engine::building_material::NightEmission::Off};m.set_material_surface(0,Some(skin));
   m.add(Triangle{vertices:v,color:[0;3],order:0,lit:false,shadow:true}).unwrap();
   m.triangle(v,[80;3],3,true).unwrap();m.set_material_surface(2,Some(skin));
   m.clear_flat_shadow_geometry();assert_eq!(m.material_surface(1),Some(&skin));assert_eq!(m.material_surface(0),Some(&skin));

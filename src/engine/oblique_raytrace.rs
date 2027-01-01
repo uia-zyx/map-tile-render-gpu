@@ -220,11 +220,13 @@ pub fn render_with_materials(mesh:&Mesh,rect:TileRect,camera:Camera,background:[
      let ray=Ray{origin:add(point,mul(reflected,EPS*8.)),dir:reflected};
      let reflected=if let Some(h)=bvh.trace(ray,f64::INFINITY,Some(index),false,&mut work)?{
       let c=base_color(mesh,h,ray.at(h.t));let normal=if dot(h.normal,reflected)>0.{mul(h.normal,-1.)}else{h.normal};
-      let factor=if light==Lighting::Night{0.42}else{0.42+0.58*dot(normal,sun).max(0.)};c.map(|v|linear(v)*factor)
+      let factor=if light==Lighting::Night{0.42}else{0.42+0.58*dot(normal,sun).max(0.)};let e=mesh.material_surface(h.index).map_or([0.;3],|s|s.night_emission.radiance(light==Lighting::Night));
+      std::array::from_fn(|i|linear(c[i])*factor+f64::from(e[i]))
      }else{(if light.is_daylight(){[155,183,213]}else{[20,30,50]}).map(linear)};
      for i in 0..3{rgb[i]=rgb[i]*(1.-fresnel)+reflected[i]*fresnel;}
     }
    }
+   if let Some(s)=ignore.and_then(|i|mesh.material_surface(i)){for (channel,value) in rgb.iter_mut().zip(s.night_emission.radiance(light==Lighting::Night)){*channel+=f64::from(value);}}
    for i in 0..3{sum[i]+=rgb[i];}covered+=1;
   }
   if covered==0{rgba.extend([0,0,0,0]);}else{rgba.extend(sum.map(|x|srgb(x/f64::from(covered))));rgba.push(((covered*255+samples/2)/samples)as u8);}
@@ -275,18 +277,19 @@ fn parallax(atlas:&super::material_assets::CpuAtlas,layer:usize,uv:[f64;2],lod:f
  let mut old=0.;let mut last=-(1.-atlas.height(layer,uv,lod));
  for i in 1..=8{let d=i as f64/8.;let v=d-(1.-atlas.height(layer,at(d),lod));if v>=0.{let f=(-last/(v-last).max(1e-9)).clamp(0.,1.);return at(blend(old,d,f))}old=d;last=v;}at(1.)
 }
-fn hit_surface(mesh:&Mesh,h:Hit,p:V,dir:V,m:f64,options:RayOptions,material:&dyn Fn(u32)->Option<RayMaterial>,atlas:&super::material_assets::CpuAtlas)->Surface{
+fn hit_surface(mesh:&Mesh,h:Hit,p:V,dir:V,m:f64,light:Lighting,options:RayOptions,material:&dyn Fn(u32)->Option<RayMaterial>,atlas:&super::material_assets::CpuAtlas)->Surface{
  let t=&mesh.triangles()[h.index];let mut mat=material(t.order).unwrap_or_else(||RayMaterial{kind:if t.lit{0}else{6},..RayMaterial::default()});
  let geom=if dot(h.normal,dir)>0.{mul(h.normal,-1.)}else{h.normal};
  let mut n=geom;let mut c=t.color.map(linear);let mut rough=mat.roughness;let mut metal=mat.metallic;let mut ao=mat.ao;
- let semantic=mesh.material_surface(h.index);let leaf=mesh.foliage_uv(h.index);
+ let surface_tag=mesh.material_surface(h.index);let semantic=surface_tag.filter(|s|s.kind!=super::building_material::BuildingMaterial::Auto);let leaf=mesh.foliage_uv(h.index);
+ if let Some(s)=surface_tag{let emission=s.night_emission.radiance(light==Lighting::Night);if mat.kind==6&&emission!=[0.;3]{mat.kind=7;}for (channel,value) in mat.emissive.iter_mut().zip(emission){*channel+=f64::from(value);}}
  let image=if mesh.uses_imagery(h.index){mesh.imagery().map(|im|(im,im.sample(p[0],p[1])))}else{None};
  let img_fade=1.-0.65*image.map_or(0.,|(im,s)|f64::from(s[3])*f64::from(im.opacity)/100.);
  if let Some(s)=semantic{match s.kind as u32{2|3=>{metal=metal.max(0.75);rough*=0.52;},11=>{metal=metal.max(0.1);rough*=0.28;},10=>rough*=1.07,5|7=>rough=rough.max(0.85),_=>{}}}
  if let Some(uv)=leaf{
   let sample=super::scene_assets::leaf_sample(super::scene_assets::leaf_uv_at(uv,h.w),h.leaf_mip);
   c=mul_rgb(c,std::array::from_fn(|i|linear((sample[i]*255.).round().clamp(0.,255.)as u8)));mat.kind=2;
- }else if mat.kind!=6{
+ }else if !matches!(mat.kind,6|7){
   if let Some((layer,default_repeat,mean,relief))=texture_profile(mat.kind,n,semantic.map(|s|s.kind as u32)){
    let (uv,axes,repeat,foot,strength)=if let Some(s)=semantic{
     (uv_on_hit(s.uv,h.w),frame(n,t.vertices,s.uv),f64::from(s.repeat_m),h.uv_footprint,f64::from(s.strength))
@@ -330,7 +333,7 @@ fn environment(light:Lighting)->V{match light{Lighting::Night=>[0.018,0.032,0.07
 /// Energy-conserving microfacet direct light and hemispheric approximation,
 /// with actual ray-computed visibility. Not a bounced-light GI solution.
 fn radiance(s:Surface,eye:V,sun:V,light:Lighting,visibility:f64,ambient:f64)->V{
- if s.kind==6{return if light==Lighting::Night{mul_rgb(s.base,[0.16,0.23,0.39])}else{s.base}}
+ if matches!(s.kind,6|7){let base=if light==Lighting::Night{mul_rgb(s.base,[0.16,0.23,0.39])}else{s.base};return if s.kind==7{add(base,s.emissive)}else{base}}
  let n=s.n;let nv=dot(n,eye).max(0.001);let cosine=dot(n,sun);
  // The existing raster PBR shader allows a small, bounded direct
  // backlight term only on explicit two-sided cutout leaf cards.
@@ -389,7 +392,7 @@ fn render_pbr_inner(mesh:&Mesh,rect:TileRect,camera:Camera,background:[u8;3],lig
    let hit=bvh.trace(ray,limit,None,false,&mut work)?;
    let (point,geom,surface,ignore)=if let Some(h)=hit{
     let point=ray.at(h.t);let geom=if dot(h.normal,dir)>0.{mul(h.normal,-1.)}else{h.normal};
-    (point,geom,hit_surface(mesh,h,point,dir,m,options,material,atlas),Some(h.index))
+    (point,geom,hit_surface(mesh,h,point,dir,m,light,options,material,atlas),Some(h.index))
    }else if mesh.dem_surface(){continue}else{(p,[0.,0.,1.],Surface{base:background.map(linear),n:[0.,0.,1.],rough:1.,metal:0.,ao:1.,emissive:[0.;3],kind:6,leaf:false},None)};
    let phase=hash(seed^si as u64)*std::f64::consts::TAU;
    let mut visibility=1.;
@@ -410,7 +413,7 @@ fn render_pbr_inner(mesh:&Mesh,rect:TileRect,camera:Camera,background:[u8;3],lig
    let mut rgb=radiance(surface,eye,sun,light,visibility,ambient);
    if surface.kind==6&&visibility<1.{rgb=mul(rgb,blend(0.52,1.,visibility));}
    if let Some(index)=ignore{
-    if surface.kind!=6{
+    if !matches!(surface.kind,6|7){
      let reflect=unit(sub(dir,mul(surface.n,2.*dot(dir,surface.n))));
      let f=fresnel(dot(surface.n,eye),f0(surface));
      let reflective=surface.kind==1||surface.metal>0.08||surface.rough<0.35;
@@ -422,7 +425,7 @@ fn render_pbr_inner(mesh:&Mesh,rect:TileRect,camera:Camera,background:[u8;3],lig
       if dot(rd,geom)>0.{
        let rr=Ray{origin:add(point,mul(rd,EPS*8.)),dir:rd};
        if let Some(h)=bvh.trace(rr,f64::INFINITY,Some(index),false,&mut work)?{
-        let s=hit_surface(mesh,h,rr.at(h.t),rd,m,options,material,atlas);
+        let s=hit_surface(mesh,h,rr.at(h.t),rd,m,light,options,material,atlas);
         // The lightweight reflected-hit estimate has no sun-visibility
         // query. Preserve its previous one-sided direct term rather than
         // adding unoccluded leaf transmission on the secondary path.
@@ -549,7 +552,7 @@ fn render_pbr_inner(mesh:&Mesh,rect:TileRect,camera:Camera,background:[u8;3],lig
   let r=TileRect::new(20,(1<<19)-1,(1<<19)-1,2).unwrap();let camera=Camera::new(0,0).unwrap();
   let mut m=Mesh::default();m.set_dem_surface(true);
   for (v,uv)in [([[-40.,-40.,4.],[40.,-40.,4.],[40.,40.,4.]],[[0.,0.],[20.,0.],[20.,20.]]),([[-40.,-40.,4.],[40.,40.,4.],[-40.,40.,4.]],[[0.,0.],[20.,20.],[0.,20.]])]{
-   m.roof_triangle(v,[170,130,100],1).unwrap();m.set_material_surface(m.triangles().len()-1,Some(MaterialSurface{kind:BuildingMaterial::Tiles,uv,repeat_m:4.,strength:1.}));}
+   m.roof_triangle(v,[170,130,100],1).unwrap();m.set_material_surface(m.triangles().len()-1,Some(MaterialSurface{kind:BuildingMaterial::Tiles,uv,repeat_m:4.,strength:1.,night_emission:crate::engine::building_material::NightEmission::Off}));}
   let options=RayOptions{shadow:0,softness:0,relief:200,..Default::default()};let mat=|_|Some(RayMaterial{kind:4,normal_strength:0.8,..Default::default()});
   let all=render_pbr(&m,r,camera,[1;3],Lighting::Day,1,options,&mat,&|_,rgb|rgb).unwrap();
   let child=render_pbr(&m,TileRect::new(20,r.x+1,r.y,1).unwrap(),camera,[1;3],Lighting::Day,1,options,&mat,&|_,rgb|rgb).unwrap();
@@ -575,7 +578,7 @@ fn render_pbr_inner(mesh:&Mesh,rect:TileRect,camera:Camera,background:[u8;3],lig
   m.set_imagery(ImageryGrid::new(ImageryWindow{size:2,bounds:[-10.,-10.,10.,10.]},[30,180,90,255].repeat(4),100,ImageryBlend::Normal).unwrap());
   let d=[0.,0.,-1.];let b=Bvh::new(&m,Camera::new(0,0).unwrap(),0.15);let ray=Ray{origin:[0.,0.,20.],dir:d};
   let h=b.trace(ray,100.,None,false,&mut 0).unwrap().unwrap();
-  let s=hit_surface(&m,h,ray.at(h.t),d,0.15,RayOptions::default(),&|_|Some(RayMaterial{kind:3,..Default::default()}),super::super::material_assets::cpu_atlas().unwrap());
+  let s=hit_surface(&m,h,ray.at(h.t),d,0.15,Lighting::Day,RayOptions::default(),&|_|Some(RayMaterial{kind:3,..Default::default()}),super::super::material_assets::cpu_atlas().unwrap());
   assert_eq!(s.base,[30,180,90].map(linear));
  }
  #[test]fn volume_visibility_uses_bvh_and_preserves_clear_path(){

@@ -47,7 +47,7 @@ impl SceneStyle {
  }
 }
 #[derive(Default,Debug,Serialize)]
-pub struct SceneStats { pub supplied_height:usize, pub inferred_levels:usize,pub estimated_height:usize,pub height_capped:usize,pub buildings:usize,pub trees:usize,pub surfaces:usize,pub roads:usize,pub road_width_tagged:usize,pub road_width_lanes:usize,pub road_width_estimated:usize,pub road_width_authored:usize,pub road_marking_segments:usize,pub terrain_skipped:usize,pub asset_instances:usize,pub canopy_aggregated:usize,pub canopy_plain_fallback:usize,pub visibility_culled_features:usize,pub visibility_culled_assets:usize,pub shadow_only_buildings:usize,pub building_parts:usize,pub building_raised_parts:usize,pub compound_parents_suppressed:usize,pub invalid_building_dimensions:usize }
+pub struct SceneStats { pub supplied_height:usize, pub inferred_levels:usize,pub estimated_height:usize,pub height_capped:usize,pub buildings:usize,pub trees:usize,pub surfaces:usize,pub roads:usize,pub road_width_tagged:usize,pub road_width_lanes:usize,pub road_width_estimated:usize,pub road_width_authored:usize,pub road_marking_segments:usize,pub terrain_skipped:usize,pub asset_instances:usize,pub illustrative_vehicles:usize,pub illustrative_vehicle_limited_layers:usize,pub streetlight_models:usize,pub canopy_aggregated:usize,pub canopy_plain_fallback:usize,pub visibility_culled_features:usize,pub visibility_culled_assets:usize,pub shadow_only_buildings:usize,pub building_parts:usize,pub building_raised_parts:usize,pub compound_parents_suppressed:usize,pub invalid_building_dimensions:usize }
 
 #[cfg(test)]
 mod tests {
@@ -93,6 +93,31 @@ mod tests {
   }
   assert!(serde_json::to_value(SceneStyle::default()).unwrap().get("source_detail").is_none());
   assert!(serde_json::from_value::<SceneStyle>(serde_json::to_value(building).unwrap()).unwrap().source_detail);
+ }
+ #[test]fn roads_generate_only_opt_in_illustrative_models_and_leave_2d_pixels_unchanged(){
+   use crate::engine::oblique_road::{RoadAppearance,vehicle_order};
+   let road=Scene::new(serde_json::from_value(serde_json::json!({"type":"FeatureCollection","features":[{
+      "type":"Feature","properties":{"highway":"residential","width":"8","lanes":"2"},
+      "geometry":{"type":"LineString","coordinates":[[-0.002,0.0003],[0.002,0.0003]]}
+   }]})).unwrap()).unwrap();
+   let tile=Tile::new(19,1<<18,(1<<18)-1).unwrap();
+   let plain=Style{generalize:false,stroke:[0.3,0.3,0.3,1.],width:3.,scene3d:Some(SceneStyle{role:Role::Ground,source_detail:true,road_appearance:Some(RoadAppearance::default()),..Default::default()}),..Default::default()};
+   let mut with=plain.clone();
+   with.scene3d.as_mut().unwrap().road_appearance.as_mut().unwrap().illustrative_vehicles_per_km=Some(30.);
+   let mut ground=Mesh::default();let mut mesh=Mesh::default();let mut a=SceneStats::default();let mut b=SceneStats::default();
+   road.append_oblique_mesh(tile,32.,&plain,false,10.,1,&mut ground,&mut a).unwrap();
+   road.append_oblique_mesh(tile,32.,&with,false,10.,1,&mut mesh,&mut b).unwrap();
+   assert_eq!(a.roads,b.roads);assert_eq!(a.illustrative_vehicles,0);assert!(b.illustrative_vehicles>0);
+   assert!(mesh.triangles().iter().any(|f|f.order==vehicle_order(1)&&f.vertices.iter().any(|v|v[2]>0.)));
+   assert_eq!(crate::cpu_raster::cpu(&road.vertices(tile,&plain).unwrap()),crate::cpu_raster::cpu(&road.vertices(tile,&with).unwrap()),"ordinary 2D pixels unchanged");
+   let lamp=Scene::new(serde_json::from_value(serde_json::json!({"type":"FeatureCollection","features":[{
+      "type":"Feature","properties":{"category":"street_lamp"},"geometry":{"type":"Point","coordinates":[0.0001,0.0001]}
+   }]})).unwrap()).unwrap();
+   use crate::engine::scene_assets::{Asset,AssetPlacement,Placement};
+   let style=Style{generalize:false,fill:[0.;4],stroke:[0.;4],point:[0.;4],width:0.,radius:0.,scene3d:Some(SceneStyle{assets:Some(AssetPlacement{asset:Asset::Streetlight,placement:Placement::Points,min_zoom:17,detail_zoom:18,height_m:6.,..Default::default()}),..Default::default()}),..Default::default()};
+   let mut lamps=Mesh::default();let mut stats=SceneStats::default();
+   lamp.append_oblique_mesh(tile,32.,&style,false,10.,1,&mut lamps,&mut stats).unwrap();
+   assert_eq!(stats.streetlight_models,1);assert!(!lamps.triangles().is_empty());
  }
  #[test]fn complete_optical_source_accepts_more_than_old_twenty_thousand_parts(){
   use geojson::{Feature,FeatureCollection,Geometry,GeoJson,Value};

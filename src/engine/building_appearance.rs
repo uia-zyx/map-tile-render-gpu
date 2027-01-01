@@ -84,7 +84,7 @@ fn quad(mesh:&mut Mesh,v:[Point3;4],c:RGB,o:u32,roof:bool,cast:bool)->anyhow::Re
 fn roof_panel(mesh:&mut Mesh,v:[Point3;4],c:RGB,o:u32,n:usize,seed:u64,variation:f64)->anyhow::Result<()>{
  for i in 0..n{let a=i as f64/n as f64;let b=(i+1)as f64/n as f64;let f=1.+(((hash(seed^i as u64)%17)as f64-8.)/100.)*variation;quad(mesh,[lerp(v[0],v[1],a),lerp(v[0],v[1],b),lerp(v[3],v[2],b),lerp(v[3],v[2],a)],shade(c,f),o,true,true)?;}Ok(())
 }
-fn wall(mesh:&mut Mesh,a:[f64;2],b:[f64;2],za:f64,zb:f64,c:RGB,o:u32,windows:bool,mpp:f64,seed:u64,variation:f64,cell_cap:usize,glass_faces:&mut Vec<usize>)->anyhow::Result<()>{
+fn wall(mesh:&mut Mesh,a:[f64;2],b:[f64;2],za:f64,zb:f64,c:RGB,o:u32,windows:bool,mpp:f64,seed:u64,building_seed:u64,variation:f64,cell_cap:usize,glass_faces:&mut Vec<(usize,material::NightEmission)>)->anyhow::Result<()>{
  let len=dist(a,b);if len<1e-8{return Ok(())}
  let v=[pt(a,0.),pt(b,0.),pt(b,zb),pt(a,za)];
  // Wall texture is made of dark inset-looking window quads on subdivided
@@ -104,7 +104,7 @@ fn wall(mesh:&mut Mesh,a:[f64;2],b:[f64;2],za:f64,zb:f64,c:RGB,o:u32,windows:boo
   for (part,(x0,x1,y0,y1,col)) in [(x0,x1,y0,ya,tone),(x0,x1,yb,y1,tone),(x0,xa,ya,yb,tone),(xb,x1,ya,yb,tone),(xa,xb,ya,yb,win)].into_iter().enumerate(){
    let start=mesh.triangles().len();
    quad(mesh,[u(x0,y0),u(x1,y0),u(x1,y1),u(x0,y1)],col,o,false,false)?;
-   if part==4{glass_faces.extend(start..mesh.triangles().len());}
+   if part==4{let light=material::NightEmission::window_at(u(wmid,hmid),building_seed);glass_faces.extend((start..mesh.triangles().len()).map(|face|(face,light)));}
   }
  }}
  // Cast only the original wall silhouette.
@@ -287,11 +287,11 @@ pub fn append_with_roof_geometry(mesh:&mut Mesh,roof:&[[f64;2]],rings:&[Vec<[f64
     let col=if shape==RoofShape::Hipped{roof_color}else{wall_color};
     solid(mesh,[b,c,v],col,order,shape==RoofShape::Hipped,true)?;
     solid(mesh,[d,a,u],col,order,shape==RoofShape::Hipped,true)?;
-    for i in 0..4{wall(mesh,p[i],p[(i+1)%4],eave,eave,wall_color,order,detail&&opts.facade_windows,mpp,hash(seed^i as u64),opts.variation,cell_cap,&mut glass_faces)?;}
+    for i in 0..4{wall(mesh,p[i],p[(i+1)%4],eave,eave,wall_color,order,detail&&opts.facade_windows,mpp,hash(seed^i as u64),seed,opts.variation,cell_cap,&mut glass_faces)?;}
    },
    RoofShape::Shed=>{
     let c=pt(p[2],height);let d=pt(p[3],height);roof_panel(mesh,[a,b,c,d],roof_color,order,strips,seed,opts.variation)?;
-    let zs=[eave,eave,height,height];for i in 0..4{wall(mesh,p[i],p[(i+1)%4],zs[i],zs[(i+1)%4],wall_color,order,detail&&opts.facade_windows,mpp,hash(seed^i as u64),opts.variation,cell_cap,&mut glass_faces)?;}
+    let zs=[eave,eave,height,height];for i in 0..4{wall(mesh,p[i],p[(i+1)%4],zs[i],zs[(i+1)%4],wall_color,order,detail&&opts.facade_windows,mpp,hash(seed^i as u64),seed,opts.variation,cell_cap,&mut glass_faces)?;}
    },_=>unreachable!()
   }
  }else{
@@ -307,7 +307,7 @@ pub fn append_with_roof_geometry(mesh:&mut Mesh,roof:&[[f64;2]],rings:&[Vec<[f64
    let n=if mesh.triangles().len()+n*4+32<MAX_TRIANGLES{n}else{1};
    roof_panel(mesh,p.map(|v|pt(v,deck)),roof_color,order,n,seed,opts.variation)?;
   }else{roof_surface(mesh,roof,deck,roof_color,order,seed,ground_scale,detail&&opts.roof_texture&&large,opts.variation)?;}
-  for (j,p) in rings.iter().enumerate(){if p.len()<3{continue}let reverse=(area(p)<0.)!=(j>0);for i in 0..p.len(){let (mut a,mut b)=(p[i],p[(i+1)%p.len()]);if reverse{std::mem::swap(&mut a,&mut b)}wall(mesh,a,b,deck,deck,wall_color,order,detail&&opts.facade_windows,mpp,hash(seed^(j as u64).rotate_left(25)^i as u64),opts.variation,cell_cap,&mut glass_faces)?;}}
+  for (j,p) in rings.iter().enumerate(){if p.len()<3{continue}let reverse=(area(p)<0.)!=(j>0);for i in 0..p.len(){let (mut a,mut b)=(p[i],p[(i+1)%p.len()]);if reverse{std::mem::swap(&mut a,&mut b)}wall(mesh,a,b,deck,deck,wall_color,order,detail&&opts.facade_windows,mpp,hash(seed^(j as u64).rotate_left(25)^i as u64),seed,opts.variation,cell_cap,&mut glass_faces)?;}}
   for unit in units{
    let a=mesh.triangles().len();emit_rooftop(mesh,unit,deck,height,roof_color,order)?;
    let kind=match unit.kind{RooftopKind::Hvac|RooftopKind::Vent=>BuildingMaterial::Metal,RooftopKind::Skylight=>BuildingMaterial::Glass,RooftopKind::Membrane=>BuildingMaterial::Bitumen,_=>BuildingMaterial::Concrete};
@@ -320,8 +320,9 @@ pub fn append_with_roof_geometry(mesh:&mut Mesh,roof:&[[f64;2]],rings:&[Vec<[f64
  let anchor=[0,1].map(|i|rings[0].iter().map(|p|p[i]).fold(f64::INFINITY,f64::min));let (axis,_,_)=roof_axis(&rings[0]);
  for i in start..mesh.triangles().len(){
   let t=mesh.triangles()[i];if t.shadow{continue}
-  let kind=if glass_faces.binary_search(&i).is_ok(){BuildingMaterial::Glass}else if let Some((_,kind))=equipment.iter().find(|(range,_)|range.contains(&i)){*kind}else if mesh.is_roof(i){roof_kind}else{wall_kind};
-  let skin=material::chart(kind,t.vertices,anchor,axis,ground_scale,opts.texture_scale,seed,strength);
+  let window=glass_faces.binary_search_by_key(&i,|(face,_)|*face).ok().map(|j|glass_faces[j].1);
+  let kind=if window.is_some(){BuildingMaterial::Glass}else if let Some((_,kind))=equipment.iter().find(|(range,_)|range.contains(&i)){*kind}else if mesh.is_roof(i){roof_kind}else{wall_kind};
+  let skin=material::chart(kind,t.vertices,anchor,axis,ground_scale,opts.texture_scale,seed,strength).map(|mut surface|{surface.night_emission=window.unwrap_or_default();surface});
   mesh.set_material_surface(i,skin);
  }
  Ok(())
@@ -392,6 +393,47 @@ mod tests{
   let(t,r)=footprint();let mut m=Mesh::default();append(&mut m,&t,&r,12.,1,21,BuildingAppearance{roof_shape:RoofShape::Flat,roof_texture:false,wall_material:BuildingMaterial::Brick,..Default::default()},Hints::default(),None).unwrap();
   assert!(m.triangles().iter().enumerate().any(|(i,_)|m.material_surface(i).is_some_and(|s|s.kind==BuildingMaterial::Glass)));
   assert!(m.triangles().iter().enumerate().any(|(i,_)|m.material_surface(i).is_some_and(|s|s.kind==BuildingMaterial::Brick)));
+ }
+
+ #[test]fn synthetic_window_pairs_are_stable_night_only_and_not_roof_glass(){
+  let ring=vec![[-12.,0.],[12.,0.],[12.,12.],[-12.,12.]];let roof=[ring[0],ring[1],ring[2],ring[0],ring[2],ring[3]];
+  let opts=BuildingAppearance{roof_shape:RoofShape::Flat,roof_texture:false,roof_material:BuildingMaterial::Glass,wall_material:BuildingMaterial::Brick,surface_texture:false,..Default::default()};
+  let draw=|ring:Vec<[f64;2]>|{let mut m=Mesh::default();append(&mut m,&roof,&[ring],12.,3,20,opts,Hints::default(),None).unwrap();m};
+  let a=draw(ring.clone());let mut reordered=ring;reordered.rotate_left(2);reordered.reverse();let b=draw(reordered);
+  let panes=|m:&Mesh|{let mut out=Vec::new();for i in 0..m.triangles().len(){
+    if let Some(s)=m.material_surface(i){assert_eq!(s.night_emission.radiance(false),[0.;3]);
+      if m.is_roof(i)||s.kind!=BuildingMaterial::Glass{assert_eq!(s.night_emission,material::NightEmission::Off);continue}
+      let p=m.triangles()[i].vertices;let mut points=p.map(|q|q.map(|v|(v*1e4).round()as i64));points.sort();
+      out.push((points,s.night_emission as u8));}}
+    out.sort();out};
+  let aw=panes(&a);let bw=panes(&b);assert!(!aw.is_empty());assert_eq!(aw,bw);
+  let marked=(0..a.triangles().len()).filter(|&i|!a.is_roof(i)&&a.material_surface(i).is_some_and(|s|s.kind==BuildingMaterial::Glass))
+    .map(|i|a.material_surface(i).unwrap().night_emission).collect::<Vec<_>>();
+  assert!(marked.iter().any(|e|*e==material::NightEmission::Off));assert!(marked.iter().any(|e|*e!=material::NightEmission::Off));
+  assert!(marked.chunks_exact(2).all(|p|p[0]==p[1]),"both actual pane triangles share occupancy");
+ }
+ #[test]fn facade_windows_emit_in_real_cpu_and_ray_renders_without_changing_day_or_seams(){
+  use super::super::{oblique_raster as r,oblique_raytrace as ray,oblique_lighting};
+  let ring=vec![[-12.,0.],[12.,0.],[12.,12.],[-12.,12.]];let roof=[ring[0],ring[1],ring[2],ring[0],ring[2],ring[3]];
+  let opts=BuildingAppearance{roof_shape:RoofShape::Flat,roof_texture:false,surface_texture:false,wall_material:BuildingMaterial::Brick,..Default::default()};
+  let make=|emitting:bool|{let mut m=Mesh::default();append(&mut m,&roof,&[ring.clone()],12.,3,20,opts,Hints::default(),None).unwrap();
+    if !emitting{for i in 0..m.triangles().len(){if let Some(mut surface)=m.material_surface(i).copied(){surface.night_emission=material::NightEmission::Off;m.set_material_surface(i,Some(surface));}}}m};
+  let a=make(true);let b=make(false);let mid=1<<19;let rect=r::TileRect::new(20,mid-1,mid-1,2).unwrap();let camera=r::Camera::new(45,90).unwrap();let bg=[120;3];
+  let draw=|m:&Mesh,light|r::render_with_quality(m,rect,camera,bg,light,1).unwrap().rgba;
+  assert_eq!(draw(&a,r::Lighting::Day),draw(&b,r::Lighting::Day));
+  let night=draw(&a,r::Lighting::Night);let dark=draw(&b,r::Lighting::Night);let warm=|p:&[u8]|p[0]>150&&p[0]>p[1]&&p[1]>p[2];
+  let changed=night.chunks_exact(4).zip(dark.chunks_exact(4)).filter(|(p,q)|p!=q).count();
+  assert!(changed>20);assert!(night.chunks_exact(4).filter(|p|warm(p)).count()>20);
+  assert_eq!(dark.chunks_exact(4).filter(|p|warm(p)).count(),0);
+  let mut lit=night.clone();oblique_lighting::apply(&a,rect,camera,r::Lighting::Night,oblique_lighting::LightingOptions{quality:1,..Default::default()},&mut lit).unwrap();
+  assert!(night.chunks_exact(4).zip(lit.chunks_exact(4)).filter(|(p,q)|warm(p)&&p==q).count()>20,"geometry lighting must not multiply away emission");
+  for dy in 0..2u32{for dx in 0..2u32{let tile=r::render_with_quality(&a,r::TileRect::new(20,mid-1+dx,mid-1+dy,1).unwrap(),camera,bg,r::Lighting::Night,1).unwrap().rgba;
+    for y in 0..256usize{let src=((dy as usize*256+y)*512+dx as usize*256)*4;assert_eq!(&tile[y*1024..(y+1)*1024],&night[src..src+1024]);}}}
+  let ray_draw=|m:&Mesh,light|ray::render_pbr(m,rect,camera,bg,light,1,ray::RayOptions::default(),&|_|Some(ray::RayMaterial{kind:4,..Default::default()}),&|_,rgb|rgb).unwrap().rgba;
+  let ray_night=ray_draw(&a,r::Lighting::Night);let ray_dark=ray_draw(&b,r::Lighting::Night);
+  assert!(ray_night.chunks_exact(4).filter(|p|warm(p)).count()>20);assert_eq!(ray_dark.chunks_exact(4).filter(|p|warm(p)).count(),0);
+  assert_eq!(ray_draw(&a,r::Lighting::Day),ray_draw(&b,r::Lighting::Day));
+  eprintln!("synthetic window fixture: CPU changed pixels {changed}; warm CPU {}, ray {}",night.chunks_exact(4).filter(|p|warm(p)).count(),ray_night.chunks_exact(4).filter(|p|warm(p)).count());
  }
 
  #[test]fn explicit_roof_height_and_ridge_orientation_are_geometric(){

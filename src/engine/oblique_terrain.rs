@@ -288,7 +288,7 @@ mod tests{
   let g=TerrainGrid::from_meters([0.,0.],10.,2,2,vec![Some(0.),Some(4.),Some(0.),Some(4.)],0.).unwrap();
   let mut m=Mesh::default();let p=[[1.,1.,3.],[9.,1.,3.],[9.,9.,3.]];
   m.roof_triangle(p,[110;3],2).unwrap();
-  let skin=MaterialSurface{kind:BuildingMaterial::Tiles,uv:[[0.,0.],[1.,0.],[1.,1.]],repeat_m:4.,strength:1.};m.set_material_surface(0,Some(skin));
+  let skin=MaterialSurface{kind:BuildingMaterial::Tiles,uv:[[0.,0.],[1.,0.],[1.,1.]],repeat_m:4.,strength:1.,night_emission:crate::engine::building_material::NightEmission::Off};m.set_material_surface(0,Some(skin));
   assert!(g.ground_building(&mut m,0,[5.,5.]).unwrap());assert_eq!(m.material_surface(0),Some(&skin));assert!(m.is_roof(0));assert!(m.triangles()[0].vertices.iter().all(|v|v[2]>3.));
  }
 

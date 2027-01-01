@@ -48,10 +48,13 @@ pub fn apply_with_water(mesh:&Mesh,rect:TileRect,camera:Camera,light:Lighting,op
  if rgba.len()!=n*n*4{return Err(Error("invalid 3D lighting buffer"))}
  if opt.quality==0&&!mist{return Ok(LightingMetrics{raster_samples:0,shadow_samples:0,shaded_pixels:0})}
  let mut g=vec![Surface{z:0.,depth:f64::NEG_INFINITY,n:[0.,0.,1.],order:0};n*n];let mut work=0;
+ // A separate bit mask keeps ordinary daytime G-buffer memory unchanged.
+ let mut emitters=if light==Lighting::Night{vec![false;n*n]}else{Vec::new()};
  if !mesh.dem_surface(){for y in 0..n{for x in 0..n{let p=f.world(x,y,0.);g[y*n+x].depth=(f.u[0]*p[0]+f.u[1]*p[1])*f.sin;}}}
  for (index,t) in mesh.triangles().iter().enumerate().filter(|(_,t)|!t.shadow){
   let v=t.vertices.map(|p|f.project(p));let norm=normal(t.vertices);
-  raster(v,f.origin,[n,n],&mut work,mesh.foliage_uv(index),|i,w|{let d=w[0]*v[0][2]+w[1]*v[1][2]+w[2]*v[2][2];let z=w[0]*t.vertices[0][2]+w[1]*t.vertices[1][2]+w[2]*t.vertices[2][2];let old=g[i];if d>old.depth+1e-5||((d-old.depth).abs()<1e-5&&t.order>=old.order){g[i]=Surface{z,depth:d,n:norm,order:t.order}}})?;
+  let self_emissive=light==Lighting::Night&&mesh.material_surface(index).is_some_and(|s|s.night_emission!=super::building_material::NightEmission::Off);
+  raster(v,f.origin,[n,n],&mut work,mesh.foliage_uv(index),|i,w|{let d=w[0]*v[0][2]+w[1]*v[1][2]+w[2]*v[2][2];let z=w[0]*t.vertices[0][2]+w[1]*t.vertices[1][2]+w[2]*t.vertices[2][2];let old=g[i];if d>old.depth+1e-5||((d-old.depth).abs()<1e-5&&t.order>=old.order){g[i]=Surface{z,depth:d,n:norm,order:t.order};if let Some(tag)=emitters.get_mut(i){*tag=self_emissive;}}})?;
  }
  // Fixed globally aligned light grid; quality and zoom determine texel size
  // independently of metatile extent or triangle density.
@@ -88,7 +91,7 @@ pub fn apply_with_water(mesh:&Mesh,rect:TileRect,camera:Camera,light:Lighting,op
   vis/count
  };
  if opt.quality>0{for y in 0..n{for x in 0..n{
-  let i=y*n+x;let s=g[i];if !s.depth.is_finite()||rgba[i*4+3]==0{continue}
+  let i=y*n+x;let s=g[i];if !s.depth.is_finite()||rgba[i*4+3]==0||emitters.get(i).copied().unwrap_or(false){continue}
   let p=f.world(x,y,s.z);let mut obsc=0f32;let mut samples=0f32;
   if opt.ao>0{for [dx,dy] in directions.iter().take(if opt.quality==1{4}else{8}){let mut horizon=0f64;for rad in radii{
    let nx=x as i32+dx*rad;let ny=y as i32+dy*rad;if nx<0||ny<0||nx>=n as i32||ny>=n as i32{continue}

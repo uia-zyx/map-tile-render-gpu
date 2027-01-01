@@ -258,8 +258,11 @@ fn shade(v:Out)->vec4<f32>{
         micro=terrain_noise(v.pos,128,footprint)*0.32+terrain_noise(v.pos,32,footprint)*0.15;
         base=muted(base,0.65)*vec3(0.69,0.72,0.74);
         base*=0.98+micro.x*0.13;
-    } else if kind==6u {
-        return vec4(imagery_albedo(base,v,world_dx,world_dy)*mix(vec3(1.0),vec3(0.16,0.23,0.39),night),1.0);
+    } else if kind==6u || kind==7u {
+        let unlit=imagery_albedo(base,v,world_dx,world_dy)*mix(vec3(1.0),vec3(0.16,0.23,0.39),night);
+        // 7 is an internal night-only semantic emitter on saved Unlit paint.
+        if kind==7u {let e=unlit+v.emission_kind.xyz;return vec4(clamp(e/(vec3(1.0)+e*0.22),vec3(0.0),vec3(1.0)),1.0);}
+        return vec4(unlit,1.0);
     }
     let grad=micro.yzw-n*dot(micro.yzw,n);
     n=normalize(n-grad*v.pbr.w);

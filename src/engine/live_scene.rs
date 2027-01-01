@@ -138,7 +138,7 @@ pub fn export_with_reference(mesh:&Mesh,bounds:[f64;4],content_uri:&str,referenc
    if texture_colors.contains(&color)||texture_colors.len()<24{texture_colors.insert(color);image_color=Some(color);roof_imagery_triangles+=1;}
    else{image_color=None;roof_budget_omitted+=1;}
   }
-  let leaf=mesh.foliage_uv(index).is_some();let skin=if leaf||image_color.is_some(){None}else{mesh.material_surface(index).map(profile)};
+  let leaf=mesh.foliage_uv(index).is_some();let skin=if leaf||image_color.is_some(){None}else{mesh.material_surface(index).filter(|s|s.kind!=super::building_material::BuildingMaterial::Auto).map(profile)};
   groups.entry((draped.then_some(t.order.min(128)),image_color,leaf,skin)).or_default().push((index,t));
  }}
  let mut buffer=Vec::new();let mut views=Vec::new();let mut accessors=Vec::new();let mut primitives=Vec::new();let mut materials=Vec::new();let mut images=Vec::new();let mut textures=Vec::new();let mut image_by_color:BTreeMap<[u8;3],usize>=BTreeMap::new();let mut image_bytes=0usize;let mut leaf_texture_index=None;let mut material_textures:BTreeMap<(&str,u8),[usize;3]>=BTreeMap::new();
@@ -299,10 +299,10 @@ pub fn export_with_reference(mesh:&Mesh,bounds:[f64;4],content_uri:&str,referenc
   use super::super::{building_material::{BuildingMaterial,MaterialSurface},oblique_imagery::{ImageryBlend,ImageryGrid,ImageryWindow}};
   let mut m=Mesh::default();let v=[[-10.,0.,1.],[10.,0.,1.],[0.,0.,15.]];let uv=[[0.,0.],[2.,0.],[1.,2.]];
   for kind in [BuildingMaterial::Concrete,BuildingMaterial::Stone]{
-   m.triangle(v,[80,90,100],1,true).unwrap();m.set_material_surface(m.triangles().len()-1,Some(MaterialSurface{kind,uv,repeat_m:4.,strength:1.}));
+   m.triangle(v,[80,90,100],1,true).unwrap();m.set_material_surface(m.triangles().len()-1,Some(MaterialSurface{kind,uv,repeat_m:4.,strength:1.,night_emission:crate::engine::building_material::NightEmission::Off}));
   }
   m.roof_triangle([[-2.,-2.,4.],[2.,-2.,4.],[0.,2.,4.]],[200;3],2).unwrap();
-  m.set_material_surface(2,Some(MaterialSurface{kind:BuildingMaterial::Tiles,uv,repeat_m:4.,strength:1.}));
+  m.set_material_surface(2,Some(MaterialSurface{kind:BuildingMaterial::Tiles,uv,repeat_m:4.,strength:1.,night_emission:crate::engine::building_material::NightEmission::Off}));
   m.set_dem_surface(true);m.set_imagery(ImageryGrid::new(ImageryWindow{bounds:[-5.,-5.,5.,5.],size:2},vec![255;16],100,ImageryBlend::Normal).unwrap());m.set_imagery_roofs(true);
   let exported=export(&m,[-5.,-5.,5.,5.],"model.glb").unwrap();let n=u32::from_le_bytes(exported.glb[12..16].try_into().unwrap())as usize;
   let j:Value=serde_json::from_slice(&exported.glb[20..20+n]).unwrap();

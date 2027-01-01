@@ -64,7 +64,7 @@ fn source_detail_policy(id:&str,scene:&mut SceneStyle){
         scene.source_detail=true;
     }
 }
-pub(super) fn drafts(base:&Shared,source_detail:bool,enable_nature:bool)->Result<Vec<(String,ProjectDraft)>>{
+pub(super) fn drafts(base:&Shared,source_detail:bool,enable_nature:bool,enable_urban:bool)->Result<Vec<(String,ProjectDraft)>>{
     // Match the exact active regional attestation and original configured
     // geometry types. Arbitrary user catalog aliases never enter this seed.
     let generation=|id:&str,table:&str|base.ids.get(id).and_then(|i|base.layers.get(*i)).and_then(|layer|{
@@ -108,7 +108,36 @@ pub(super) fn drafts(base:&Shared,source_detail:bool,enable_nature:bool)->Result
             // are optional in cartographic presets but belong to the stock
             // synthetic optical scene. Do not edit the base map configuration.
             if enable_nature&&scene.source_detail&&id=="natural-areas"{*visible=true;}
+            // The procedural vehicle decoration consumes only existing
+            // detailed roads; no observed traffic or imported point rows.
+            if enable_urban&&scene.source_detail&&matches!(id.as_str(),"major-roads"|"secondary-roads"|"minor-roads"){
+                if let Some(road)=&mut scene.road_appearance{road.illustrative_vehicles_per_km=Some(5.);}
+            }
             style.scene3d=Some(scene);
+        }
+        if enable_urban&&generation("detail-points","planet_osm_point").as_deref()==Some(g.as_str()){
+            // A new 3D-only view of the existing configured point alias;
+            // inherited source authorization still applies and the typed
+            // category predicate never queries other point features.
+            if let Some(mut lamp)=draft.nodes.iter().find(|node|matches!(node,ProjectNode::Layer{id,..} if id=="detail-points")).cloned(){
+                if let ProjectNode::Layer{id,title,style,style_ref,filter,visible,opacity,min_zoom,max_zoom,..}=&mut lamp{
+                    *id="scene-mapped-streetlights".into();
+                    *title="Уличные фонари OSM · условные модели (не наблюдение работы)".into();
+                    *style_ref=None;
+                    *filter=Some(map_tile_render_gpu::catalog::FilterExpr::Eq{column:"category".into(),value:json!("street_lamp")});
+                    *visible=true;*opacity=1.;
+                    // When operator allows editable dynamic source ranges,
+                    // use z17; otherwise respect the configured alias gate.
+                    if std::env::var("MAP_PROJECT_EDITABLE_SOURCE_ZOOM").as_deref()==Ok("1"){*min_zoom=17;}
+                    let asset_min=(*min_zoom).max(17);
+                    if asset_min<=*max_zoom{
+                        use map_tile_render_gpu::engine::scene_assets::{Asset,AssetPlacement,Placement};
+                        *style=map_tile_render_gpu::geometry::Style{fill:[0.;4],stroke:[0.;4],point:[0.;4],width:0.,radius:0.,generalize:false,
+                            scene3d:Some(SceneStyle{role:Role::Auto,assets:Some(AssetPlacement{asset:Asset::Streetlight,placement:Placement::Points,spacing_m:12.,height_m:6.,seed:4,min_zoom:asset_min,detail_zoom:asset_min}),..Default::default()}),..Default::default()};
+                        draft.nodes.push(lamp);
+                    }
+                }
+            }
         }
         draft.validate()?;
         out.push((id.to_owned(),draft));

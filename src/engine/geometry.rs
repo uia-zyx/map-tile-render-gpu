@@ -1475,6 +1475,13 @@ impl Scene {
         anyhow::ensure!(options.source_detail||visible.len()<=20_000,"3D source part budget; zoom in");
         visible.sort_unstable_by_key(|i|i.order);
         let mut terrain_work=0u64;let mut asset_budget=PlacementBudget::default();let mut canopy_work=0usize;
+        let mut vehicles=super::oblique_road::VehicleSampler::default();
+        let vehicle_decoration=options.road_appearance.as_ref().and_then(|r|r.illustrative_vehicles_per_km).filter(|n|*n>0.&&tile.z>=super::oblique_road::VEHICLE_MIN_ZOOM&&terrain.is_none_or(|d|d.allows_grounding()));
+        let vehicle_bounds=if vehicle_decoration.is_some(){
+            let model=super::scene_assets::AssetPlacement{asset:super::scene_assets::Asset::Van,height_m:2.2,..Default::default()};
+            let extra=terrain.and_then(|dem|dem.height_bounds([a,b,c,d])).map_or(0.,|h|h[0].abs().max(h[1].abs())*2./m);
+            Some(tile.padded_bounds((asset_pad(&model,tile.z,b.abs().max(d.abs()))+extra).min(pad)))
+        }else{None};
         let ground=|p:[f64;2]|terrain.and_then(|dem|dem.sample_ground(p[0],p[1]));
         let ground_sampler=terrain.map(|_|&ground as &dyn Fn([f64;2])->Option<f64>);
         use super::oblique_terrain::Contribution;
@@ -1487,6 +1494,7 @@ impl Scene {
         };
         for item in visible {
             let start=mesh.triangles().len();let mut relief_clearance_m=None;
+            let mut road_vehicles=Vec::new();
             let paint=style.resolved_for_properties(&item.properties,tile.z);
             let is_building=options.role==Role::Building||(options.role==Role::Auto&&(item.building||building_hint));
             // An explicit strict DSM already represents elevated surfaces.
@@ -1600,6 +1608,11 @@ impl Scene {
                             match resolved.source{WidthSource::Authored=>stats.road_width_authored+=1,WidthSource::Tagged=>stats.road_width_tagged+=1,WidthSource::Lanes=>stats.road_width_lanes+=1,WidthSource::Estimated=>stats.road_width_estimated+=1}
                             let north=(item.bounds.lower()[1]+item.bounds.upper()[1])*0.5;
                             stats.road_marking_segments+=oblique_road::append(mesh,points,resolved,road,north,tile.z,color,order,Some([a,b,c,d]))?;
+                            if let Some((density,bounds))=vehicle_decoration.zip(vehicle_bounds){
+                                if oblique_road::illustrative_vehicle_eligible(hints.class,hints.tunnel,text("bridge"),text("access"),text("motor_vehicle")){
+                                    road_vehicles=vehicles.samples(points,resolved,density,tile.z,bounds,oneway);
+                                }
+                            }
                             physical=true;
                         }
                     }
@@ -1630,6 +1643,20 @@ impl Scene {
             if let Some(depth)=relief_clearance_m{mesh.mark_known_roof_faces(start,depth);}
             // Instance geometry is rigidly placed at its own DEM pivot AFTER
             // draping the source, so crowns/vehicles are never flattened twice.
+            for car in road_vehicles{
+                use super::scene_assets::{Asset,AssetPlacement};
+                let asset=if car.van{Asset::Van}else{Asset::Sedan};
+                let opts=AssetPlacement{asset,placement:Placement::Points,spacing_m:12.,height_m:if car.van{2.2}else{1.55},seed:1,min_zoom:super::oblique_road::VEHICLE_MIN_ZOOM,detail_zoom:20};
+                if let Some(dem)=terrain.filter(|d|d.has_visibility()){
+                    let Some(elevation)=ground(car.xy)else{continue};
+                    if asset_contribution(dem,&opts,car.xy,elevation)==Contribution::Outside{stats.visibility_culled_assets+=1;continue}
+                }
+                // Synthetic decoration uses a separate neutral material key:
+                // the car's painted model is not a textured asphalt face.
+                if asset_budget.point_grounded_heading(&opts,car.xy,tile.z,super::oblique_road::vehicle_order(order),None,mesh,ground_sampler,Some(car.heading_deg))?{
+                    stats.asset_instances+=1;stats.illustrative_vehicles+=1;
+                }
+            }
             if let Some(assets)=options.assets.as_ref().filter(|_|terrain.is_none_or(|d|d.allows_grounding())) {
                 match &item.shape {
                     Shape::Polygon{rings,..} if !is_building&&assets.placement==Placement::Scatter=>{
@@ -1651,11 +1678,16 @@ impl Scene {
                             let [a,b,c,d]=tile.padded_bounds((asset_pad(assets,tile.z,p[1])+extra).min(pad));
                             if p[0]<a||p[0]>c||p[1]<b||p[1]>d{continue}
                         }
-                        if asset_budget.point_grounded_heading(assets,*p,tile.z,order,options.color,mesh,ground_sampler,heading)?{stats.asset_instances+=1;}
+                        if asset_budget.point_grounded_heading(assets,*p,tile.z,order,options.color,mesh,ground_sampler,heading)?{
+                            stats.asset_instances+=1;
+                            if assets.asset==super::scene_assets::Asset::Streetlight{stats.streetlight_models+=1;}
+                        }
                     },_=>{}
                 }
             }
-        }Ok(())
+        }
+        if vehicles.limited{stats.illustrative_vehicle_limited_layers+=1;}
+        Ok(())
     }
     /// Bounded visible geometry for MVT. Source attributes and ids are never
     /// serialized to the client or to the GDAL staging file. Scene parts are

@@ -329,34 +329,68 @@ fn natural_foliage_scaled(id:&str,p:[f64;2],elevation:f64,h:f64,hash:u64,detail:
  }
  Ok(())
 }
-/// Alpha-tested cards within an irregular solid inner canopy. Horizontal
-/// and differently inclined planes stay visible from nadir and oblique views;
-/// atlas region, orientation, offset and tint depend only on placement seed.
-/// No additional world-space instances; triangles replace outer shell detail.
-fn cutout_foliage(id:&str,p:[f64;2],elevation:f64,h:f64,hash:u64,detail:u8,order:u32,tint:Option<[u8;3]>,mesh:&mut Mesh)->anyhow::Result<()>{
- // Preserve a substantial polygon crown beneath the actual alpha texture
- // rather than replacing crown volume with a sparse crossed billboard.
- natural_foliage_scaled(id,p,elevation,h,hash,detail.saturating_sub(1),order,tint,mesh,0.88)?;
- leaf_cards(id,p,elevation,h,hash,detail,if detail>=2{5}else{4},order,tint,mesh)
+/// Close broadleaf foliage is a volume of actual photographed alpha-cutout
+/// planes, not an opaque faceted crown. Intermediate LOD uses a small solid
+/// core to retain subpixel coverage; at resolved detail only the woody trunk
+/// is opaque. The card order is fixed (nested LOD), so adding detail never
+/// rotates or repositions an existing leaf cluster.
+fn photo_crown_card_count(projected_height:f64,dense:bool)->u8{
+ if projected_height<10.{8}
+ else if dense {if projected_height<18.{8}else if projected_height<30.{9}else{10}}
+ else if projected_height<18.{10}else if projected_height<30.{12}else{14}
 }
-fn leaf_cards(id:&str,p:[f64;2],elevation:f64,h:f64,hash:u64,detail:u8,cards:u8,order:u32,tint:Option<[u8;3]>,mesh:&mut Mesh)->anyhow::Result<()>{
+fn cutout_foliage(id:&str,p:[f64;2],elevation:f64,h:f64,hash:u64,projected_height:f64,dense:bool,order:u32,tint:Option<[u8;3]>,mesh:&mut Mesh)->anyhow::Result<()>{
+ let cards=photo_crown_card_count(projected_height,dense);
+ if projected_height<10.{
+  // At six to ten pixels, alpha silhouettes have few independent samples.
+  // A narrow inner volume protects coverage without filling the whole crown.
+  natural_foliage_scaled(id,p,elevation,h,hash,0,order,tint,mesh,0.48)?;
+ }else if id!="bush"{
+  // No opaque crown at close range. The tiny tapered stem, rooted to the
+  // measured terrain pivot, is the only non-alpha vegetation geometry.
+  let rand=|key:u64|unit(mix(hash^key));let phase=rand(0x8be4)*std::f64::consts::TAU;
+  let trunk=h*(0.027+0.013*rand(0x812d));let lean=[h*(rand(0x7183)-0.5)*0.16,h*(rand(0x1af4)-0.5)*0.16];
+  let z=elevation+h*0.42;let color=[88,68,46];
+  for i in 0..4{let a=phase+std::f64::consts::TAU*i as f64/4.;let b=phase+std::f64::consts::TAU*(i+1)as f64/4.;
+   let aa=[p[0]+trunk*a.cos(),p[1]+trunk*a.sin(),elevation];let bb=[p[0]+trunk*b.cos(),p[1]+trunk*b.sin(),elevation];
+   let cc=[p[0]+lean[0]*0.42+trunk*0.55*b.cos(),p[1]+lean[1]*0.42+trunk*0.55*b.sin(),z];
+   let dd=[p[0]+lean[0]*0.42+trunk*0.55*a.cos(),p[1]+lean[1]*0.42+trunk*0.55*a.sin(),z];
+   mesh.quad(aa,bb,cc,dd,color,order,true)?;
+  }
+ }
+ rounded_leaf_cards(id,p,elevation,h,hash,cards,order,tint,mesh)
+}
+// Vertical levels and tilts approximate a rounded crown, with broad central
+// layers and smaller top/bottom lobes. Several near-horizontal layers give
+// a natural overhead canopy; inclined layers prevent crossed-card gaps in
+// oblique cameras. All geometry is tied to the same tree height and seed.
+const CROWN_PLANES:[(f64,f64,f64);14]=[
+ (0.62,1.00,0.10),(0.76,0.91,0.18),(0.48,0.90,0.16),(0.91,0.51,0.29),
+ (0.56,0.95,0.64),(0.67,0.97,0.91),(0.70,0.93,0.78),(0.41,0.70,0.39),
+ (0.81,0.80,0.22),(0.58,0.98,0.48),(0.71,0.91,0.54),(0.53,0.90,0.43),
+ (0.66,0.95,0.32),(0.83,0.71,0.45),
+];
+fn rounded_leaf_cards(id:&str,p:[f64;2],elevation:f64,h:f64,hash:u64,cards:u8,order:u32,tint:Option<[u8;3]>,mesh:&mut Mesh)->anyhow::Result<()>{
  let rand=|key:u64|unit(mix(hash^key));
  let radius=if id=="bush"{0.80}else if id=="broadleaf"{0.46}else{0.43};
  let phase=rand(0x10ac)*std::f64::consts::TAU;
  let light=(215.+40.*rand(0x5ba9)).round()as u8;
- // Source leaves are olive. A restrained green-biased vertex tint
- // preserves photographic variation without turning crowns ochre.
  let neutral=[(f64::from(light)*0.90).round()as u8,light,(f64::from(light)*0.92).round()as u8];
  let color=tint.map_or(neutral,|t|std::array::from_fn(|i|((u16::from(neutral[i])*3+u16::from(t[i]))/4)as u8));
- for i in 0..cards{
-  let k=i as u64;let angle=phase+std::f64::consts::TAU*i as f64/cards as f64+0.20*(rand(0xa100+k)-0.5);
-  let (s,c)=angle.sin_cos();let pitch=if i==0{0.10}else{0.42+0.50*rand(0x20ab+k)};let (sp,cp)=pitch.sin_cos();
-  let half_w=h*radius*(1.10+0.24*rand(0x51aa+k));let z=if i==0{0.84}else{0.55+0.13*rand(0x41ab+k)};
-  let half_l=(half_w*(0.82+0.18*rand(0x61aa+k))).min(h*(1.-z)/sp.max(0.05)).min(h*(z-0.21).max(0.02)/sp.max(0.05));
-  let center=[p[0]+h*0.10*(rand(0x81ab+k)-0.5),p[1]+h*0.10*(rand(0x91ab+k)-0.5),elevation+h*z];
+ for (i,(level,lobe,pitch)) in CROWN_PLANES.iter().copied().take(usize::from(cards)).enumerate(){
+  let k=i as u64;
+  // Constant golden-angle increment, not a division by current LOD count.
+  let angle=phase+2.399963229728653*i as f64+0.14*(rand(0xa100+k)-0.5);
+  let (s,c)=angle.sin_cos();let pitch=pitch+0.08*(rand(0x20ab+k)-0.5);let (sp,cp)=pitch.sin_cos();
+  let z=level+0.025*(rand(0x41ab+k)-0.5);
+  let half_w=h*radius*lobe*(1.08+0.19*rand(0x51aa+k));
+  let half_l=(half_w*(0.86+0.14*rand(0x61aa+k))).min(h*(1.-z)/sp.abs().max(0.05)).min(h*(z-0.18).max(0.02)/sp.abs().max(0.05));
+  let center=[p[0]+h*0.09*(rand(0x81ab+k)-0.5),p[1]+h*0.09*(rand(0x91ab+k)-0.5),elevation+h*z];
   let u=[c*half_w,s*half_w,0.];let v=[-s*cp*half_l,c*cp*half_l,sp*half_l];
   let corners=[[-1.,-1.],[1.,-1.],[1.,1.],[-1.,1.]].map(|sgn|std::array::from_fn(|j|center[j]+sgn[0]*u[j]+sgn[1]*v[j]));
-  let variant=if i==0{3}else if detail>=2{(mix(hash^k)%4)as u32}else{((mix(hash^k)%3)+1)as u32};
+  // The three denser CC0 atlas patches preserve a layered crown silhouette;
+  // the sparsest 18%-coverage patch remains in the unchanged CC0 atlas.
+  let variant=if i==0||i==3{3}else{((mix(hash^k)%3)+1)as u32};
   let x=(variant%2)as f32*0.5;let y=(variant/2)as f32*0.5;
   let gutter=0.5/512.;let uv=[[x+gutter,y+0.5-gutter],[x+0.5-gutter,y+0.5-gutter],[x+0.5-gutter,y+gutter],[x+gutter,y+gutter]];
   mesh.add_foliage(Triangle{vertices:[corners[0],corners[1],corners[2]],color,order,lit:true,shadow:false},[uv[0],uv[1],uv[2]])?;
@@ -382,19 +416,26 @@ fn emit(opts:&AssetPlacement,p:[f64;2],z:u8,order:u32,hash:u64,tint:Option<[u8;3
   let detail=if !full{0}else if scatter&&z==opts.detail_zoom{1}else{2};
   // Actual broadleaf photo cards only once large enough to resolve at the
   // selected zoom. Pine remains its solid needle-shaped LOD, not broadleaf.
-  let resolved_leaf=z>=18&&z>=opts.detail_zoom&&h/r::metres_per_pixel(z)>=6.&&matches!(model.id.as_str(),"oak"|"broadleaf"|"bush");
-  if resolved_leaf&&detail>=1{
-   cutout_foliage(&model.id,p,elevation,h,hash,detail,order,tint,mesh)?;
-  }else if resolved_leaf&&scatter&&opts.asset.tree(){
-   // Tight forest spacing deliberately keeps the complete solid polygon
-   // crown. Add only two real upper cards (4 triangles); no extra instance
-   // or growth in core geometry/shadow bounds. At lower zoom or before the
-   // configured detail threshold, this still falls back to pure solid LOD.
-   natural_foliage(&model.id,p,elevation,h,hash,0,order,tint,mesh)?;
-   leaf_cards(&model.id,p,elevation,h,hash,1,2,order,tint,mesh)?;
+  let projected_height=h/r::metres_per_pixel(z);
+  let resolved_leaf=z>=18&&z>=opts.detail_zoom&&projected_height>=6.&&matches!(model.id.as_str(),"oak"|"broadleaf"|"bush");
+  if resolved_leaf{
+   // Even dense forest uses alpha cards as soon as the crown resolves.
+   // Tight spacing selects fewer cards, not an opaque polygonal exterior.
+   let dense=scatter&&opts.asset.tree()&&effective_spacing(opts,z)<8.;
+   cutout_foliage(&model.id,p,elevation,h,hash,projected_height,dense,order,tint,mesh)?;
   }else{natural_foliage(&model.id,p,elevation,h,hash,detail,order,tint,mesh)?;}
- }else if full{
-  for f in &model.faces{let v=[coord(model.vertices[f[0] as usize]),coord(model.vertices[f[1] as usize]),coord(model.vertices[f[2] as usize])];mesh.triangle(v,col(model.colors[f[3] as usize]),order,true)?;}
+ }else if full||opts.asset==Asset::Streetlight{
+  for f in &model.faces{
+   let v=[coord(model.vertices[f[0] as usize]),coord(model.vertices[f[1] as usize]),coord(model.vertices[f[2] as usize])];
+   mesh.triangle(v,col(model.colors[f[3] as usize]),order,true)?;
+   // In the pinned Kenney streetlight model, palette slot 9 is the
+   // lamp-head face only. This is illustrative emission, not measured
+   // operating status. Never mark the pole or a nearby arbitrary color.
+   if opts.asset==Asset::Streetlight&&f[3]==9{
+    use super::building_material::{MaterialSurface,NightEmission};
+    mesh.set_material_surface(mesh.triangles().len()-1,Some(MaterialSurface::emitter(NightEmission::StreetLamp)));
+   }
+  }
  }else{
   // Simplified oriented bounding box; actual imported mesh replaces it at
   // configured detail zoom. Calculate bounds from model, not invented sizes.
@@ -463,20 +504,21 @@ mod tests{
   let sample=|_|Some(42.);
   budget.point_grounded(&opts,[3.,5.],18,1,None,&mut near,Some(&sample)).unwrap();
   budget.point_grounded(&opts,[3.,5.],17,1,None,&mut far,Some(&sample)).unwrap();
-  assert_eq!(near.triangles().iter().enumerate().filter(|(i,_)|near.foliage_uv(*i).is_some()).count(),10);
-  assert_eq!(near.triangles().len(),50);assert!(near.triangles().len()<70);
+  let leaves=(0..near.triangles().len()).filter(|&i|near.foliage_uv(i).is_some()).count();
+  assert!((20..=24).contains(&leaves));assert_eq!(near.triangles().len(),leaves+8);
+  assert!(near.triangles().iter().enumerate().filter(|(i,_)|near.foliage_uv(*i).is_none()).all(|(_,t)|t.vertices.iter().all(|v|v[2]<=42.+opts.height_m*1.23*0.42)));
   assert!((0..far.triangles().len()).all(|i|far.foliage_uv(i).is_none()));
   assert!(near.triangles().iter().any(|t|t.vertices.iter().any(|p|p[2]==42.)));
   let max=near.triangles().iter().flat_map(|t|t.vertices).map(|p|p[2]).fold(f64::NEG_INFINITY,f64::max);
   assert!(max<=42.+opts.height_m*1.23);
  }
- #[test]fn dense_scatter_keeps_complete_polygon_and_two_cards_only_at_detail_zoom(){
+ #[test]fn dense_scatter_uses_rounded_alpha_crown_at_detail_zoom(){
   let opts=AssetPlacement{asset:Asset::Oak,placement:Placement::Scatter,spacing_m:5.,height_m:8.,seed:15,min_zoom:15,detail_zoom:18};
   let bounds=[0.,0.,30.,30.];let rings=vec![vec![[0.,0.],[30.,0.],[30.,30.],[0.,30.]]];let sample=|_|Some(42.);
   let mut near=Mesh::default();let mut b=PlacementBudget::default();
   let n=b.scatter_grounded(&opts,&rings,bounds,bounds,18,1,None,&mut near,Some(&sample)).unwrap();assert!(n>0);
-  assert_eq!(near.triangles().len(),26*n);
-  assert_eq!((0..near.triangles().len()).filter(|&i|near.foliage_uv(i).is_some()).count(),4*n);
+  assert_eq!(near.triangles().len(),24*n);
+  assert_eq!((0..near.triangles().len()).filter(|&i|near.foliage_uv(i).is_some()).count(),16*n);
   assert_eq!(near.triangles().iter().filter(|t|t.vertices.iter().any(|v|v[2]==42.)).count(),8*n);
   let far_bounds=[0.,0.,100.,100.];let far_rings=vec![vec![[0.,0.],[100.,0.],[100.,100.],[0.,100.]]];
   for z in [15,16,17]{let mut far=Mesh::default();let mut b=PlacementBudget::default();let count=b.scatter_grounded(&opts,&far_rings,far_bounds,far_bounds,z,1,None,&mut far,Some(&sample)).unwrap();
@@ -486,6 +528,63 @@ mod tests{
   let mut delayed=Mesh::default();let mut b=PlacementBudget::default();let opts=AssetPlacement{detail_zoom:20,..opts};
   b.scatter_grounded(&opts,&rings,bounds,bounds,18,1,None,&mut delayed,Some(&sample)).unwrap();
   assert!((0..delayed.triangles().len()).all(|i|delayed.foliage_uv(i).is_none()));
+ }
+ #[test]fn rounded_card_lods_are_nested_terrain_grounded_and_trunk_only(){
+  let p=[11.,27.];let h=9.;let ground=42.;let hash=37;
+  let mut low=Mesh::default();let mut high=Mesh::default();
+  rounded_leaf_cards("oak",p,ground,h,hash,8,2,None,&mut low).unwrap();
+  rounded_leaf_cards("oak",p,ground,h,hash,14,2,None,&mut high).unwrap();
+  assert_eq!(low.triangles().len(),16);assert_eq!(high.triangles().len(),28);
+  for i in 0..16{assert_eq!(low.triangles()[i].vertices,high.triangles()[i].vertices);assert_eq!(low.foliage_uv(i),high.foliage_uv(i));}
+  for id in ["oak","broadleaf","bush"]{
+   let mut mesh=Mesh::default();cutout_foliage(id,p,ground,h,hash,35.,false,2,None,&mut mesh).unwrap();
+   let opaque=mesh.triangles().iter().enumerate().filter(|(i,_)|mesh.foliage_uv(*i).is_none()).collect::<Vec<_>>();
+   assert_eq!(opaque.len(),if id=="bush"{0}else{8});
+   assert!(opaque.iter().all(|(_,t)|t.vertices.iter().all(|v|v[2]<=ground+0.42*h+1e-10)));
+   assert!(mesh.triangles().iter().all(|t|t.vertices.iter().all(|v|v[2]>=ground-1e-10&&v[2]<=ground+h+1e-10)));
+   assert!((0..mesh.triangles().len()).any(|i|mesh.foliage_uv(i).is_some()));
+  }
+ }
+ #[test]fn rounded_alpha_crown_retains_actual_raster_silhouette_from_nadir_and_oblique(){
+  // Render the real CC0 atlas with the native CPU sampler. No mock alpha,
+  // no fake per-tree inventory. The same sidecar is consumed by WGPU/GLB.
+  let z=20;let rect=r::TileRect::new(z,1<<19,(1<<19)-1,1).unwrap();
+  let extent=r::metres_per_pixel(z)*256.;let p=[extent/2.,extent/2.];let h=8.;
+  let coverage=|mesh:&Mesh,camera:r::Camera|r::render(mesh,rect,camera,[0;3]).unwrap().rgba.chunks_exact(4).filter(|v|v[..3].iter().any(|&x|x!=0)).count();
+  for hash in [11,37,98]{
+   let mut solid=Mesh::default();natural_foliage("oak",p,0.,h,hash,0,1,None,&mut solid).unwrap();
+   let mut card=Mesh::default();cutout_foliage("oak",p,0.,h,hash,h/r::metres_per_pixel(z),true,1,None,&mut card).unwrap();
+   for tilt in [0,45,60]{let camera=r::Camera::new(tilt,135).unwrap();let a=coverage(&solid,camera);let b=coverage(&card,camera);
+    eprintln!("rounded canopy: seed={hash} tilt={tilt}, solid pixels={a}, alpha pixels={b}, ratio={:.3}",b as f64/a as f64);
+    assert!(a>0&&b as f64>=0.60*a as f64&&b as f64<=1.65*a as f64,"rounded canopy loses or over-expands the physical crown: seed={hash} tilt={tilt} {a}/{b}");
+    // Opt-in reproduction artifact: actual renderer pixels, never a mockup.
+    if hash==37 {if let Some(dir)=std::env::var_os("RUSTMAP_FOLIAGE_PROOF_DIR"){
+      let dir=std::path::PathBuf::from(dir);std::fs::create_dir_all(&dir).unwrap();
+      for (label,mesh) in [("opaque-reference",&solid),("rounded-alpha",&card)]{
+       let result=r::render(mesh,rect,camera,[155,168,132]).unwrap();
+       image::save_buffer(dir.join(format!("z20-tilt{tilt}-{label}.png")),&result.rgba,result.size as u32,result.size as u32,image::ColorType::Rgba8).unwrap();
+      }
+    }}
+   }
+  }
+ }
+ #[test]fn rounded_forest_cards_export_live_alpha_texture_and_keep_placements(){
+  let opts=AssetPlacement{asset:Asset::Oak,placement:Placement::Scatter,spacing_m:5.,height_m:8.,seed:15,min_zoom:15,detail_zoom:18};
+  let bounds=[0.,0.,30.,30.];let rings=vec![vec![[0.,0.],[30.,0.],[30.,30.],[0.,30.]],vec![[10.,10.],[20.,10.],[20.,20.],[10.,20.]]];
+  let mut textured=Mesh::default();let mut b=PlacementBudget::default();
+  let n=b.scatter_grounded(&opts,&rings,bounds,bounds,18,1,None,&mut textured,Some(&|_|Some(0.))).unwrap();
+  let mut old=Mesh::default();let mut old_budget=PlacementBudget::default();let far=AssetPlacement{detail_zoom:22,..opts};
+  let count=old_budget.scatter_grounded(&far,&rings,bounds,bounds,18,1,None,&mut old,Some(&|_|Some(0.))).unwrap();
+  assert!(n>0);assert_eq!(n,count);assert_eq!(b.seen,old_budget.seen);
+  assert_eq!(textured.triangles().len(),24*n);assert_eq!(old.triangles().len(),22*n);
+  // Export the actual emitted scene, not a manually constructed mock card.
+  let glb=super::super::live_scene::export(&textured,bounds,"model.glb").unwrap().glb;
+  let size=u32::from_le_bytes(glb[12..16].try_into().unwrap())as usize;
+  let j:serde_json::Value=serde_json::from_slice(&glb[20..20+size]).unwrap();
+  let materials=j["materials"].as_array().unwrap();
+  let leaf=materials.iter().find(|m|m["alphaMode"]=="MASK").unwrap();
+  assert_eq!(leaf["doubleSided"],true);assert_eq!(leaf["alphaCutoff"].as_f64().unwrap() as f32,LEAF_ALPHA_CUTOFF);
+  assert_eq!(j["images"].as_array().unwrap().len(),1);assert!(j["meshes"][0]["primitives"].as_array().unwrap().iter().any(|v|!v["attributes"]["TEXCOORD_0"].is_null()));
  }
  #[test]fn natural_crown_closed_varied_and_lower_triangle_cost(){
   use std::collections::{BTreeMap,BTreeSet};
