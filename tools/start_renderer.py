@@ -59,6 +59,7 @@ class Docker:
         self.file = file.resolve()
         self.project_dir = self.file.parent.parent if self.file.parent.name == "import" and self.file.parent.parent.name == "examples" else self.file.parent
         self.release_env: dict[str, str] = {}
+        self.source_env: dict[str, str] = {}
         self.prefix = ["docker", "compose"]
         if self.project_dir != self.file.parent:
             self.prefix += ["--project-directory", str(self.project_dir)]
@@ -94,7 +95,7 @@ class Docker:
     def _run(self, argv: list[str], env: dict[str, str] | None = None,
              capture: bool = True, timeout: int | None = None) -> subprocess.CompletedProcess:
         try:
-            return subprocess.run(argv, cwd=self.file.parent, env={**self.host_ids, **os.environ, **self.release_env, **(env or {})},
+            return subprocess.run(argv, cwd=self.file.parent, env={**self.host_ids, **os.environ, **self.release_env, **self.source_env, **(env or {})},
                                   text=True, encoding="utf-8", errors="replace",
                                   capture_output=capture, timeout=timeout, check=False)
         except FileNotFoundError as e:
@@ -670,6 +671,41 @@ def restore(docker: Docker, prior: set[str], selected: Candidate, new_may_exist:
         print("Восстановление renderer не подтверждено; проверьте docker compose ps.", file=sys.stderr)
 
 
+def manual_legacy_source(config: dict, example_dir: Path) -> dict[str, str]:
+    """Translate a legacy manual host PBF to the unified Compose bind mount.
+
+    Only explicit --import-only calls use this. A legacy OSM_PBF on normal
+    startup must never be promoted to MAP_PBF_FILE: that would opt into
+    selecting a region and could unexpectedly switch an existing map.
+    """
+    env = config.get("services", {}).get("importer", {}).get("environment", {})
+    if isinstance(env, list):
+        env = dict(v.split("=", 1) for v in env if isinstance(v, str) and "=" in v)
+    legacy = str(env.get("RMS_LEGACY_OSM_PBF") or "").strip()
+    if not legacy or env.get("MAP_PBF_FILE") or env.get("RMS_PBF_CUSTOM_DIR"):
+        return {}  # preserve explicit new config and bootstrap conflict checks
+    normalized = legacy.replace("\\", "/")
+    if any(normalized.startswith(prefix) and "/" not in normalized[len(prefix):]
+           for prefix in ("./store/vector/", "store/vector/")):
+        return {}  # default directory compatibility stays with bootstrap
+    if normalized.endswith("/") or "\x00" in legacy or "\n" in legacy or "\r" in legacy:
+        raise LaunchError("Некорректный путь OSM_PBF.")
+    # Path semantics are those of the launcher's host OS. Relative paths
+    # retain the former examples Compose project-directory convention.
+    # Do not dereference or open the input file: the actor-visible container
+    # validates the source and rejects symlinks before explicit import.
+    if os.name != "nt" and ("\\" in legacy or re.match(r"^[A-Za-z]:", legacy)):
+        raise LaunchError("Укажите путь OSM_PBF в формате текущей ОС либо MAP_PBF_DIRECTORY/MAP_PBF_FILE.")
+    path = Path(legacy)
+    if path.drive and not path.is_absolute():
+        raise LaunchError("Укажите абсолютный путь OSM_PBF с диском.")
+    name = path.name
+    if not name.endswith(".osm.pbf") or len(name) > 240 or "/" in name or "\\" in name:
+        raise LaunchError("OSM_PBF должен указывать на файл *.osm.pbf.")
+    parent = os.path.abspath(example_dir / path.parent)
+    return {"MAP_PBF_DIRECTORY": parent, "MAP_PBF_FILE": name, "OSM_PBF": ""}
+
+
 def regional_limits(config: dict) -> tuple[bool,int]:
     env=config.get("services",{}).get("importer",{}).get("environment",{})
     if isinstance(env,list):env=dict(v.split("=",1) for v in env if isinstance(v,str) and "=" in v)
@@ -841,6 +877,15 @@ def main(argv: list[str] | None = None) -> int:
             if config.returncode:
                 raise LaunchError("Compose config импортёра не прошёл проверку.")
             resolved_import=json.loads(config.stdout)
+            legacy_source=manual_legacy_source(resolved_import,file.parent)
+            if legacy_source:
+                importer.source_env.update(legacy_source)
+                # Revalidate the exact mapped Compose configuration before
+                # any DB startup, image build, or import action.
+                mapped=importer.compose(["config","--format","json"],timeout=30)
+                if mapped.returncode:
+                    raise LaunchError("Compose config для OSM_PBF не прошёл проверку.")
+                resolved_import=json.loads(mapped.stdout)
             large_import, import_seconds = regional_limits(resolved_import)
             if args.release:
                 # Refuse before a potentially large pull when a renderer is

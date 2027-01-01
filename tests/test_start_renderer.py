@@ -334,6 +334,49 @@ class LauncherTests(unittest.TestCase):
         self.assertEqual(run[-2:],("importer","manual"))
         self.assertFalse(any("up" in c[0] and "renderer" in c[0] for c in docker.calls))
 
+    def test_manual_legacy_source_absolute_relative_and_explicit(self):
+        def config(value, **extra):
+            return {"services":{"importer":{"environment":{"RMS_LEGACY_OSM_PBF":value,**extra}}}}
+        with TemporaryDirectory() as td:
+            root=Path(td); example=root/"examples"
+            file=root/"regional data"/"test.osm.pbf"
+            # Does not open or require a host file: daemon may be remote.
+            self.assertEqual(start.manual_legacy_source(config(str(file)),example),
+                {"MAP_PBF_DIRECTORY":str(file.parent),"MAP_PBF_FILE":file.name,"OSM_PBF":""})
+            self.assertEqual(start.manual_legacy_source(config("../regional data/test.osm.pbf"),example),
+                {"MAP_PBF_DIRECTORY":str(file.parent),"MAP_PBF_FILE":file.name,"OSM_PBF":""})
+            self.assertEqual(start.manual_legacy_source(config("./store/vector/region.osm.pbf"),example),{})
+            self.assertEqual(start.manual_legacy_source(config(str(file),MAP_PBF_FILE="other.osm.pbf"),example),{})
+            self.assertEqual(start.manual_legacy_source(config(str(file),RMS_PBF_CUSTOM_DIR=td),example),{})
+            self.assertEqual(start.manual_legacy_source(config(""),example),{})
+            for invalid in ("bad.zip","source.osm.pbf/","evil\nname.osm.pbf"):
+                with self.assertRaises(start.LaunchError):
+                    start.manual_legacy_source(config(invalid),example)
+
+    def test_manual_import_remaps_legacy_source_before_db_and_preserves_preflight(self):
+        docker=FakeDocker(active=["db"]);docker.source_env={}
+        with TemporaryDirectory() as td:
+            file=Path(td)/"test.osm.pbf"
+            initial={"services":{"importer":{"environment":{
+                "RMS_LEGACY_OSM_PBF":str(file),"OSM_MAX_PBF_GIB":"4","OSM_NODE_STORE":"flat"}}}}
+            mapped={"services":{"importer":{"environment":{
+                "MAP_PBF_FILE":file.name,"RMS_PBF_CUSTOM_DIR":td,"OSM_MAX_PBF_GIB":"4","OSM_NODE_STORE":"flat"}}}}
+            old=docker.compose; observed=[]
+            def compose(args,*a,**kw):
+                observed.append((tuple(args),dict(docker.source_env)))
+                if args[0]=="config":return result(stdout=json.dumps(mapped if docker.source_env else initial))
+                if args[0]=="exec":return result(stdout="Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/test 4194304 1 3145728 1% /var/lib/postgresql/data\n")
+                return old(args,*a,**kw)
+            docker.compose=compose
+            with patch.object(start,"Docker",return_value=docker):
+                self.assertEqual(start.main(["--example","--import-only","--skip-build"]),0)
+            self.assertEqual(observed[0][1],{})
+            self.assertEqual(observed[1][1],{"MAP_PBF_DIRECTORY":td,"MAP_PBF_FILE":file.name,"OSM_PBF":""})
+            run=next(c[0] for c in observed if c[0][0]=="run")
+            self.assertIn("MAP_PG_FREE_BYTES="+str(3145728*1024),run)
+            self.assertEqual(run[-2:],("importer","manual"))
+            self.assertTrue(all(c[1]==observed[1][1] for c in observed[1:]))
+
     def test_fresh_setup_only_empty_store_and_valid_prior_pointer(self):
         with TemporaryDirectory() as td:
             root=Path(td);cfg={"services":{"renderer":{"volumes":[{"type":"bind","source":td,"target":"/generations"}]}}}
