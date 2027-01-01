@@ -14,6 +14,7 @@ import/*
 !tests/
 tests/*
 !tests/test_regional_data.py
+!tests/test_dem_capacity.py
 !tests/test_import_auto.py
 !tests/test_osmium_thematic.py
 
