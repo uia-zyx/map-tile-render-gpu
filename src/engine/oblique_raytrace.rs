@@ -337,8 +337,12 @@ fn radiance(s:Surface,eye:V,sun:V,light:Lighting,visibility:f64,ambient:f64)->V{
  let g1=|x:f64|{let k=(s.rough+1.).powi(2)/8.;x/(x*(1.-k)+k).max(1e-6)};
  let f=fresnel(vh,f0(s));let spec=d*g1(nv)*g1(nl)/(4.*nv*nl).max(0.001);
  let hemi=0.28+0.72*(n[2]*0.5+0.5).clamp(0.,1.);let solar=light.solar();
+ // Match the existing raster PBR Night incident-light tint, rather than
+ // white daytime-like highlights. Ambient sky, emission and legacy Day
+ // are unchanged; apply this only to the direct term (including reflections).
+ let direct_color=if light==Lighting::Night{[0.34,0.48,1.]}else{solar.direct_rgb};
  std::array::from_fn(|i|{
-  let direct=((1.-f[i])*(1.-s.metal)*s.base[i]/std::f64::consts::PI+spec*f[i])*nl*visibility*f64::from(solar.intensity)*f64::from(solar.direct_rgb[i]);
+  let direct=((1.-f[i])*(1.-s.metal)*s.base[i]/std::f64::consts::PI+spec*f[i])*nl*visibility*f64::from(solar.intensity)*f64::from(direct_color[i]);
   let indirect=s.base[i]*s.ao*hemi*ambient*f64::from(solar.ambient_rgb[i])*(1.-s.metal*0.65);
   (direct+indirect+s.emissive[i]).max(0.)
  })
@@ -448,6 +452,39 @@ fn render_pbr_inner(mesh:&Mesh,rect:TileRect,camera:Camera,background:[u8;3],lig
  use super::*;
  fn rect()->TileRect{TileRect::new(18,(1<<17)-1,(1<<17)-1,2).unwrap()}
  fn scene()->Mesh{let mut mesh=Mesh::default();mesh.quad([-100.,-100.,0.],[100.,-100.,0.],[100.,100.,0.],[-100.,100.,0.],[120;3],1,false).unwrap();mesh}
+ #[test]fn night_pbr_direct_light_matches_existing_blue_night_profile(){
+  // The raster PBR shader has a blue Night incident light, distinct from
+  // the sky/ambient and independent emissive material. Isolate direct light
+  // from these terms so a white-tinted raytrace cannot pass by accident.
+  let s=Surface{base:[0.5;3],n:[0.,0.,1.],rough:0.42,metal:0.,ao:1.,emissive:[0.;3],kind:0};
+  let direct=radiance(s,[0.,0.,1.],unit(Lighting::Night.solar().direction),Lighting::Night,1.,0.);
+  assert!(direct[2]>0.001);
+  assert!((direct[0]/direct[2]-0.34).abs()<1e-6,"night red / blue must match PBR shader: {direct:?}");
+  assert!((direct[1]/direct[2]-0.48).abs()<1e-6);
+  let emissive=[0.6,0.12,0.02];
+  let e=Surface{emissive,..s};
+  assert_eq!(radiance(e,[0.,0.,1.],unit(Lighting::Night.solar().direction),Lighting::Night,0.,0.),emissive);
+  let day=radiance(s,[0.,0.,1.],unit(Lighting::Day.solar().direction),Lighting::Day,1.,0.);
+  assert_eq!(day,[day[0];3],"legacy Day ray lighting must remain unchanged");
+ }
+ #[test]fn night_pbr_png_has_blue_incident_light_and_unchanged_warm_emission(){
+  // Facing a low-roughness neutral metal plane exposes direct specular light;
+  // a warm self-emissive patch must not receive the night tint as a postfilter.
+  let mut m=Mesh::default();m.set_dem_surface(true);
+  m.quad([-100.,-100.,0.],[100.,-100.,0.],[100.,100.,0.],[-100.,100.,0.],[166;3],1,true).unwrap();
+  m.quad([5.,5.,1.],[15.,5.,1.],[15.,15.,1.],[5.,15.,1.],[0;3],2,true).unwrap();
+  let material=|order|Some(if order==1{RayMaterial{kind:0,roughness:0.18,metallic:0.85,normal_strength:0.,..Default::default()}}else{RayMaterial{kind:0,roughness:1.,emissive:[0.65,0.18,0.015],..Default::default()}});
+  let cam=Camera::new(30,45).unwrap();let r=TileRect::new(19,(1<<18)-1,(1<<18)-1,2).unwrap();
+  let opt=RayOptions{shadow:0,softness:0,ambient:50,..Default::default()};
+  let all=render_pbr(&m,r,cam,[0;3],Lighting::Night,1,opt,&material,&|_,rgb|rgb).unwrap();
+  let at=|x:usize,y:usize|&all.rgba[((y*all.size+x)*4)..][..4];
+  let metal=at(325,340);assert_eq!(metal[3],255);
+  assert!(metal[2]>=metal[0]+30&&metal[2]>=metal[1]+20,"neutral metal must reflect blue incident light: {metal:?}");
+  let warm=at(287,225);assert_eq!(warm[3],255);
+  assert!(warm[0]>165&&warm[0]>warm[1]&&warm[1]>warm[2],"emissive panel must retain its warm color: {warm:?}");
+  let child=render_pbr(&m,TileRect::new(19,r.x+1,r.y,1).unwrap(),cam,[0;3],Lighting::Night,1,opt,&material,&|_,rgb|rgb).unwrap();
+  for y in 0..256{assert_eq!(&child.rgba[y*1024..(y+1)*1024],&all.rgba[y*2048+1024..(y+1)*2048]);}
+ }
  #[test]fn actual_atlas_pbr_channels_and_parallax(){
   let atlas=super::super::material_assets::cpu_atlas().unwrap();
   let a=atlas.sample(2,[0.13,0.27],0.);let b=atlas.sample(2,[1.13,-0.73],0.);
