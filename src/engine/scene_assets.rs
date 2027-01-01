@@ -137,58 +137,53 @@ fn cluster_slots(asset:Asset,z:u8,density:f64)->u8{
  }
 }
 
-/// At overview scales a real crown is smaller than the sensor footprint.
-/// Paint a deterministic aggregate woodland canopy field on the exact OSM
-/// forest polygon, not invented oversized individual tree meshes. Cell
-/// colors mix two world-aligned scales; no color change outside source rings
-/// (including holes). The mosaic adds no new topography or observed data.
-const CANOPY_WORK_LIMIT:usize=60_000;
-const CANOPY_TRIANGLE_LIMIT:usize=16_384;
-fn clip_canopy_rect(input:&[[f64;2]],bounds:[f64;4])->Vec<[f64;2]>{
- let mut poly=input.to_vec();let mut temp=Vec::with_capacity(8);
- for (axis,limit,increasing) in [(0,bounds[0],true),(0,bounds[2],false),(1,bounds[1],true),(1,bounds[3],false)]{
-  if poly.is_empty(){break}
-  let inside=|p:[f64;2]|if increasing{p[axis]>=limit}else{p[axis]<=limit};
-  let mut last=*poly.last().unwrap();
-  for current in poly.iter().copied(){
-   if inside(last)!=inside(current){let t=(limit-last[axis])/(current[axis]-last[axis]);let mut p=[last[0]+t*(current[0]-last[0]),last[1]+t*(current[1]-last[1])];p[axis]=limit;temp.push(p);}
-   if inside(current){temp.push(current)}last=current;
-  }
-  std::mem::swap(&mut poly,&mut temp);temp.clear();
- }
- poly
+/// A synthetic whole-canopy reflectance field. Actual individual crown
+/// positions below the pixel footprint are not observed by OSM. The exact
+/// source polygon (including holes) provides coverage, while a continuous
+/// world-space multiscale field supplies rounded light/dark canopy clusters.
+/// Fixed metric scales retain geographic phase between adjacent tiles and
+/// zooms; footprint attenuation prevents detail finer than a sample aliasing.
+const CANOPY_SCALES:[f64;8]=[8.,32.,128.,512.,2048.,8192.,32768.,131072.];
+fn canopy_lattice(x:i32,y:i32)->f64{
+ let mut h=(x as u32).wrapping_mul(1664525).wrapping_add((y as u32).wrapping_mul(1013904223)).wrapping_add(374761393);
+ h=(h^(h>>13)).wrapping_mul(1274126177);h^=h>>16;f64::from(h&65535)/32767.5-1.
 }
-pub(super) fn paint_coarse_canopy(tri:&[[f64;2]],bounds:[f64;4],z:u8,base:[u8;3],order:u32,mesh:&mut Mesh,work:&mut usize)->anyhow::Result<bool>{
- let step=r::metres_per_pixel(z)*6.;
- let mut out=Vec::new();
- for face in tri.chunks_exact(3){
-  let clipped=clip_canopy_rect(face,bounds);if clipped.len()<3{continue}
-  let lo=|axis:usize|clipped.iter().map(|p|p[axis]).fold(f64::INFINITY,f64::min);
-  let hi=|axis:usize|clipped.iter().map(|p|p[axis]).fold(f64::NEG_INFINITY,f64::max);
-  let x0=(lo(0)/step).floor() as i64;let x1=(hi(0)/step).floor() as i64;
-  let y0=(lo(1)/step).floor() as i64;let y1=(hi(1)/step).floor() as i64;
-  let candidates=((x1-x0+1) as usize).saturating_mul((y1-y0+1) as usize);
-  *work=work.saturating_add(candidates);if *work>CANOPY_WORK_LIMIT{return Ok(false)}
-  for y in y0..=y1{for x in x0..=x1{
-   let rect=[x as f64*step,y as f64*step,(x+1) as f64*step,(y+1) as f64*step];
-   let poly=clip_canopy_rect(&clipped,rect);if poly.len()<3{continue}
-   let coarse=unit(cell_hash(x.div_euclid(4),y.div_euclid(4),0x38a9));
-   let fine=unit(cell_hash(x,y,0x1e80));
-   // Muted natural tonal variation, deliberately under the range of
-   // observed multispectral reflectance (no NDVI/forest inventory claim).
-   let factor=0.76+0.29*coarse+0.29*fine;
-   let color=base.map(|v|(f64::from(v)*factor).round().clamp(0.,255.)as u8);
-   for i in 1..poly.len()-1{
-    let [a,b,c]=[poly[0],poly[i],poly[i+1]];
-    if ((b[0]-a[0])*(c[1]-a[1])-(b[1]-a[1])*(c[0]-a[0])).abs()<1e-10{continue}
-    if out.len()>=CANOPY_TRIANGLE_LIMIT||mesh.triangles().len().saturating_add(out.len())>=r::MAX_TRIANGLES{return Ok(false)}
-    out.push(Triangle{vertices:[[a[0],a[1],0.],[b[0],b[1],0.],[c[0],c[1],0.]],color,order,lit:false,shadow:false});
-   }
-  }}
+fn smooth(lo:f64,hi:f64,v:f64)->f64{let t=((v-lo)/(hi-lo)).clamp(0.,1.);t*t*(3.-2.*t)}
+fn canopy_octave(x:f64,y:f64,step:f64,i:usize)->[f64;3]{
+ let qx=x/step+(i as f64*0.371).fract();let qy=y/step+(i as f64*0.613).fract();
+ let ix=qx.floor() as i32+i as i32*7919;let iy=qy.floor() as i32+i as i32*104729;
+ let fx=qx-qx.floor();let fy=qy-qy.floor();let u=fx*fx*(3.-2.*fx);let v=fy*fy*(3.-2.*fy);
+ let a=canopy_lattice(ix,iy);let b=canopy_lattice(ix+1,iy);let c=canopy_lattice(ix,iy+1);let d=canopy_lattice(ix+1,iy+1);
+ let ab=a+(b-a)*u;let cd=c+(d-c)*u;
+ [ab+(cd-ab)*v,((b-a)+(d-c-b+a)*v)*6.*fx*(1.-fx),(cd-ab)*6.*fy*(1.-fy)]
+}
+/// sRGB reflectance multipliers. This is procedural optical appearance,
+/// not a measured canopy height, tree count, NDVI or species observation.
+/// Keep in sync with canopy_reflectance() in oblique_pbr.wgsl.
+pub fn canopy_reflectance(x:f64,y:f64,footprint:f64)->[f64;3]{
+ let m=footprint.max(0.05);let strength=0.36+0.64*smooth(0.35,2.4,m);
+ let mut n=0.;let mut grad=0.;let mut sum=0.;
+ for (i,step) in CANOPY_SCALES.iter().copied().enumerate(){
+  let alias=1.-smooth(0.15,0.5,m/step);if alias<=0.{continue}
+  let age=(step/(m*4.)).log2();let weight=alias/(1.+0.7*age*age);
+  let v=canopy_octave(x,y,step,i);n+=v[0]*weight;grad+=(v[1]*0.55-v[2]*0.45)*weight;sum+=weight;
  }
- // Transactional decoration: never leave a partially painted polygon if
- // a budget is reached. The caller retains its full original surface.
- for t in out{mesh.add(t)?;}Ok(true)
+ if sum<=0.{return [1.;3]}
+ n/=sum;grad=(grad/sum).clamp(-1.,1.);
+ // Soft rounded clump highlights and subdued inter-crown shadows. No
+ // grid-cell constant shade or separate synthetic geometry fragments.
+ let lighting=(0.76+0.50*smooth(-0.45,0.45,n)+0.13*grad).clamp(0.58,1.42);
+ let channels=[lighting*(0.96+0.10*n),lighting*(1.025-0.04*n),lighting*(0.93+0.08*n)];
+ channels.map(|v|1.+(v-1.)*strength)
+}
+pub fn shade_canopy(base:[u8;3],x:f64,y:f64,footprint:f64)->[u8;3]{
+ let factor=canopy_reflectance(x,y,footprint);std::array::from_fn(|i|(f64::from(base[i])*factor[i]).round().clamp(0.,255.)as u8)
+}
+/// Mark the original polygon triangles; the renderer shades only these
+/// faces. No secondary tessellation and no per-forest texture work budget.
+pub(super) fn paint_canopy_surface(tri:&[[f64;2]],base:[u8;3],order:u32,mesh:&mut Mesh)->anyhow::Result<()>{
+ for p in tri.chunks_exact(3){mesh.triangle([[p[0][0],p[0][1],0.],[p[1][0],p[1][1],0.],[p[2][0],p[2][1],0.]],base,order,false)?;mesh.set_canopy_surface(mesh.triangles().len()-1,true);}
+ Ok(())
 }
 
 /// Tight query window for model placements, rather than maximum 300m building
@@ -638,19 +633,46 @@ mod tests{
 
 }
 
-#[cfg(test)]mod coarse_canopy_tests{
+#[cfg(test)]mod universal_canopy_tests{
  use super::*;
+ use crate::engine::{geometry::{Scene,Style},oblique_scene::{Role,SceneStyle,SceneStats}};
  fn rect(b:[f64;4])->Vec<[f64;2]>{let [a,b,c,d]=b;vec![[a,b],[c,b],[c,d],[a,b],[c,d],[a,d]]}
- #[test]fn exact_source_polygon_canopy_hole_and_budget_at_overview_zooms(){
-  for z in [11,13,14]{
-   let step=r::metres_per_pixel(z)*6.;let size=step*4.;
-   let mut tri=Vec::new();for b in [[0.,0.,size,step],[0.,3.*step,size,size],[0.,step,step,3.*step],[3.*step,step,size,3.*step]]{tri.extend(rect(b));}
-   let mut mesh=Mesh::default();let mut work=0;
-   assert!(paint_coarse_canopy(&tri,[0.,0.,size,size],z,[55,95,58],1,&mut mesh,&mut work).unwrap());
-   let mut area=0.;let mut colors=HashSet::new();
-   for t in mesh.triangles(){let[a,b,c]=t.vertices;area+=((b[0]-a[0])*(c[1]-a[1])-(b[1]-a[1])*(c[0]-a[0])).abs()/2.;let x=(a[0]+b[0]+c[0])/3.;let y=(a[1]+b[1]+c[1])/3.;assert!(!(x>step&&x<3.*step&&y>step&&y<3.*step));assert!(x>=0.&&x<=size&&y>=0.&&y<=size);colors.insert(t.color);}
-   assert!((area-12.*step*step).abs()<step*step*1e-8);assert!(colors.len()>3);assert!(work<CANOPY_WORK_LIMIT);
-   let mut exhausted=CANOPY_WORK_LIMIT;let count=mesh.triangles().len();assert!(!paint_coarse_canopy(&tri,[0.,0.,size,size],z,[55,95,58],1,&mut mesh,&mut exhausted).unwrap());assert_eq!(mesh.triangles().len(),count);
+ #[test]fn exact_source_polygon_canopy_holes_coverage_and_real_png(){
+  for z in [5,10,11,13,17,20]{
+   let m=r::metres_per_pixel(z);let size=m*256.;let hole=size*0.25;
+   let mut tri=Vec::new();for b in [[0.,0.,size,hole],[0.,3.*hole,size,size],[0.,hole,hole,3.*hole],[3.*hole,hole,size,3.*hole]]{tri.extend(rect(b));}
+   let mut mesh=Mesh::default();paint_canopy_surface(&tri,[55,95,58],1,&mut mesh).unwrap();
+   assert_eq!(mesh.triangles().len(),tri.len()/3);assert!((0..mesh.triangles().len()).all(|i|mesh.is_canopy_surface(i)));
+   let rect=r::TileRect::new(z,1<<(z-1),(1<<(z-1))-1,1).unwrap();let camera=r::Camera::new(0,0).unwrap();
+   let bg=[220;3];let output=r::render(&mesh,rect,camera,bg).unwrap();let mut colors=HashSet::new();
+   for y in 0..256{for x in 0..256{let i=(y*256+x)*4;let c=&output.rgba[i..i+3];let in_hole=(64..192).contains(&x)&&(64..192).contains(&y);assert_eq!(c==bg,in_hole,"coverage z{z} {x}/{y}");if !in_hole{colors.insert([c[0],c[1],c[2]]);}}}
+   assert!(colors.len()>20,"continuous texture lacks variation z{z}: {}",colors.len());
+   eprintln!("canopy z{z}: {} source triangles, {} output colors, intact 49152 forest pixels / 16384 hole pixels",mesh.triangles().len(),colors.len());
+   if let Some(dir)=std::env::var_os("RUSTMAP_CANOPY_PROOF_DIR"){
+    let dir=std::path::PathBuf::from(dir);std::fs::create_dir_all(&dir).unwrap();
+    let mut flat=Mesh::default();for t in mesh.triangles(){flat.add(*t).unwrap();}let reference=r::render(&flat,rect,camera,bg).unwrap();
+    for (name,img) in [("flat-source",reference),("continuous-canopy",output)]{image::save_buffer(dir.join(format!("z{z}-{name}.png")),&img.rgba,img.size as u32,img.size as u32,image::ColorType::Rgba8).unwrap();}
+   }
   }
+ }
+ #[test]fn continuous_canopy_shared_tile_edges_and_smooth_octave_transition(){
+  for z in [10,13,17]{let m=r::metres_per_pixel(z);let size=m*512.;let mut mesh=Mesh::default();paint_canopy_surface(&rect([0.,-size,size,0.]),[65,104,61],1,&mut mesh).unwrap();
+   let x=1<<(z-1);let y=1<<(z-1);let camera=r::Camera::new(0,0).unwrap();let whole=r::render(&mesh,r::TileRect::new(z,x,y,2).unwrap(),camera,[0;3]).unwrap();
+   for dy in 0..2{for dx in 0..2{let child=r::render(&mesh,r::TileRect::new(z,x+dx,y+dy,1).unwrap(),camera,[0;3]).unwrap();for row in 0..256{let i=((dy as usize*256+row)*512+dx as usize*256)*4;assert_eq!(&whole.rgba[i..i+1024],&child.rgba[row*1024..(row+1)*1024],"seam z{z}");}}}
+   let a=canopy_reflectance(12345.123,-65432.456,m*(1.-1e-6));let b=canopy_reflectance(12345.123,-65432.456,m*(1.+1e-6));assert!(a.iter().zip(b).all(|(a,b)|(a-b).abs()<0.0001));
+  }
+ }
+ #[test]fn terrain_clipping_retains_forest_material_marker(){
+  let mut m=Mesh::default();paint_canopy_surface(&rect([0.,0.,10.,10.]),[55,95,58],1,&mut m).unwrap();
+  let grid=super::super::oblique_terrain::TerrainGrid::from_meters([0.,0.],10.,2,2,vec![Some(0.),Some(2.),Some(3.),Some(5.)],0.).unwrap();
+  grid.drape(&mut m,0,&mut 0).unwrap();assert!(!m.triangles().is_empty());assert!((0..m.triangles().len()).all(|i|m.is_canopy_surface(i)&&m.is_draped(i)));
+ }
+ #[test]fn dense_model_budget_keeps_complete_forest_surface(){
+  let tile=crate::tile::Tile::metatile(17,1<<16,(1<<16)-4,4).unwrap();let [a,b,c,d]=tile.bounds();
+  let points:[[f64;2];5]=[[a,b],[c,b],[c,d],[a,d],[a,b]];let points=points.map(crate::tile::unproject);
+  let raw=serde_json::json!({"type":"FeatureCollection","features":[{"type":"Feature","properties":{"natural":"wood"},"geometry":{"type":"Polygon","coordinates":[points]}}]});
+  let scene=Scene::new(serde_json::from_value(raw).unwrap()).unwrap();let style=Style{fill:[0.2,0.4,0.2,1.],scene3d:Some(SceneStyle{role:Role::Ground,source_detail:true,assets:Some(AssetPlacement{asset:Asset::ForestMix,spacing_m:5.,height_m:8.,min_zoom:15,detail_zoom:18,..Default::default()}),..Default::default()}),..Default::default()};
+  let mut mesh=Mesh::default();let mut stats=SceneStats::default();scene.append_oblique_mesh(tile,32.,&style,false,10.,1,&mut mesh,&mut stats).unwrap();
+  assert_eq!(stats.forest_model_limited_layers,1);assert_eq!(stats.asset_instances,0);assert_eq!(stats.canopy_aggregated,1);assert_eq!(mesh.triangles().len(),2);assert!((0..2).all(|i|mesh.is_canopy_surface(i)));
  }
 }

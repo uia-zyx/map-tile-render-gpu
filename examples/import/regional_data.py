@@ -15,6 +15,7 @@ import resource
 import shutil
 import stat
 import subprocess
+import tempfile
 import time
 from datetime import datetime
 import urllib.error
@@ -29,6 +30,8 @@ MAX_JOB_SECS = 604800
 DEM_TILE_MAX_BYTES = 128 * 1024**2
 DEM_TOTAL_MAX_BYTES = 2 * 1024**3
 DEM_MAX_CELLS = 16_777_216
+# Space for bounded float mosaic, color raster, masks and derived products.
+DEM_RENDER_RESERVE_BYTES = 512 * 1024**2
 VECTOR_MAX_BYTES = 8 * 1024**2
 COPERNICUS_ROOT = "https://copernicus-dem-30m.s3.amazonaws.com/"
 COPERNICUS_LICENSE = "https://documentation.dataspace.copernicus.eu/APIs/SentinelHub/Data/DEM/resources/license/License-COPDEM-30.pdf"
@@ -132,13 +135,24 @@ def plan_terrain(bbox,settings,explicit=False):
     try:
         checked_dem_bbox(bbox)
         if mode=="auto":
-            dem_tiles(bbox,settings["max_tiles"])
+            dem_tiles(bbox,settings.get("max_tiles",0))
     except ValueError as exc:
         if mode!="auto" or explicit:raise
         return {**settings,"dem_mode":"off"},str(exc)
     if mode=="auto" and not settings["copernicus_license"]:
         return {**settings,"dem_mode":"off"},"Copernicus licence not accepted; set DEM_ACCEPT_COPERNICUS_LICENSE=1 to enable real automatic relief"
     return settings,None
+
+
+
+def retry_previous_tile_cap(terrain,bbox,settings):
+    """Allow explicit staged recovery without silently invalidating a prior generation."""
+    reason=terrain.get("reason","")
+    if (terrain.get("mode")!="off" or settings["dem_mode"]!="auto"
+            or not re.search(r"1° tiles; (?:explicit DEM_MAX_TILES )?cap ",reason)):
+        return False
+    effective,_=plan_terrain(bbox,settings)
+    return effective["dem_mode"]=="auto"
 
 
 def union_bbox(a, b):
@@ -272,15 +286,15 @@ def require_store_space(path,needed,reserve):
         raise ValueError(f"Insufficient host store space: need {needed+reserve} bytes including reserve, available {available}")
     return available
 
-def dem_tiles(bbox, max_tiles: int) -> list[tuple[int, int, str]]:
+def dem_tiles(bbox, max_tiles: int = 0) -> list[tuple[int, int, str]]:
     west, south, east, north = checked_dem_bbox(bbox)
     result = []
     for lat in range(math.floor(south), math.ceil(north)):
         for lon in range(math.floor(west), math.ceil(east)):
             name = f"Copernicus_DSM_COG_10_{'N' if lat >= 0 else 'S'}{abs(lat):02d}_00_{'E' if lon >= 0 else 'W'}{abs(lon):03d}_00_DEM"
             result.append((lat, lon, name))
-    if not result or len(result) > max_tiles:
-        raise ValueError(f"DEM coverage needs {len(result)} 1° tiles; cap {max_tiles}. Split region or use manual DEM")
+    if not result or (max_tiles and len(result) > max_tiles):
+        raise ValueError(f"DEM coverage needs {len(result)} 1° tiles; explicit DEM_MAX_TILES cap {max_tiles}. Set DEM_MAX_TILES=0, split region or use manual DEM")
     return result
 
 
@@ -289,20 +303,38 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         raise urllib.error.HTTPError(req.full_url, code, "DEM redirect refused", headers, fp)
 
 
-def download_tile(name: str, target: Path, budget: int) -> dict:
+def dem_tile_url(name):
     if not re.fullmatch(r"Copernicus_DSM_COG_10_[NS]\d{2}_00_[EW]\d{3}_00_DEM", name):
         raise ValueError("Invalid fixed Copernicus tile key")
-    url = f"{COPERNICUS_ROOT}{name}/{name}.tif"
+    return f"{COPERNICUS_ROOT}{name}/{name}.tif"
+
+
+def dem_tile_size(name, deadline=None):
+    """Public fixed-key HEAD. No downloaded bytes unless all missing sizes fit."""
+    req=urllib.request.Request(dem_tile_url(name),method="HEAD",headers={
+        "User-Agent":"MapTileRenderGPU-regional-example/1","Accept-Encoding":"identity"})
+    try:
+        with urllib.request.build_opener(_NoRedirect()).open(req,timeout=remaining(deadline,30)) as response:
+            length=int(response.headers.get("Content-Length","0"))
+            if not 0<length<=DEM_TILE_MAX_BYTES:
+                raise ValueError("DEM response Content-Length absent or exceeds per-object safety budget")
+            return length
+    except (OSError,ValueError,urllib.error.URLError) as exc:
+        raise ValueError(f"Public DEM tile {name} unavailable or invalid during size preflight; no partial DEM activated") from exc
+
+
+def download_tile(name: str, target: Path, budget: int, deadline=None) -> dict:
+    url=dem_tile_url(name)
     opener = urllib.request.build_opener(_NoRedirect())
     digest = hashlib.sha256()
     size = 0
-    deadline = time.monotonic() + 180
+    deadline = min(deadline if deadline is not None else math.inf,time.monotonic()+180)
     cap = min(DEM_TILE_MAX_BYTES, budget)
     if cap <= 0 or shutil.disk_usage(target.parent).free < cap + 64 * 1024**2:
         raise ValueError("Insufficient bounded DEM download disk budget")
     try:
         req = urllib.request.Request(url, headers={"User-Agent": "MapTileRenderGPU-regional-example/1", "Accept-Encoding": "identity"})
-        with opener.open(req, timeout=30) as resp, target.open("xb") as out:
+        with opener.open(req, timeout=remaining(deadline,30)) as resp, target.open("xb") as out:
             length = int(resp.headers.get("Content-Length", "0"))
             if not 0 < length <= cap:
                 raise ValueError("DEM response Content-Length absent or exceeds cap")
@@ -320,6 +352,86 @@ def download_tile(name: str, target: Path, budget: int) -> dict:
         raise ValueError(f"Public DEM tile {name} unavailable or invalid; provide manual DEM or explicitly disable relief") from exc
     return {"url": url, "bytes": size, "sha256": digest.hexdigest(), "etag": etag,
             "checksum_basis": "SHA256 of downloaded bytes, not a publisher-signed checksum"}
+
+
+
+def _safe_cache_dir(path):
+    if path.is_symlink() or (path.exists() and not path.is_dir()):
+        raise ValueError("DEM cache path must be a physical directory")
+    path.mkdir(exist_ok=True)
+    return path
+
+
+def cached_dem_record(directory, name, lat, lon, deadline=None, validator=None):
+    """Only atomically published cache entries with ledger and correct native tile."""
+    if directory.is_symlink() or not directory.is_dir():
+        raise ValueError(f"DEM cache entry {name} is not a physical directory")
+    target=directory/"source.tif"
+    ledger=directory/"source.json"
+    regular(ledger,16*1024)
+    record=json.loads(ledger.read_text())
+    if not isinstance(record,dict) or record.get("url")!=dem_tile_url(name):
+        raise ValueError(f"Invalid cached DEM provenance for {name}")
+    size=regular(target,DEM_TILE_MAX_BYTES)
+    if record.get("bytes")!=size or record.get("sha256")!=sha256(target,deadline):
+        raise ValueError(f"Cached DEM checksum mismatch for {name}; preserve and inspect cache")
+    (validator or _physical_dem)(target,DEM_TILE_MAX_BYTES,(lat,lon))
+    return target,record
+
+
+def acquire_dem_tiles(bbox,cache,settings,deadline=None,reserve=0,
+                      downloader=download_tile,size_probe=dem_tile_size,validator=None):
+    """Two-pass capacity preflight; one network request/download at a time.
+    Cache is outside generation folders in imports, so completed raw native
+    tiles survive an interrupted job. Only complete validated entries publish.
+    """
+    cache=_safe_cache_dir(cache)
+    tiles=dem_tiles(bbox,settings.get("max_tiles",0))
+    records={};missing=[];needed=0;total=0
+    for lat,lon,name in tiles:
+        remaining(deadline)
+        entry=cache/name
+        if entry.exists() or entry.is_symlink():
+            path,record=cached_dem_record(entry,name,lat,lon,deadline,validator)
+            records[name]=(path,record)
+            total+=record["bytes"]
+        else:
+            size=size_probe(name,deadline)
+            if type(size) is not int or not 0<size<=DEM_TILE_MAX_BYTES:
+                raise ValueError(f"Invalid source size for {name}")
+            needed+=size;total+=size
+            missing.append((lat,lon,name,size))
+    budget=settings.get("download_max_bytes",0)
+    if budget and total>budget:
+        raise ValueError(f"DEM source plan requires {total} bytes; explicit DEM_DOWNLOAD_MAX_GIB budget {budget} bytes")
+    # Available space already excludes cached files. Reserve vector store and
+    # derived DEM workspace; check again before each sequential transfer.
+    workspace=reserve+DEM_RENDER_RESERVE_BYTES
+    require_store_space(cache,needed,workspace)
+    print(f"DEM source preflight: {len(tiles)} native tiles, {len(missing)} missing, "
+          f"{total} bytes total, {needed} bytes to download; {workspace} bytes reserved",flush=True)
+    for lat,lon,name,size in missing:
+        remaining(deadline)
+        require_store_space(cache,needed,workspace)
+        with tempfile.TemporaryDirectory(prefix=".download-",dir=cache) as temp:
+            stage=Path(temp)/name
+            stage.mkdir()
+            path=stage/"source.tif"
+            record=(downloader(name,path,size,deadline=deadline) if downloader is download_tile
+                    else downloader(name,path,size))
+            if record.get("bytes")!=size or regular(path,DEM_TILE_MAX_BYTES)!=size:
+                raise ValueError(f"DEM source size changed since preflight for {name}; retry safely")
+            write_json(stage/"source.json",record)
+            cached_dem_record(stage,name,lat,lon,deadline,validator)
+            # Atomic directory publish on the same filesystem. Never overwrite
+            # an approved usable tile or nonempty prior cache entry.
+            entry=cache/name
+            if entry.exists() or entry.is_symlink():
+                raise ValueError(f"DEM cache entry appeared during download: {name}; retry safely")
+            stage.rename(entry)
+            records[name]=(entry/"source.tif",record)
+        needed-=size
+    return [records[name] for _,_,name in tiles]
 
 
 def utm_epsg(bbox):
@@ -420,7 +532,7 @@ def sampled_heights(dem: Path, target: Path, bbox) -> int:
     return len(features)
 
 
-def prepare_dem(bbox, data: Path, settings: dict, manual: Path | None = None, downloader=download_tile,deadline=None) -> dict:
+def prepare_dem(bbox, data: Path, settings: dict, manual: Path | None = None, downloader=download_tile,deadline=None,cache_dir=None,reserve=0,size_probe=dem_tile_size) -> dict:
     remaining(deadline)
     mode=settings["dem_mode"]
     if mode=="off":
@@ -432,13 +544,9 @@ def prepare_dem(bbox, data: Path, settings: dict, manual: Path | None = None, do
     if mode=="auto":
         if not settings["copernicus_license"]:
             raise ValueError("Accept Copernicus GLO30 licence explicitly or use manual/off DEM mode")
-        budget=DEM_TOTAL_MAX_BYTES
-        for lat,lon,name in dem_tiles(bbox,settings["max_tiles"]):
-            remaining(deadline)
-            target=work/(name+".tif")
-            source=downloader(name,target,budget)
-            _physical_dem(target,DEM_TILE_MAX_BYTES,(lat,lon))
-            paths.append(str(target));sources.append(source);budget-=source["bytes"]
+        for path,source in acquire_dem_tiles(bbox,cache_dir or (work/"native"),settings,deadline,reserve,
+                                             downloader,size_probe):
+            paths.append(str(path));sources.append(source)
     elif mode=="manual":
         if manual is None:
             raise ValueError("DEM_MODE=manual requires a GeoTIFF in DEM_DIRECTORY")
@@ -475,6 +583,9 @@ def prepare_dem(bbox, data: Path, settings: dict, manual: Path | None = None, do
     requested_resolution=resolution
     while math.ceil(width/resolution)*math.ceil(height/resolution)>DEM_MAX_CELLS:
         resolution+=max(1,requested_resolution)
+    if resolution>requested_resolution:
+        print(f"DEM derived mosaic resolution: {resolution}m (requested {requested_resolution}m); "
+              f"native source tiles preserved in cache, bounded mosaic grid {DEM_MAX_CELLS} cells",flush=True)
     dem=data/"dem.tif"
     warped=gdal.Warp(str(dem),input_path,format="GTiff",dstSRS=f"EPSG:{epsg}",outputBounds=bounds,
         xRes=resolution,yRes=resolution,resampleAlg="bilinear",dstNodata=-9999,outputType=gdal.GDT_Float32,

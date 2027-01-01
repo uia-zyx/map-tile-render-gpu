@@ -122,7 +122,7 @@ class Data(unittest.TestCase):
         path=self.root/"data";path.mkdir()
         def missing(*_):raise ValueError("unavailable real DEM")
         opts={"dem_mode":"auto","copernicus_license":True,"max_tiles":1,"resolution_m":30,"contour_interval_m":20}
-        with self.assertRaisesRegex(ValueError,"unavailable"):prepare_dem([10,48,10.1,48.1],path,opts,downloader=missing)
+        with self.assertRaisesRegex(ValueError,"unavailable"):prepare_dem([10,48,10.1,48.1],path,opts,downloader=missing,size_probe=lambda *_:1)
         self.assertFalse((path/"dem.tif").exists())
         self.assertEqual(prepare_dem([10,48,10.1,48.1],path,{"dem_mode":"off"})["mode"],"off")
 

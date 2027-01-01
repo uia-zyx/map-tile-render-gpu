@@ -99,6 +99,24 @@ impl ResourceLimit{
 /// Shared effective container RAM detector for bounded cache sizing. Never
 /// size from an unlimited cgroup sentinel or the physical host alone.
 pub(super) fn cache_memory_mib()->Option<u64>{ResourceLimit::detect().memory_mib}
+/// Bounded payload budget for ONE exclusive cold flat CPU source-detail
+/// scene. Keep considerable slack for resident source, other 2D leases,
+/// transient allocator growth and the fixed raster buffers. No expanded
+/// budget if effective RAM or available RAM cannot be established.
+pub(super) fn full_source_raster_mesh_bytes()->usize{
+    use std::fs;
+    let resources=ResourceLimit::detect();
+    if resources.memory_pressure(){return 0}
+    let Some(total)=resources.memory_mib.map(|m|m.saturating_mul(1048576)) else{return 0};
+    let Some(available)=fs::read_to_string("/proc/meminfo").ok().and_then(|s|s.lines()
+        .find_map(|l|l.strip_prefix("MemAvailable:")?.split_whitespace().next()?.parse::<u64>().ok()))
+        .map(|k|k.saturating_mul(1024)) else{return 0};
+    let usage=["/sys/fs/cgroup/memory.current","/sys/fs/cgroup/memory/memory.usage_in_bytes"].into_iter()
+        .find_map(|p|fs::read_to_string(p).ok()?.trim().parse::<u64>().ok());
+    let cgroup_slack=usage.map_or(if resources.cgroup_seen{0}else{available},|u|total.saturating_sub(u));
+    let bytes=(total/16).min(available/4).min(cgroup_slack/4);
+    (bytes.min(map_tile_render_gpu::engine::oblique_raster::MAX_FULL_SOURCE_RASTER_BYTES as u64)) as usize
+}
 #[derive(Clone, Copy, Debug)]
 struct Config { active: usize, queued: usize, wait: Duration, burst: usize, source_fanout: Option<usize>,resources:Option<ResourceLimit> }
 impl Config{fn initial(self)->usize{if self.resources.is_some(){self.active.min(2)}else{self.active}}}

@@ -35,6 +35,10 @@ fn scene_paint(template:&Value,profile:&Value,id:&str)->Result<SceneStyle>{
     let layer=template["layers"].as_array().context("missing scene material catalog")?.iter()
         .find(|l|l["id"].as_str()==Some(key)).context("missing scene material alias")?;
     let mut scene:SceneStyle=serde_json::from_value(layer["style"]["scene3d"].clone())?;
+    // The standalone GeoJSON template opts into original detail. SQL
+    // generation owns its separate source policy (including legacy stock
+    // snapshots used for exact, edit-safe upgrades and overview omissions).
+    scene.source_detail=false;
     if let Some(code)=profile["colors"][key].as_str(){scene.color=Some(rgb(code)?);}
     if scene.color.is_none(){
         let fill=layer["style"]["fill"].as_array().context("missing natural material color")?;
@@ -148,6 +152,19 @@ pub(super) fn drafts(base:&Shared,source_detail:bool,enable_nature:bool,enable_u
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]fn standalone_source_detail_is_not_inherited_by_regional_legacy_or_current_policy(){
+        let material:Value=serde_json::from_str(MATERIALS).unwrap();
+        let mut before=material.clone();for layer in before["layers"].as_array_mut().unwrap(){layer["style"]["scene3d"].as_object_mut().unwrap().remove("source_detail");}
+        let profiles:Value=serde_json::from_str(PROFILES).unwrap();let config:Value=serde_json::from_str(include_str!("../../../examples/import/config.json")).unwrap();
+        for profile in profiles["profiles"].as_array().unwrap(){
+            for layer in config["layers"].as_array().unwrap(){let id=layer["id"].as_str().unwrap();
+                let mut old=scene_paint(&before,profile,id).unwrap();let mut new=scene_paint(&material,profile,id).unwrap();
+                assert_eq!(serde_json::to_value(&old).unwrap(),serde_json::to_value(&new).unwrap(),"legacy {id}");assert!(!new.source_detail);
+                source_detail_policy(id,&mut old);source_detail_policy(id,&mut new);
+                assert_eq!(serde_json::to_value(&old).unwrap(),serde_json::to_value(&new).unwrap(),"current {id}");
+            }
+        }
+    }
     #[test]fn optical_source_policy_uses_detailed_aliases_without_duplicate_overview(){
         let materials:Value=serde_json::from_str(MATERIALS).unwrap();
         let profiles:Value=serde_json::from_str(PROFILES).unwrap();

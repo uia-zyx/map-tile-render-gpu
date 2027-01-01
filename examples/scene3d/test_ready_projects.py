@@ -51,6 +51,31 @@ class ReadyProjectTests(unittest.TestCase):
     output=styled(draft,profiles()[1]);self.assertEqual([n['id'] for g in output['nodes'] for n in g['children']],ids);self.assertEqual(output['sources'],draft['sources']);self.assertEqual(len(output['style_library']),len(ids)-1)
     self.assertNotEqual(output['nodes'][0]['children'][0]['style']['fill'],draft['nodes'][0]['style']['fill']);self.assertEqual(output['nodes'][-1]['children'][0]['style'],draft['nodes'][-1]['style'])
 
+ def test_canonical_profiles_keep_all_physical_source_and_geometry_settings(self):
+    from synthetic_vehicles import vehicle_layers
+    raw=json.loads((Path(__file__).parent/'style.json').read_text())['layers']+vehicle_layers()
+    physical={'land','sea','urban','forest','parks','rock','water','major-roads','minor-roads','paths','streams','buildings','trees','lamps'}
+    byid={l['id']:l for l in raw}
+    self.assertTrue(all(byid[id]['style']['scene3d'].get('source_detail') is True for id in physical))
+    self.assertTrue(all(not byid[id]['style']['generalize'] for id in physical))
+    self.assertEqual(byid['illustrative-park-trees']['min_zoom'],17)
+    self.assertEqual(byid['forest']['style']['scene3d']['assets']['min_zoom'],15)
+    self.assertEqual(byid['lamps']['style']['scene3d']['assets']['min_zoom'],15)
+    for id in ('illustrative-park-trees','illustrative-sedans','illustrative-vans'):
+        self.assertFalse(byid[id]['style']['scene3d'].get('source_detail',False))
+        self.assertGreaterEqual(byid[id]['style']['scene3d']['assets']['min_zoom'],17)
+    draft={'title':'Configured','sources':[{'kind':'configured','id':l['id'],'layer_id':l['id']} for l in raw], 'nodes':[dict(copy.deepcopy(l),kind='layer',source_id=l['id']) for l in raw]}
+    def geometry(d):
+        nodes=copy.deepcopy(d['nodes']);nodes=[n for g in nodes for n in g['children']]
+        for n in nodes:
+            # Fill/stroke/point alpha remains significant for geometry.
+            for k in ('fill','stroke','point'): n['style'][k][:3]=[0,0,0]
+            n['style']['scene3d'].pop('color',None)
+        return (d['sources'],nodes)
+    base=geometry(styled(draft,profiles()[0]))
+    for p in profiles():self.assertEqual(geometry(styled(draft,p)),base,p['id'])
+    self.assertTrue(all('fallback_height' not in p['params'] and 'layers' not in p['params'] and 'dem' not in p['params'] for p in catalog()['items']))
+
  def test_provision_is_idempotent_and_preserves_edits_mock(self):
     with tempfile.TemporaryDirectory() as d:
         root=Path(d);(root/'gallery').mkdir();cfg={'attribution':'OSM and Copernicus fixture','view':{'lon':1,'lat':1,'zoom':16},'layers':[{'id':'land'}]};(root/'config.json').write_text(json.dumps(cfg));manifest=root/'manifest.json';manifest.write_text(json.dumps({'files':{'config.json':{'sha256':sha(root/'config.json')}},'source':{'osm':{'sha256':'a'*64}}}))

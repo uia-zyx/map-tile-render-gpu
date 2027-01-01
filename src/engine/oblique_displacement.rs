@@ -89,7 +89,7 @@ fn copy_face(source:&Mesh,i:usize,out:&mut Mesh)->Result<(),Error>{
  else if source.is_roof(i){out.add_roof(t)?}
  else if source.is_draped(i){out.add_draped(t)?}
  else{out.add(t)?}
- out.set_material_surface(out.triangles().len()-1,source.material_surface(i).copied());Ok(())
+ out.set_material_surface(out.triangles().len()-1,source.material_surface(i).copied());out.set_canopy_surface(out.triangles().len()-1,source.is_canopy_surface(i));Ok(())
 }
 fn plan(mesh:&Mesh,z:u8,cm:u8)->Result<(Vec<Option<Face>>,ReliefReport),Error>{
  if z>22||cm>MAX_RELIEF_CM{return Err(Error("geometry_relief_cm must be 0..30 cm; zoom 19..22"))}
@@ -142,11 +142,11 @@ pub fn apply(mesh:&mut Mesh,z:u8,cm:u8)->Result<ReliefReport,Error>{
   assert_eq!(apply(&mut m,18,30).unwrap().source_faces,0);assert_eq!(apply(&mut m,22,0).unwrap().source_faces,0);
   assert_eq!(m.triangles().iter().map(|t|t.vertices).collect::<Vec<_>>(),snapshot);
   let t=Triangle{vertices:[[0.,0.,0.],[4.,0.,0.],[4.,4.,0.]],color:[80,100,60],order:1,lit:true,shadow:false};
-  m.add_draped(t).unwrap();let leaf=Triangle{vertices:[[0.,0.,1.],[4.,0.,1.],[4.,4.,1.]],..t};let uv=[[0.,0.],[1.,0.],[1.,1.]];m.add_foliage(leaf,uv).unwrap();
+  m.add_draped(t).unwrap();m.set_canopy_surface(m.triangles().len()-1,true);let leaf=Triangle{vertices:[[0.,0.,1.],[4.,0.,1.],[4.,4.,1.]],..t};let uv=[[0.,0.],[1.,0.],[1.,1.]];m.add_foliage(leaf,uv).unwrap();
   // Untagged estimated building should not become eligible.
   let unknown=[[20.,20.,5.],[24.,20.,5.],[24.,24.,5.]];m.roof_triangle(unknown,[100;3],4).unwrap();m.set_material_surface(4,Some(MaterialSurface{kind:BuildingMaterial::Tiles,uv,repeat_m:4.,strength:1.,night_emission:crate::engine::building_material::NightEmission::Off}));
   apply(&mut m,22,30).unwrap();let i=m.triangles().len()-3;
-  assert_eq!(m.triangles()[i].vertices,t.vertices);assert!(m.is_draped(i));
+  assert_eq!(m.triangles()[i].vertices,t.vertices);assert!(m.is_draped(i));assert!(m.is_canopy_surface(i));
   assert_eq!(m.triangles()[i+1].vertices,leaf.vertices);assert_eq!(m.foliage_uv(i+1),Some(uv));
   assert_eq!(m.triangles()[i+2].vertices,unknown);
  }

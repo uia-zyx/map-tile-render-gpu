@@ -38,7 +38,7 @@ jobs:
           if docker compose run --rm --no-deps -T renderer > "$dir/unready.log" 2>&1; then exit 1; fi
           grep -q 'No validated active regional generation' "$dir/unready.log"
           OSM_CACHE_MB=auto OSM_THREADS=auto docker compose --project-directory . -f import/compose.yml run --rm --build -T importer
-          docker compose --project-directory . -f import/compose.yml run --rm --no-deps -T --entrypoint python3 importer -m unittest -v test_regional_data test_import_auto
+          docker compose --project-directory . -f import/compose.yml run --rm --no-deps -T --entrypoint python3 importer -m unittest -v test_regional_data test_dem_capacity test_import_auto
           state() { docker compose exec -T db psql -XAt -U postgres -d regional -c 'SELECT manifest FROM region_control.active'; }
           generation() { state | python3 -c 'import json,sys; print(json.load(sys.stdin)["generation"])'; }
           first=$(generation)

@@ -1,5 +1,6 @@
 """Public HTTP proof for the real regional Compose service; no mocked database."""
 import json
+import copy
 import math
 from pathlib import Path
 import sys
@@ -67,6 +68,24 @@ for project_id in sorted(ids | scene_ids):
     assert request(prefix + "/healthz")["status"] == "ok"
     assert request(prefix + "/layers"), project_id
 assert len({d["title"] for d in drafts.values()}) == len(ids | scene_ids)
+# The fully materialized native regional drafts must differ in palette only,
+# not in sources, filters, visibility, layer order, dimensions or asset LOD.
+def scene_contract(draft):
+    value=copy.deepcopy(draft)
+    value.pop("title",None)
+    def scrub(nodes):
+        for node in nodes:
+            if node.get("children"):scrub(node["children"])
+            elif "style" in node:
+                s=node["style"]
+                for key in ("fill","stroke","point"):
+                    if isinstance(s.get(key),list):s[key][:3]=[0,0,0]
+                if isinstance(s.get("scene3d"),dict):s["scene3d"].pop("color",None)
+    scrub(value["nodes"])
+    return value
+canonical_scene=scene_contract(drafts["scene-natural"])
+for key in scene_ids:assert scene_contract(drafts[key])==canonical_scene,(key,"stock scene geometry/source mismatch")
+
 for key in scene_ids:
     scene = drafts[key]
     assert scene["direct_sql"] is True

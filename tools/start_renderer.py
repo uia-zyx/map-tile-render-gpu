@@ -772,7 +772,7 @@ def fresh_region_required(resolved: dict) -> bool:
         generation=pointer.read_text(encoding="ascii").strip()
         if not re.fullmatch(r"[a-f0-9]{16}",generation) or (root/generation).is_symlink() or not (root/generation).is_dir():raise LaunchError("Поколение active не подтверждено; прежние данные не изменены.")
         return False
-    if any(v.name!='.gitkeep' for v in root.iterdir()):raise LaunchError("Каталог поколений не пуст, но active отсутствует; используйте явный --import-only после проверки.")
+    if any(v.name!='.gitkeep' and not (v.name=='.dem-cache' and v.is_dir() and not v.is_symlink()) for v in root.iterdir()):raise LaunchError("Каталог поколений не пуст, но active отсутствует; используйте явный --import-only после проверки.")
     return True
 
 

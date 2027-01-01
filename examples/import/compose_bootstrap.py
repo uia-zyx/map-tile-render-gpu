@@ -130,7 +130,7 @@ def committed_generation():
             # actual importer takes its own lock and commits them.
             state=importer.read_state(cur)
             if state is None:
-                if any(p.name not in (".gitkeep",".keep") for p in root.iterdir()):
+                if any(p.name not in (".gitkeep",".keep") and not (p.name==".dem-cache" and p.is_dir() and not p.is_symlink()) for p in root.iterdir()):
                     raise RuntimeError("Database is empty but generation store is not; preserve both and inspect")
                 conn.rollback()
                 return None

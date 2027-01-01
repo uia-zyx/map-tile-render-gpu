@@ -1474,7 +1474,11 @@ impl Scene {
         // Do not impose a second arbitrary 20k count on admitted parts.
         anyhow::ensure!(options.source_detail||visible.len()<=20_000,"3D source part budget; zoom in");
         visible.sort_unstable_by_key(|i|i.order);
-        let mut terrain_work=0u64;let mut asset_budget=PlacementBudget::default();let mut canopy_work=0usize;
+        let mut terrain_work=0u64;let mut asset_budget=PlacementBudget::default();
+        // Transactional optional woodland geometry. A costly scatter is not
+        // allowed to erase the source polygon or leave partial placement.
+        let mut forest_mesh=r::Mesh::default();forest_mesh.set_dem_surface(mesh.dem_surface());
+        let mut forest_instances=0usize;let mut forest_models_limited=false;
         let mut vehicles=super::oblique_road::VehicleSampler::default();
         let vehicle_decoration=options.road_appearance.as_ref().and_then(|r|r.illustrative_vehicles_per_km).filter(|n|*n>0.&&tile.z>=super::oblique_road::VEHICLE_MIN_ZOOM&&terrain.is_none_or(|d|d.allows_grounding()));
         let vehicle_bounds=if vehicle_decoration.is_some(){
@@ -1582,10 +1586,11 @@ impl Scene {
                         stats.buildings+=1;
                     }
                     else {
-                        let coarse=options.source_detail&&options.assets.as_ref().is_some_and(|v|v.asset==super::scene_assets::Asset::ForestMix&&v.placement==Placement::Scatter&&tile.z<v.min_zoom);
-                        let painted=if coarse{super::scene_assets::paint_coarse_canopy(tri,[a,b,c,d],tile.z,color,order,mesh,&mut canopy_work)?}else{false};
-                        if painted{stats.canopy_aggregated+=1;}else{
-                            if coarse{stats.canopy_plain_fallback+=1;}
+                        let forest=options.assets.as_ref().is_some_and(|v|v.asset==super::scene_assets::Asset::ForestMix&&v.placement==Placement::Scatter);
+                        if forest{
+                            super::scene_assets::paint_canopy_surface(tri,color,order,mesh)?;
+                            stats.canopy_aggregated+=1;
+                        }else{
                             for p in tri.chunks_exact(3){mesh.triangle([[p[0][0],p[0][1],0.],[p[1][0],p[1][1],0.],[p[2][0],p[2][1],0.]],color,order,false)?;}
                         }
                         stats.surfaces+=1;
@@ -1594,8 +1599,21 @@ impl Scene {
                 Shape::Line(points) if paint.width>0.&&paint.stroke[3]>0.=>{
                     let color=options.color.unwrap_or_else(||rgb(paint.stroke));
                     let mut physical=false;
-                    if let Some(road)=&options.road_appearance {
-                        use super::oblique_road::{self,Hints,WidthSource};
+                    use super::oblique_road::{self,Hints,WidthSource,RoadAppearance};
+                    // Full-source optics uses physical metres for recognized
+                    // highway classes even without a separate authored road
+                    // material. A one-screen-pixel 2D style would otherwise
+                    // widen a footpath to 153 projected metres at zoom 10.
+                    // Do not infer roadway width for railway/barriers/other
+                    // arbitrary line layers, and never override explicit options.
+                    let implicit_road=RoadAppearance::default();
+                    let highway=road_tag_value(item,"highway").or_else(||feature_property(&item.properties,"category"))
+                        .and_then(|v|v.as_str());
+                    let road=options.road_appearance.as_ref().or_else(||{
+                        (options.source_detail&&highway.is_some_and(|class|oblique_road::class_width(class,false).is_some()))
+                            .then_some(&implicit_road)
+                    });
+                    if let Some(road)=road {
                         let val=|key:&str|road_tag_value(item,key).or_else(||feature_property(&item.properties,key));
                         let text=|key:&str|val(key).and_then(|v|v.as_str());
                         let width=val(&road.width_field).and_then(|v|v.as_f64().or_else(||v.as_str().and_then(oblique_road::parse_width)));
@@ -1662,12 +1680,22 @@ impl Scene {
                     Shape::Polygon{rings,..} if !is_building&&assets.placement==Placement::Scatter=>{
                         let [x0,y0]=item.bounds.lower();let [x1,y1]=item.bounds.upper();
                         let tile_bounds=tile.padded_bounds(asset_pad(assets,tile.z,y0.abs().max(y1.abs())).min(pad));
-                        if let Some(dem)=terrain.filter(|d|d.has_visibility()){
+                        let forest=assets.asset==super::scene_assets::Asset::ForestMix;
+                        if forest&&forest_models_limited{continue}
+                        let target=if forest{&mut forest_mesh}else{&mut *mesh};
+                        let result=if let Some(dem)=terrain.filter(|d|d.has_visibility()){
                             let culled=std::cell::Cell::new(0usize);
                             let contributes=|p,e|{let keep=asset_contribution(dem,assets,p,e)!=Contribution::Outside;if !keep{culled.set(culled.get()+1);}keep};
-                            stats.asset_instances+=asset_budget.scatter_grounded_filtered(assets,rings,tile_bounds,[x0,y0,x1,y1],tile.z,order,options.color,mesh,ground_sampler,Some(&contributes))?;
-                            stats.visibility_culled_assets+=culled.get();
-                        }else{stats.asset_instances+=asset_budget.scatter_grounded(assets,rings,tile_bounds,[x0,y0,x1,y1],tile.z,order,options.color,mesh,ground_sampler)?;}
+                            let result=asset_budget.scatter_grounded_filtered(assets,rings,tile_bounds,[x0,y0,x1,y1],tile.z,order,options.color,target,ground_sampler,Some(&contributes));
+                            stats.visibility_culled_assets+=culled.get();result
+                        }else{asset_budget.scatter_grounded(assets,rings,tile_bounds,[x0,y0,x1,y1],tile.z,order,options.color,target,ground_sampler)};
+                        match result{
+                            Ok(n)=>{if forest{forest_instances+=n;}else{stats.asset_instances+=n;}}
+                            Err(e) if forest&&(e.to_string().contains("3D vegetation placement budget")||e.to_string().contains("3D vegetation instance budget")||e.to_string().contains("3D triangle budget exceeded"))=>{
+                                forest_models_limited=true;forest_mesh=r::Mesh::default();forest_instances=0;
+                            }
+                            Err(e)=>return Err(e),
+                        }
                     },
                     Shape::Point(p) if assets.placement==Placement::Points=>{
                         let heading=feature_property(&item.properties,"heading_deg").and_then(numeric_property);
@@ -1685,6 +1713,14 @@ impl Scene {
                     },_=>{}
                 }
             }
+        }
+        if forest_models_limited||mesh.triangles().len().saturating_add(forest_mesh.triangles().len())>r::MAX_TRIANGLES{
+            stats.forest_model_limited_layers+=1;
+        }else{
+            for (i,t) in forest_mesh.triangles().iter().copied().enumerate(){
+                if let Some(uv)=forest_mesh.foliage_uv(i){mesh.add_foliage(t,uv)?;}else{mesh.add(t)?;}
+            }
+            stats.asset_instances+=forest_instances;
         }
         if vehicles.limited{stats.illustrative_vehicle_limited_layers+=1;}
         Ok(())

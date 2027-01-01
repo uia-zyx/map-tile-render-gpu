@@ -107,6 +107,25 @@ fn material_maps(kind:u32,level:u8)->Result<Option<(&'static str,[Vec<u8>;3])>>{
  image::codecs::png::PngEncoder::new(&mut encoded[2]).write_image(&orm,256,256,image::ExtendedColorType::Rgb8)?;
  Ok(Some((name,encoded)))
 }
+// Tile-local 256-sample canopy texture with one texel of world-space gutter.
+// Adjacent XYZ regions sample the same field on either side of their edge.
+// The texture is a synthetic reflectance multiplier; geometry/holes come
+// from native forest polygons, never from this raster.
+const CANOPY_TEX_SIDE:u32=258;
+const CANOPY_TEX_GAIN:f64=1.5;
+fn canopy_uv(bounds:[f64;4],p:Point3)->[f32;2]{
+ [((1.+(p[0]-bounds[0])*256./(bounds[2]-bounds[0]))/258.)as f32,((1.+(bounds[3]-p[1])*256./(bounds[3]-bounds[1]))/258.)as f32]
+}
+fn canopy_texture(bounds:[f64;4])->Result<Vec<u8>>{
+ use image::ImageEncoder;
+ let dx=(bounds[2]-bounds[0])/256.;let dy=(bounds[3]-bounds[1])/256.;let m=dx.max(dy);
+ let mut pixels=Vec::with_capacity((CANOPY_TEX_SIDE*CANOPY_TEX_SIDE*3)as usize);
+ for y in 0..CANOPY_TEX_SIDE{for x in 0..CANOPY_TEX_SIDE{
+  let factors=super::scene_assets::canopy_reflectance(bounds[0]+(f64::from(x)-0.5)*dx,bounds[3]-(f64::from(y)-0.5)*dy,m);
+  pixels.extend(factors.map(|f|(255.*f/CANOPY_TEX_GAIN).round().clamp(0.,255.)as u8));
+ }}
+ let mut encoded=Vec::new();image::codecs::png::PngEncoder::new(&mut encoded).write_image(&pixels,CANOPY_TEX_SIDE,CANOPY_TEX_SIDE,image::ExtendedColorType::Rgb8)?;Ok(encoded)
+}
 pub struct Export {pub glb:Vec<u8>,pub tileset:Value,pub triangles:usize}
 pub fn export(mesh:&Mesh,bounds:[f64;4],content_uri:&str)->Result<Export>{export_with_reference(mesh,bounds,content_uri,0.)}
 pub fn export_with_reference(mesh:&Mesh,bounds:[f64;4],content_uri:&str,reference_m:f64)->Result<Export>{
@@ -120,7 +139,7 @@ pub fn export_with_reference(mesh:&Mesh,bounds:[f64;4],content_uri:&str,referenc
  // cartography ground layers. This avoids treating every lit primitive as a
  // physical object: DEM draping deliberately marks overlays lit for shading.
  // Standard glTF readers need no proprietary extension to retain layer order.
- let mut groups:BTreeMap<(Option<u32>,Option<[u8;3]>,bool,Option<Profile>),Vec<_>>=BTreeMap::new();
+ let mut groups:BTreeMap<(Option<u32>,Option<[u8;3]>,bool,Option<Profile>,bool),Vec<_>>=BTreeMap::new();
  // Existing ground textures take precedence. Roof variants can have hundreds
  // of paint colors, so share a source texture only for genuinely opaque
  // normal imagery; otherwise preserve paint with bounded per-color textures.
@@ -138,12 +157,12 @@ pub fn export_with_reference(mesh:&Mesh,bounds:[f64;4],content_uri:&str,referenc
    if texture_colors.contains(&color)||texture_colors.len()<24{texture_colors.insert(color);image_color=Some(color);roof_imagery_triangles+=1;}
    else{image_color=None;roof_budget_omitted+=1;}
   }
-  let leaf=mesh.foliage_uv(index).is_some();let skin=if leaf||image_color.is_some(){None}else{mesh.material_surface(index).filter(|s|s.kind!=super::building_material::BuildingMaterial::Auto).map(profile)};
-  groups.entry((draped.then_some(t.order.min(128)),image_color,leaf,skin)).or_default().push((index,t));
+  let leaf=mesh.foliage_uv(index).is_some();let canopy=mesh.is_canopy_surface(index)&&image_color.is_none()&&!leaf;let skin=if leaf||image_color.is_some()||canopy{None}else{mesh.material_surface(index).filter(|s|s.kind!=super::building_material::BuildingMaterial::Auto).map(profile)};
+  groups.entry((draped.then_some(t.order.min(128)),image_color,leaf,skin,canopy)).or_default().push((index,t));
  }}
- let mut buffer=Vec::new();let mut views=Vec::new();let mut accessors=Vec::new();let mut primitives=Vec::new();let mut materials=Vec::new();let mut images=Vec::new();let mut textures=Vec::new();let mut image_by_color:BTreeMap<[u8;3],usize>=BTreeMap::new();let mut image_bytes=0usize;let mut leaf_texture_index=None;let mut material_textures:BTreeMap<(&str,u8),[usize;3]>=BTreeMap::new();
+ let mut buffer=Vec::new();let mut views=Vec::new();let mut accessors=Vec::new();let mut primitives=Vec::new();let mut materials=Vec::new();let mut images=Vec::new();let mut textures=Vec::new();let mut image_by_color:BTreeMap<[u8;3],usize>=BTreeMap::new();let mut image_bytes=0usize;let mut leaf_texture_index=None;let mut canopy_texture_index=None;let mut material_textures:BTreeMap<(&str,u8),[usize;3]>=BTreeMap::new();
  let(mut lo,mut hi)=([f64::INFINITY;3],[f64::NEG_INFINITY;3]);let mut count=0usize;
- for ((order,image_color,foliage,skin),group) in groups{
+ for ((order,image_color,foliage,skin,canopy),group) in groups{
   let photo=skin.filter(|(k,l)|*l>0&&source(*k).is_some());
   let mut pos=Vec::new();let mut norms=Vec::new();let mut colors=Vec::new();let mut uv=Vec::new();let(mut group_lo,mut group_hi)=([f64::INFINITY;3],[f64::NEG_INFINITY;3]);
   // Stable per saved-layer rank, not per-tile compacted rank: adjacent tiles
@@ -155,7 +174,7 @@ pub fn export_with_reference(mesh:&Mesh,bounds:[f64;4],content_uri:&str,referenc
    if bias!=0.{for q in &mut v{q[1]+=bias;}}
    let Some(n)=normal(v)else{continue};
    if count+3>MAX_VERTICES{bail!("live 3D vertex budget exceeded; zoom in")};count+=3;
-   for (vertex,xyz) in v.into_iter().enumerate(){if foliage{let q=[p[0],p[i],p[i+1]][vertex];for u in clipped_uv(q,t.vertices,mesh.foliage_uv(index).expect("leaf card group")){uv.extend(u.to_le_bytes());}}else if photo.is_some(){let q=[p[0],p[i],p[i+1]][vertex];for u in clipped_uv(q,t.vertices,mesh.material_surface(index).expect("PBR group").uv){uv.extend(u.to_le_bytes());}}else if image_color.is_some(){let q=[p[0],p[i],p[i+1]][vertex];for u in mesh.imagery().expect("group texture").uv(q[0],q[1]){uv.extend(u.to_le_bytes());}}for j in 0..3{let f=xyz[j] as f32;group_lo[j]=group_lo[j].min(f as f64);group_hi[j]=group_hi[j].max(f as f64);pos.extend(f.to_le_bytes());norms.extend((n[j]as f32).to_le_bytes());colors.extend(if image_color.is_some(){1f32}else{(linear(t.color[j])*(1.+photo.map_or(0.,|(_,l)|0.315*f32::from(l)/4.))).min(1.)}.to_le_bytes());}}
+   for (vertex,xyz) in v.into_iter().enumerate(){if foliage{let q=[p[0],p[i],p[i+1]][vertex];for u in clipped_uv(q,t.vertices,mesh.foliage_uv(index).expect("leaf card group")){uv.extend(u.to_le_bytes());} }else if canopy{let q=[p[0],p[i],p[i+1]][vertex];for u in canopy_uv(bounds,q){uv.extend(u.to_le_bytes());}}else if photo.is_some(){let q=[p[0],p[i],p[i+1]][vertex];for u in clipped_uv(q,t.vertices,mesh.material_surface(index).expect("PBR group").uv){uv.extend(u.to_le_bytes());}}else if image_color.is_some(){let q=[p[0],p[i],p[i+1]][vertex];for u in mesh.imagery().expect("group texture").uv(q[0],q[1]){uv.extend(u.to_le_bytes());}}for j in 0..3{let f=xyz[j] as f32;group_lo[j]=group_lo[j].min(f as f64);group_hi[j]=group_hi[j].max(f as f64);pos.extend(f.to_le_bytes());norms.extend((n[j]as f32).to_le_bytes());colors.extend(if image_color.is_some(){1f32}else{(linear(t.color[j])*(if canopy{CANOPY_TEX_GAIN.powf(2.2) as f32}else{1.+photo.map_or(0.,|(_,l)|0.315*f32::from(l)/4.)})).min(1.)}.to_le_bytes());}}
   }}
   let n=pos.len()/12;if n==0{continue}
   for j in 0..3{lo[j]=lo[j].min(group_lo[j]);hi[j]=hi[j].max(group_hi[j]);}
@@ -168,7 +187,7 @@ pub fn export_with_reference(mesh:&Mesh,bounds:[f64;4],content_uri:&str,referenc
   let mat=materials.len();let mut material=json!({"doubleSided":true,"pbrMetallicRoughness":{"baseColorFactor":[1,1,1,1],"metallicFactor":0,"roughnessFactor":0.9}});
   if let Some(o)=order{material["extras"]=json!({"rustmapDrapeOrder":o,"displayElevationBiasMetres":bias});}
   let mut attrs=json!({"POSITION":first,"NORMAL":first+1,"COLOR_0":first+2});
-  if foliage||image_color.is_some()||photo.is_some(){
+  if foliage||image_color.is_some()||photo.is_some()||canopy{
    let uv_view=views.len();views.push(json!({"buffer":0,"byteOffset":buffer.len(),"byteLength":uv.len(),"target":34962}));buffer.extend(uv);
    let uv_accessor=accessors.len();accessors.push(json!({"bufferView":uv_view,"componentType":5126,"count":n,"type":"VEC2"}));attrs["TEXCOORD_0"]=json!(uv_accessor);
   }
@@ -180,6 +199,13 @@ pub fn export_with_reference(mesh:&Mesh,bounds:[f64;4],content_uri:&str,referenc
    material["pbrMetallicRoughness"]["baseColorTexture"]=json!({"index":tex,"texCoord":0});
    material["alphaMode"]=json!("MASK");material["alphaCutoff"]=json!(super::scene_assets::LEAF_ALPHA_CUTOFF);
    material["extras"]=json!({"rustmapLeafCutout":true,"source":"Poly Haven CC0 derivative"});
+  }else if canopy{
+   let tex=if let Some(v)=canopy_texture_index{v}else{
+    let encoded=canopy_texture(bounds)?;let view=views.len();views.push(json!({"buffer":0,"byteOffset":buffer.len(),"byteLength":encoded.len()}));buffer.extend(encoded);align(&mut buffer,0);
+    let tex=textures.len();images.push(json!({"bufferView":view,"mimeType":"image/png","name":"Synthetic continuous forest canopy reflectance"}));textures.push(json!({"source":tex,"sampler":0}));canopy_texture_index=Some(tex);tex
+   };
+   material["pbrMetallicRoughness"]["baseColorTexture"]=json!({"index":tex,"texCoord":0});
+   material["extras"]["rustmapSyntheticCanopy"]=json!(true);
   }else if let Some(color)=image_color{
    let tex=if let Some(&v)=image_by_color.get(&color){v}else{
     let im=mesh.imagery().expect("group texture");
@@ -229,6 +255,7 @@ pub fn export_with_reference(mesh:&Mesh,bounds:[f64;4],content_uri:&str,referenc
  if count==0{bail!("region has no supported 3D geometry")}
  let mut root=json!({"asset":{"version":"2.0","generator":"RustMap Studio · live experimental 3D"},"scene":0,"scenes":[{"nodes":[0]}],"nodes":[{"mesh":0}],"meshes":[{"primitives":primitives}],"materials":materials,"buffers":[{"byteLength":buffer.len()}],"bufferViews":views,"accessors":accessors,"extras":{"verticalReference":"source-relative vertices, source elevation reference restored in tileset; no independent ellipsoid datum correction","referenceMetres":reference_m,"cartographicDisplayBias":"2 centimetres per saved layer rank; none for physical terrain and raised objects"}});
  if !textures.is_empty(){root["images"]=json!(images);root["textures"]=json!(textures);root["samplers"]=json!([{"magFilter":9729,"minFilter":9987,"wrapS":33071,"wrapT":33071},{"magFilter":9729,"minFilter":9987,"wrapS":10497,"wrapT":10497}]);if !image_by_color.is_empty(){root["extras"]["imagery"]=json!("georeferenced raster projected on measured terrain; optional source-colored roofs; not synthetic satellite");}if leaf_texture_index.is_some(){root["extras"]["foliage"]=json!("Alpha-tested photographed leaf atlas; illustrative canopy, not surveyed species");}}
+ if canopy_texture_index.is_some(){root["extras"]["forestCanopy"]=json!("Synthetic continuous whole-canopy reflectance on exact source forest polygons; not measured imagery or surveyed crowns");}
  if !material_textures.is_empty(){root["extras"]["buildingMaterials"]=json!({"source":"Poly Haven CC0 256px derivatives; illustrative, not surveyed material observations","textureSets":material_textures.len(),"strengthQuantization":0.25,"unsupported":"analytic shaders, height parallax, transparency, rotated stochastic texture blend"});}
  if mesh.imagery_roofs(){root["extras"]["roofImagery"]=json!({"requested":true,"texturedSourceTriangles":roof_imagery_triangles,"materialBudgetOmittedSourceTriangles":roof_budget_omitted});}
  let mut pos=buffer;
@@ -283,6 +310,13 @@ pub fn export_with_reference(mesh:&Mesh,bounds:[f64;4],content_uri:&str,referenc
   assert_eq!(j["images"].as_array().unwrap().len(),1);assert_eq!(j["textures"].as_array().unwrap().len(),1);
   let p=j["meshes"][0]["primitives"].as_array().unwrap();
   assert_eq!(p.iter().filter(|v|!v["attributes"]["TEXCOORD_0"].is_null()).count(),1);
+ }
+ #[test]fn universal_canopy_live_texture_and_gutter_match(){
+  let bounds=[0.,0.,1024.,1024.];let mut mesh=Mesh::default();super::super::scene_assets::paint_canopy_surface(&[[0.,0.],[1024.,0.],[0.,1024.]],[55,95,58],1,&mut mesh).unwrap();
+  let glb=export(&mesh,bounds,"model.glb").unwrap().glb;let n=u32::from_le_bytes(glb[12..16].try_into().unwrap())as usize;let j:Value=serde_json::from_slice(&glb[20..20+n]).unwrap();
+  assert_eq!(j["images"].as_array().unwrap().len(),1);assert!(!j["extras"]["forestCanopy"].is_null());assert!(!j["meshes"][0]["primitives"][0]["attributes"]["TEXCOORD_0"].is_null());
+  let a=image::load_from_memory(&canopy_texture(bounds).unwrap()).unwrap().to_rgb8();let b=image::load_from_memory(&canopy_texture([1024.,0.,2048.,1024.]).unwrap()).unwrap().to_rgb8();
+  for y in 0..258{assert_eq!(a.get_pixel(256,y),b.get_pixel(0,y));assert_eq!(a.get_pixel(257,y),b.get_pixel(1,y));}
  }
  #[test]fn leaf_cards_export_mask_texture_and_clipped_uv(){
   use super::super::oblique_raster::Triangle;

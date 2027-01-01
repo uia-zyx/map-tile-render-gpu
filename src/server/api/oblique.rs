@@ -30,7 +30,7 @@ impl Backend{
   // Scope also includes the saved project revision; explicit material/style
   // lineage ensures no accidental CPU/GPU or material cache aliases.
   for i in ids{let cfg=&app.layers[*i].cfg;h.update((*i as u64).to_le_bytes());h.update(serde_json::to_vec(&cfg.style)?);
-   if cfg.style.scene3d.as_ref().and_then(|s|s.assets.as_ref()).is_some_and(|a|matches!(a.asset,map_tile_render_gpu::engine::scene_assets::Asset::ForestMix|map_tile_render_gpu::engine::scene_assets::Asset::Oak|map_tile_render_gpu::engine::scene_assets::Asset::Broadleaf|map_tile_render_gpu::engine::scene_assets::Asset::Bush|map_tile_render_gpu::engine::scene_assets::Asset::MeadowMix)){h.update(b"rounded-cutout-canopy-v1");}
+   if cfg.style.scene3d.as_ref().and_then(|s|s.assets.as_ref()).is_some_and(|a|matches!(a.asset,map_tile_render_gpu::engine::scene_assets::Asset::ForestMix|map_tile_render_gpu::engine::scene_assets::Asset::Oak|map_tile_render_gpu::engine::scene_assets::Asset::Broadleaf|map_tile_render_gpu::engine::scene_assets::Asset::Bush|map_tile_render_gpu::engine::scene_assets::Asset::MeadowMix)){h.update(b"rounded-cutout-canopy-v1");}if cfg.style.scene3d.as_ref().and_then(|s|s.assets.as_ref()).is_some_and(|a|matches!(a.asset,map_tile_render_gpu::engine::scene_assets::Asset::ForestMix)){h.update(b"continuous-world-canopy-v1");}
    if cfg.style.scene3d.as_ref().and_then(|s|s.assets.as_ref()).is_some_and(|a|a.asset==map_tile_render_gpu::engine::scene_assets::Asset::Streetlight){h.update(b"streetlight-full-model-v1");}
   }
   Ok(h.finalize().into())
@@ -152,16 +152,23 @@ fn key(tile:Tile,ids:&[usize],camera:r::Camera,night:bool,fallback:u16,render_st
  tile_cache::Key::Oblique{version:VERSION,tile,layers:ids.to_vec(),tilt:camera.tilt,azimuth:camera.azimuth,night,fallback,render_stamp,source_stamp:stamp}
 }
 fn reduced_stamp(base:[u8;32])->[u8;32]{use sha2::{Digest,Sha256};let mut h=Sha256::new();h.update(base);h.update(b"reduced-decoration-v1");h.finalize().into()}
-fn flat_preview_stamp(base:[u8;32])->[u8;32]{use sha2::{Digest,Sha256};let mut h=Sha256::new();h.update(base);h.update(b"dem-no-measured-facets-vector-preview-v2-road-winding");h.finalize().into()}
+fn flat_preview_stamp(base:[u8;32])->[u8;32]{use sha2::{Digest,Sha256};let mut h=Sha256::new();h.update(base);h.update(b"dem-no-measured-facets-vector-preview-v3-physical-source");h.finalize().into()}
 fn update_terrain_stamp(h:&mut sha2::Sha256,dem:Option<&[u8;32]>){use sha2::Digest;if let Some(d)=dem{h.update(d)}else{h.update(b"flat");h.update(b"flat-road-upward-winding-v1")}}
 async fn cached_with_detail(app:&Shared,full:&tile_cache::Key,reduced:&tile_cache::Key)->Option<(Arc<Vec<u8>>,&'static str)>{
  if let Some(hit)=cached(app,full).await{return Some((hit,"full"))}
  cached(app,reduced).await.map(|hit|(hit,"reduced-decoration"))
 }
-// Only map geometry is retained when the selected DEM cannot provide a
-// measured facet. No heights, rigid assets, surface displacement or textures
-// are invented in the flat vector preview.
-fn flat_preview_style(style:&mut map_tile_render_gpu::engine::geometry::Style){
+// Legacy cartographic layers retain only map geometry without a measured
+// facet. Explicit complete-source scenes retain source heights and selected
+// illustrative models, with no measured terrain datum or invented relief.
+fn flat_preview_style(style:&mut map_tile_render_gpu::engine::geometry::Style,building_hint:&mut bool){
+ // A missing DEM facet is not a missing vector source. Original-source
+ // optical projects retain authorized structure heights, road widths and
+ // vegetation on an explicitly flat (unmeasured) datum. The full-detail
+ // SQL path rejects clipped Tegola generations before arriving here.
+ // Leave the conservative flattening of ordinary/cartographic layers intact.
+ if style.scene3d.as_ref().is_some_and(|s|s.source_detail){return}
+ *building_hint=false;
  let mut opts=style.scene3d.take().unwrap_or_default();
  opts.role=Role::Ground;opts.assets=None;opts.building_appearance=None;opts.fixed_height_m=None;if let Some(road)=&mut opts.road_appearance{road.illustrative_vehicles_per_km=None;}opts.material=Some(PbrMaterial::preset(MaterialKind::Unlit));style.scene3d=Some(opts);
 }
@@ -245,7 +252,7 @@ pub(super) async fn tile(State(app):State<Shared>,AxPath((z,x,y)):AxPath<(u8,u32
  let terrain_surface=dem.as_ref().map(terrain::ObliqueDem::surface_kind).unwrap_or("none");
  let terrain_grounding=dem.as_ref().map(terrain::ObliqueDem::grounding_mode).unwrap_or("flat");
  if real_imagery&&dem.is_none(){return Err(work_limit("3D georeferenced imagery requires a measured DEM"));}
- let render_stamp={use sha2::{Digest,Sha256};let mut h=Sha256::new();h.update(b"physical-dem-v2-flat-preview");h.update(material_stamp);if light==r::Lighting::Night{h.update(b"facade-window-emission-v1");}if local_lamps{h.update(b"street-lamp-direct-v1");if weather.weather==2&&weather.intensity>0{h.update(b"street-lamp-single-scattering-v1");}}if full_source{h.update(b"coarse-canopy-v1-source-reserved-single-tile");}if !light.is_legacy(){h.update(b"solar-directional-water-haze-v1");h.update(p.lighting.as_bytes());}if raytrace{h.update(b"cpu-bvh-photoscan-pbr-v3-foliage-transmission");if light==r::Lighting::Night{h.update(b"ray-night-direct-tint-v1");}h.update([p.shadow,p.shadow_softness,p.ambient]);h.update(p.ray_relief.to_le_bytes());}if real_imagery{h.update(imagery.stamp(&app).map_err(fail)?);if p.imagery_roofs{h.update(b"roof-source-projection-v1");}}
+ let render_stamp={use sha2::{Digest,Sha256};let mut h=Sha256::new();h.update(b"physical-dem-v2-flat-preview");h.update(material_stamp);if light==r::Lighting::Night{h.update(b"facade-window-emission-v1");}if local_lamps{h.update(b"street-lamp-direct-v1");if weather.weather==2&&weather.intensity>0{h.update(b"street-lamp-single-scattering-v1");}}if full_source{h.update(b"coarse-canopy-v1-source-reserved-single-tile");h.update(b"full-source-physical-highway-v1");}if !light.is_legacy(){h.update(b"solar-directional-water-haze-v1");h.update(p.lighting.as_bytes());}if raytrace{h.update(b"cpu-bvh-photoscan-pbr-v3-foliage-transmission");if light==r::Lighting::Night{h.update(b"ray-night-direct-tint-v1");}h.update([p.shadow,p.shadow_softness,p.ambient]);h.update(p.ray_relief.to_le_bytes());}if real_imagery{h.update(imagery.stamp(&app).map_err(fail)?);if p.imagery_roofs{h.update(b"roof-source-projection-v1");}}
  if geometry_relief_cm>0{h.update(b"supplied-roof-pinned-geometry-relief-v1");h.update([geometry_relief_cm]);h.update(include_bytes!("../../engine/material_assets/roof_tiles-height-ao.png"));h.update(include_bytes!("../../engine/material_assets/concrete_wall_005-height-ao.png"));}
  update_terrain_stamp(&mut h,dem.as_ref().map(|d|&d.identity));if sensor.mode!=0{h.update(b"synthetic-optical-v5");h.update(sensor.bytes());}h.update(aa_samples.to_le_bytes());if light_options.quality!=0{h.update(b"geometry-lighting-v1");h.update(light_options.bytes());}if weather.active(){h.update(b"volumetric-cloud-v9-continuous-lod-warp");h.update(weather.bytes());h.update([cloud_type as u8]);}let result:[u8;32]=h.finalize().into();result};
  let policy=if imagery.versioned(){composite::final_source_stamp(&app,t,&ids).ok()}else{None};
@@ -290,16 +297,22 @@ pub(super) async fn tile(State(app):State<Shared>,AxPath((z,x,y)):AxPath<(u8,u32
  let image_grid=imagery.warp(&app,view.padded_bounds(pad),z).await?;
  checkpoint()?;
  let (mut scenes,flat_clipped,sql_halo_fallbacks)=prepare_scenes(&app,view,pad,&ids,true,flat_preview).await?;
- if flat_preview{for (_,style,hint,_) in &mut scenes{flat_preview_style(style);*hint=false;}}
+ if flat_preview{for (_,style,hint,_) in &mut scenes{flat_preview_style(style,hint);}}
  let (terrain_kind,terrain_surface,terrain_grounding)=if flat_preview{("flat-preview","none","no-measured-facets")}else{(terrain_kind,terrain_surface,terrain_grounding)};
  let fallback=p.fallback_height;let roof_imagery=p.imagery_roofs;let ray_relief=p.ray_relief;let worker_backend=backend.clone();
  checkpoint()?;
+ // The cold mutex and render permit remain held through the native worker.
+ // Only the flat legacy CPU raster has no BVH/upload/DEM clip allocations.
+ // Account for actual available memory after source preparation; other
+ // 3D backends retain their existing tested bound.
+ let mesh_budget=if full_source&&dem.is_none()&&geometry_relief_cm==0&&!local_lamps&&light.is_legacy()
+     &&light_options.quality==0&&matches!(backend,Backend::Cpu){admission::full_source_raster_mesh_bytes()}else{0};
  let worker_cancel=admission::client_cancellation();
  let worker=tokio::task::spawn_blocking(move||->anyhow::Result<_>{
     let _permit=permit;
     native_checkpoint(worker_cancel.as_deref())?;
     let build_mesh=|reduced:bool|->anyhow::Result<_>{
-        let mut mesh=r::Mesh::default();if geometry_relief_cm>0{mesh.enable_roof_relief();}let mut stats=SceneStats::default();let mut palette=MaterialPalette::new();
+        let mut mesh=r::Mesh::for_full_source_raster(mesh_budget);if geometry_relief_cm>0{mesh.enable_roof_relief();}let mut stats=SceneStats::default();let mut palette=MaterialPalette::new();
         if let Some(im)=image_grid.as_ref(){mesh.set_imagery(im.clone());mesh.set_imagery_roofs(roof_imagery);}
         let terrain_faces=if let Some(d)=&terrain_grid{palette.insert(0,PbrMaterial::preset(MaterialKind::Ground));d.append_with_occluders(&mut mesh,[166,170,144],(light_options.quality!=0||raytrace||!light.is_legacy())&&light_options.shadow!=0&&light.is_daylight())?}else{0};
         for (scene,style,hint,order) in &scenes{
@@ -309,7 +322,7 @@ pub(super) async fn tile(State(app):State<Shared>,AxPath((z,x,y)):AxPath<(u8,u32
              if let Some(appearance)=&mut opts.building_appearance{appearance.facade_windows=false;appearance.roof_texture=false;}
              // Keep every mapped model and placement. Select cheaper existing
              // model LOD where representable, never suppress measured positions.
-             if opts.source_detail&&opts.assets.as_ref().is_some_and(|a|a.asset==map_tile_render_gpu::engine::scene_assets::Asset::ForestMix&&a.placement==map_tile_render_gpu::engine::scene_assets::Placement::Scatter&&z<a.min_zoom){opts.assets=None;}
+             // Keep woodland surface metadata even when optional model decoration is reduced.
              if let Some(assets)=&mut opts.assets{assets.detail_zoom=22;}
              // Optional illustrative traffic may be omitted on a reduced
              // budget retry; real mapped road features remain unchanged.
@@ -326,7 +339,7 @@ pub(super) async fn tile(State(app):State<Shared>,AxPath((z,x,y)):AxPath<(u8,u32
         Ok((mesh,stats,palette,terrain_faces))
     };
     let ((mut mesh,stats,palette,terrain_faces),detail_profile)=match build_mesh(false){
-      Ok(v)=>{let detail=if flat_preview{"flat-vector-preview"}else if v.1.canopy_plain_fallback!=0||v.1.illustrative_vehicle_limited_layers!=0{"reduced-decoration"}else{"full"};(v,detail)},
+      Ok(v)=>{let detail=if flat_preview{"flat-vector-preview"}else if v.1.canopy_plain_fallback!=0||v.1.forest_model_limited_layers!=0||v.1.illustrative_vehicle_limited_layers!=0{"reduced-decoration"}else{"full"};(v,detail)},
       Err(e) if geometry_relief_cm==0&&!flat_preview&&(e.to_string().contains("3D triangle budget exceeded")||e.to_string().contains("DEM overlay clipping budget exceeded"))=>{
         tracing::debug!(target:"map_tile_render_gpu::oblique","retry with reduced illustrative mesh decoration");
         (build_mesh(true)?,"reduced-decoration")
@@ -375,7 +388,7 @@ pub(super) async fn tile(State(app):State<Shared>,AxPath((z,x,y)):AxPath<(u8,u32
         let mut rgba=Vec::with_capacity(256*256*4);for iy in 0..256{let offset=((dy as usize*256+iy)*size+dx as usize*256)*4;rgba.extend_from_slice(&rgba_source[offset..offset+1024]);}
         result.push((Tile::new(z,view.x+dx,view.y+dy)?,Arc::new(png(&rgba)?)));
     }}
-    tracing::debug!(target:"map_tile_render_gpu::oblique",elapsed_ms=render_started.elapsed().as_secs_f64()*1000.,backend=worker_backend.label(),triangles,?submitted,?tested,?uploaded,buildings=stats.buildings,trees=stats.trees,supplied_height=stats.supplied_height,estimated_height=stats.estimated_height,inferred_levels=stats.inferred_levels,height_capped=stats.height_capped,terrain_faces,terrain_skipped=stats.terrain_skipped,road_width_tagged=stats.road_width_tagged,road_width_lanes=stats.road_width_lanes,road_width_estimated=stats.road_width_estimated,road_marking_segments=stats.road_marking_segments,asset_instances=stats.asset_instances,illustrative_vehicles=stats.illustrative_vehicles,illustrative_vehicle_limited_layers=stats.illustrative_vehicle_limited_layers,streetlight_models=stats.streetlight_models,canopy_aggregated=stats.canopy_aggregated,canopy_plain_fallback=stats.canopy_plain_fallback,flat_clipped,actual_samples,visibility_culled_features=stats.visibility_culled_features,visibility_culled_assets=stats.visibility_culled_assets,shadow_only_buildings=stats.shadow_only_buildings,geometry_relief_faces=relief_report.source_faces,geometry_relief_added=relief_report.added_triangles,detail_profile,"oblique 3D render");Ok((result,actual_samples,detail_profile,relief_report))
+    tracing::debug!(target:"map_tile_render_gpu::oblique",elapsed_ms=render_started.elapsed().as_secs_f64()*1000.,backend=worker_backend.label(),triangles,mesh_triangle_limit=mesh.triangle_limit(),mesh_reserved_bytes=mesh.reserved_triangle_bytes(),?submitted,?tested,?uploaded,buildings=stats.buildings,trees=stats.trees,supplied_height=stats.supplied_height,estimated_height=stats.estimated_height,inferred_levels=stats.inferred_levels,height_capped=stats.height_capped,terrain_faces,terrain_skipped=stats.terrain_skipped,road_width_tagged=stats.road_width_tagged,road_width_lanes=stats.road_width_lanes,road_width_estimated=stats.road_width_estimated,road_marking_segments=stats.road_marking_segments,asset_instances=stats.asset_instances,illustrative_vehicles=stats.illustrative_vehicles,illustrative_vehicle_limited_layers=stats.illustrative_vehicle_limited_layers,streetlight_models=stats.streetlight_models,canopy_aggregated=stats.canopy_aggregated,canopy_plain_fallback=stats.canopy_plain_fallback,forest_model_limited_layers=stats.forest_model_limited_layers,flat_clipped,actual_samples,visibility_culled_features=stats.visibility_culled_features,visibility_culled_assets=stats.visibility_culled_assets,shadow_only_buildings=stats.shadow_only_buildings,geometry_relief_faces=relief_report.source_faces,geometry_relief_added=relief_report.added_triangles,detail_profile,"oblique 3D render");Ok((result,actual_samples,detail_profile,relief_report))
  }).await;
  checkpoint()?;
  let (outputs,actual_samples,detail_profile,relief_report)=worker.map_err(|_|work_limit("3D worker failed"))?.map_err(|e|work_limit(e.to_string()))?;
@@ -429,7 +442,7 @@ pub(super) async fn live(State(app):State<Shared>,AxPath((z,x,y,file)):AxPath<(u
  let image_grid=imagery.warp(&app,view.padded_bounds(pad),z).await?;
  checkpoint()?;
  let (mut scenes,flat_clipped,sql_halo_fallbacks)=prepare_scenes(&app,view,pad,&ids,true,flat_preview).await?;
- if flat_preview{for (_,style,hint,_) in &mut scenes{flat_preview_style(style);*hint=false;}}
+ if flat_preview{for (_,style,hint,_) in &mut scenes{flat_preview_style(style,hint);}}
  // The selected immutable source remains authoritative. Explicitly authorized
  // SQL halo fallback uses whole features, never artificial tile-edge rings.
  let source_maxzoom=if !app.direct_sql&&ids.iter().any(|&i|app.layers[i].scene.is_none()&&tegola_live::required(&app,&app.layers[i])){app.tegola.as_ref().map(|rt|rt.maxzoom())}else{None};
@@ -492,10 +505,38 @@ mod overview_coverage_tests{
  #[test]fn no_measured_facets_preview_is_flat_and_cache_isolated(){
   use map_tile_render_gpu::engine::{geometry::Style,oblique_scene::SceneStyle,scene_assets::AssetPlacement,building_appearance::BuildingAppearance};
   let mut style=Style{scene3d:Some(SceneStyle{role:Role::Building,fixed_height_m:Some(20.),assets:Some(AssetPlacement::default()),building_appearance:Some(BuildingAppearance::default()),..Default::default()}),..Default::default()};
-  flat_preview_style(&mut style);
+  let mut hint=true;flat_preview_style(&mut style,&mut hint);assert!(!hint);
   let opts=style.scene3d.unwrap();assert_eq!(opts.role,Role::Ground);assert!(opts.assets.is_none()&&opts.building_appearance.is_none()&&opts.fixed_height_m.is_none());
   assert_eq!(opts.material.unwrap().kind,MaterialKind::Unlit);
   let stamp=[19;32];assert_ne!(flat_preview_stamp(stamp),stamp);assert_ne!(flat_preview_stamp(stamp),reduced_stamp(stamp));
+ }
+ #[test]fn no_measured_facets_retains_authorized_physical_source_detail(){
+  use map_tile_render_gpu::engine::{geometry::{Scene,Style},oblique_scene::SceneStyle,oblique_road::RoadAppearance,scene_assets::{Asset,AssetPlacement,Placement}};
+  let feature=|category:&str,geometry:serde_json::Value|serde_json::json!({"type":"Feature","properties":{"category":category,"highway":category,"height":"8","width":"5"},"geometry":geometry});
+  let polygon=serde_json::json!({"type":"Polygon","coordinates":[[[0.0001,0.0001],[0.001,0.0001],[0.001,0.001],[0.0001,0.001],[0.0001,0.0001]]]});
+  let line=serde_json::json!({"type":"LineString","coordinates":[[-0.001,0.0003],[0.001,0.0003]]});
+  let point=serde_json::json!({"type":"Point","coordinates":[0.0002,0.0002]});
+  let cases=[
+   (feature("building",polygon.clone()),SceneStyle{role:Role::Building,source_detail:true,fixed_height_m:Some(9.),..Default::default()},true),
+   (feature("residential",line.clone()),SceneStyle{role:Role::Ground,source_detail:true,road_appearance:Some(RoadAppearance::default()),..Default::default()},false),
+   (feature("tree",point),SceneStyle{role:Role::Tree,source_detail:true,assets:Some(AssetPlacement{asset:Asset::Oak,placement:Placement::Points,min_zoom:17,detail_zoom:18,..Default::default()}),..Default::default()},false),
+   (feature("footway",line),SceneStyle{role:Role::Ground,source_detail:true,road_appearance:Some(RoadAppearance::default()),..Default::default()},false),
+   (feature("forest",polygon),SceneStyle{role:Role::Ground,source_detail:true,assets:Some(AssetPlacement{asset:Asset::ForestMix,placement:Placement::Scatter,min_zoom:15,detail_zoom:18,..Default::default()}),..Default::default()},false),
+  ];
+  for z in 10..=13{
+   let tile=Tile::new(z,1<<(z-1),(1<<(z-1))-1).unwrap();
+   let mut stats=SceneStats::default();let mut mesh=r::Mesh::default();
+   for (raw,opts,building) in &cases{
+    let scene=Scene::new(serde_json::from_value(raw.clone()).unwrap()).unwrap();
+    let original:Style=serde_json::from_value(serde_json::json!({"width":1.,"fill":[0.6,0.5,0.4,1.],"stroke":[0.5,0.4,0.3,1.],"generalize":true,"feature_zoom":{"field":"category","default_range":[21,22],"categories":{}},"scene3d":opts})).unwrap();
+    let mut fallback=original.clone();let mut hint=*building;flat_preview_style(&mut fallback,&mut hint);
+    assert_eq!(hint,*building);assert_eq!(serde_json::to_value(&fallback).unwrap(),serde_json::to_value(&original).unwrap());
+    let a=scene.vertices(tile,&fallback).unwrap();let b=scene.vertices(tile,&original).unwrap();assert_eq!(bytemuck::cast_slice::<_,u8>(&a),bytemuck::cast_slice::<_,u8>(&b));
+    scene.append_oblique_mesh(tile,32.,&fallback,hint,10.,1,&mut mesh,&mut stats).unwrap();
+   }
+   assert_eq!(stats.buildings,1,"z{z}");assert_eq!(stats.roads,2,"z{z}");assert_eq!(stats.road_width_tagged,2,"z{z}");assert_eq!(stats.trees+stats.asset_instances,1,"z{z}");assert_eq!(stats.surfaces,1,"z{z}");
+   assert!(mesh.triangles().iter().any(|t|!t.shadow&&t.vertices.iter().any(|p|p[2]>0.)),"z{z} source heights lost");
+  }
  }
  #[test]fn road_winding_revisions_only_invalidate_flat_and_fallback_tiles(){
   use sha2::{Digest,Sha256};

@@ -166,8 +166,9 @@ impl TerrainGrid {
     /// Clip existing road or non-building polygon triangles to each valid
     /// terrain facet. Scope is bounded by the triangle budget and clip work.
     pub fn drape(&self,mesh:&mut Mesh,start:usize,work:&mut u64)->Result<(),Error>{
+        let markers:Vec<_>=(start..mesh.triangles().len()).map(|i|mesh.is_canopy_surface(i)).collect();
         let original=mesh.take_tail(start);
-        for t in original{
+        for (t,canopy) in original.into_iter().zip(markers){
             if t.shadow{continue}
             let xy=t.vertices.map(|p|[p[0],p[1]]);
             let range=|axis:usize,n:usize|{
@@ -187,7 +188,7 @@ impl TerrainGrid {
                     for i in 1..poly.len()-1{
                         let [a,mut b,mut c]=[poly[0],poly[i],poly[i+1]];
                         let area=cross(a,b,c);if area.abs()<1e-10{continue}if area<0.{std::mem::swap(&mut b,&mut c)}
-                        let vertices=[vertex(a),vertex(b),vertex(c)];if self.visible(vertices){mesh.add_draped(Triangle{vertices,lit:true,..t})?;}
+                        let vertices=[vertex(a),vertex(b),vertex(c)];if self.visible(vertices){mesh.add_draped(Triangle{vertices,lit:true,..t})?;mesh.set_canopy_surface(mesh.triangles().len()-1,canopy);}
                     }
                 }
             }}

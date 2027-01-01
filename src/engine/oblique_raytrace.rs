@@ -290,7 +290,7 @@ pub fn apply_street_lighting(mesh:&Mesh,rect:TileRect,camera:Camera,light:Lighti
   let Some(hit)=bvh.trace(ray,limit,None,false,&mut metrics.tested_work)?else{continue};
   if mesh.material_surface(hit.index).is_some_and(|s|s.night_emission!=super::building_material::NightEmission::Off){continue}
   let point=ray.at(hit.t);let normal=if dot(hit.normal,dir)>0.{mul(hit.normal,-1.)}else{hit.normal};
-  let albedo=base_color(mesh,hit,point).map(linear);
+  let albedo=base_color(mesh,hit,point,m).map(linear);
   let rgb=lamps.reflected(candidates,point,normal,albedo,hit.index,&bvh,&mut metrics.tested_work,&mut metrics.visibility_rays)?;
   if rgb.iter().all(|v|*v<=0.){continue}
   for k in 0..3{rgba[i+k]=srgb(linear(rgba[i+k])+rgb[k]);}
@@ -381,9 +381,9 @@ pub fn apply_street_fog(mesh:&Mesh,rect:TileRect,camera:Camera,light:Lighting,op
  Ok(metrics)
 }
 
-fn base_color(mesh:&Mesh,h:Hit,p:V)->[u8;3]{
+fn base_color(mesh:&Mesh,h:Hit,p:V,m:f64)->[u8;3]{
  let t=&mesh.triangles()[h.index];
- let mut c=t.color;
+ let mut c=if mesh.is_canopy_surface(h.index){super::scene_assets::shade_canopy(t.color,p[0],p[1],m)}else{t.color};
  if let Some(s)=mesh.material_surface(h.index){
   let uv=std::array::from_fn(|i|(0..3).map(|j|h.w[j]*f64::from(s.uv[j][i])).sum());
   c=super::building_material::shade_albedo(c,s,uv,h.uv_footprint);
@@ -422,7 +422,7 @@ pub fn render_with_materials(mesh:&Mesh,rect:TileRect,camera:Camera,background:[
    let hit=bvh.trace(ray,limit,None,false,&mut work)?;
    let (point,mut normal,mut color,lit,ignore)=if let Some(h)=hit{
     let t=&mesh.triangles()[h.index];let point=ray.at(h.t);
-    (point,h.normal,base_color(mesh,h,point),t.lit,Some(h.index))
+    (point,h.normal,base_color(mesh,h,point,m),t.lit,Some(h.index))
    }else if mesh.dem_surface(){continue}else{(p,[0.,0.,1.],background,false,None)};
    if dot(normal,dir)>0.{normal=mul(normal,-1.);}
    let mut shade=if lit{0.42+0.58*dot(normal,sun).max(0.)}else{1.};
@@ -438,7 +438,7 @@ pub fn render_with_materials(mesh:&Mesh,rect:TileRect,camera:Camera,background:[
      let reflected=unit(sub(dir,mul(normal,2.*dot(dir,normal))));
      let ray=Ray{origin:add(point,mul(reflected,EPS*8.)),dir:reflected};
      let reflected=if let Some(h)=bvh.trace(ray,f64::INFINITY,Some(index),false,&mut work)?{
-      let c=base_color(mesh,h,ray.at(h.t));let normal=if dot(h.normal,reflected)>0.{mul(h.normal,-1.)}else{h.normal};
+      let c=base_color(mesh,h,ray.at(h.t),m);let normal=if dot(h.normal,reflected)>0.{mul(h.normal,-1.)}else{h.normal};
       let factor=if light==Lighting::Night{0.42}else{0.42+0.58*dot(normal,sun).max(0.)};let e=mesh.material_surface(h.index).map_or([0.;3],|s|s.night_emission.radiance(light==Lighting::Night));
       std::array::from_fn(|i|linear(c[i])*factor+f64::from(e[i]))
      }else{(if light.is_daylight(){[155,183,213]}else{[20,30,50]}).map(linear)};
@@ -499,7 +499,7 @@ fn parallax(atlas:&super::material_assets::CpuAtlas,layer:usize,uv:[f64;2],lod:f
 fn hit_surface(mesh:&Mesh,h:Hit,p:V,dir:V,m:f64,light:Lighting,options:RayOptions,material:&dyn Fn(u32)->Option<RayMaterial>,atlas:&super::material_assets::CpuAtlas)->Surface{
  let t=&mesh.triangles()[h.index];let mut mat=material(t.order).unwrap_or_else(||RayMaterial{kind:if t.lit{0}else{6},..RayMaterial::default()});
  let geom=if dot(h.normal,dir)>0.{mul(h.normal,-1.)}else{h.normal};
- let mut n=geom;let mut c=t.color.map(linear);let mut rough=mat.roughness;let mut metal=mat.metallic;let mut ao=mat.ao;
+ let mut n=geom;let mut c=if mesh.is_canopy_surface(h.index){super::scene_assets::shade_canopy(t.color,p[0],p[1],m).map(linear)}else{t.color.map(linear)};let mut rough=mat.roughness;let mut metal=mat.metallic;let mut ao=mat.ao;
  let surface_tag=mesh.material_surface(h.index);let semantic=surface_tag.filter(|s|s.kind!=super::building_material::BuildingMaterial::Auto);let leaf=mesh.foliage_uv(h.index);
  if let Some(s)=surface_tag{let emission=s.night_emission.radiance(light==Lighting::Night);if mat.kind==6&&emission!=[0.;3]{mat.kind=7;}for (channel,value) in mat.emissive.iter_mut().zip(emission){*channel+=f64::from(value);}}
  let image=if mesh.uses_imagery(h.index){mesh.imagery().map(|im|(im,im.sample(p[0],p[1])))}else{None};

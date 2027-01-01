@@ -47,7 +47,8 @@ def settings_from_env():
     p=Path("/manual-dem")/manual if dm=="manual" else None
     if p:regular(p,DEM_TOTAL_MAX_BYTES)
     return mode,p,{"render_mode":"direct","import_profile":"osmium","osmium_error_policy":error_policy,"dem_mode":dm,"copernicus_license":e.get("DEM_ACCEPT_COPERNICUS_LICENSE","0")=="1",
-       "max_tiles":bounded_int(e.get("DEM_MAX_TILES","16"),"DEM_MAX_TILES",1,64),
+       "max_tiles":bounded_int(e.get("DEM_MAX_TILES","0"),"DEM_MAX_TILES",0,169),
+       "download_max_bytes":bounded_int(e.get("DEM_DOWNLOAD_MAX_GIB","0"),"DEM_DOWNLOAD_MAX_GIB",0,1024)*GIB,
        "resolution_m":bounded_int(e.get("DEM_RESOLUTION_M","30"),"DEM_RESOLUTION_M",30,1000),
        "contour_interval_m":bounded_int(e.get("DEM_CONTOUR_INTERVAL_M","20"),"DEM_CONTOUR_INTERVAL_M",5,1000),
        "manual_attribution":attribution,"manual_sha256":sha256(p) if p else None}
@@ -327,7 +328,7 @@ def auto_reconcile(folder,state,settings,manual,snapshot_missing,max_pbf,reserve
                 # A missing canonical DEM must be recreated from the original
                 # documented physical input; source checksums/terrain metadata
                 # must reproduce the active manifest before touching the store.
-                actual=prepare_dem(state["bbox"],stage/"raster",settings,manual,deadline=deadline)
+                actual=prepare_dem(state["bbox"],stage/"raster",settings,manual,deadline=deadline,cache_dir=ROOT/".dem-cache",reserve=reserve)
                 actual["bbox"]=state["bbox"]
                 if actual!=terrain:raise RuntimeError("AUTO: regenerated DEM differs from active terrain provenance; use explicit import")
                 for vector in (stage/"raster").glob("*.geojson"):vector.rename(stage/"vector"/vector.name)
@@ -554,10 +555,11 @@ def main():
                 # old parser or silently rebuild the same snapshot.
                 old_selected_store=(osmium_thematic.node_index_plan(old["snapshot"],0 if node_mode=="flat" else cache,max_flat)[0]
                                     if old_profile=="osmium" and not automatic else None)
-                same_settings=all(settings.get(k)==old["settings"].get(k,"flex" if k=="import_profile" else None) for k in settings if k!="render_mode")
+                same_settings=all(settings.get(k)==old["settings"].get(k,"flex" if k=="import_profile" else None) for k in settings if k not in ("render_mode","max_tiles","download_max_bytes"))
                 same_reuse_settings=same_settings if old_profile=="osmium" else all(
                     settings.get(k)==old["settings"].get(k)
-                    for k in settings if k not in ("render_mode","import_profile","osmium_error_policy"))
+                    for k in settings if k not in ("render_mode","import_profile","osmium_error_policy","max_tiles","download_max_bytes"))
+                retry_old_cap=retry_previous_tile_cap(old.get("terrain",{}),old["bbox"],settings)
                 same_bbox=(override is None or old.get("bbox")==override) and (override is not None or old.get("bbox_basis")!="explicit REGION_BBOX")
                 if automatic and not expected_generation and old.get("render_mode")=="direct" and same_extent and same_reuse_settings and same_bbox:
                     if input_fingerprint!=fingerprint():raise RuntimeError("AUTO: input changed before reconciliation")
@@ -567,6 +569,10 @@ def main():
                     analyze_active_generation(conn,old["generation"],deadline,analyze_target,missing_only=True)
                     if old_profile=="flex" or legacy_profile_requested or node_mode=="postgres":
                         print("Legacy settings/generation retained without reimport; new imports require Osmium (remove OSM_IMPORT_PROFILE=flex / OSM_NODE_STORE=postgres)",flush=True)
+                    if retry_old_cap:
+                        print("Existing validated vector generation retained without relief from former automatic tile cap. "
+                              "Run explicit IMPORT_MODE=replace (single source) or append (all prior snapshots retained) "
+                              "to stage complete native DEM coverage; active generation remains safe.",flush=True)
                     print("AUTO SKIP: verified input and complete stages; no OSM import, no geometry copy",flush=True)
                     return
                 if legacy_profile_requested or node_mode=="postgres":
@@ -574,7 +580,7 @@ def main():
                 if automatic and not expected_generation and known:
                     raise RuntimeError("AUTO: this PBF is already present but coverage/terrain settings or managed format changed; no geometry reimport performed. Use explicit IMPORT_MODE=append/replace to rebuild; active generation preserved")
                 if automatic:ensure_reader(cur,password);conn.commit()
-                if not automatic and same_extent and same_settings and (mode=="append" or old.get("render_mode")=="direct") and (mode=="append" or len(old["inputs"])==1) and same_bbox and old.get("resources",{}).get("node_store","postgres")==old_selected_store:
+                if not automatic and not retry_old_cap and same_extent and same_settings and (mode=="append" or old.get("render_mode")=="direct") and (mode=="append" or len(old["inputs"])==1) and same_bbox and old.get("resources",{}).get("node_store","postgres")==old_selected_store:
                     publish_pointer(old["generation"])
                     print("SKIP: verified input already present; no rebuild",flush=True)
                     if old.get("render_mode")!="direct":print("Existing generation retained. Use IMPORT_MODE=replace to explicitly rebuild with Osmium thematic tables.",flush=True)
@@ -641,7 +647,7 @@ def main():
                       "flat_nodes_estimate_bytes":flat_estimate,"pg_required_estimate_bytes":pg_required,"pg_measured_free_bytes":pg_available,
                       "job_timeout_secs":job_seconds}),flush=True)
                 phase("stage_snapshot")
-                terrain=prepare_dem(bbox,folder/"raster",effective_settings,manual,deadline=deadline)
+                terrain=prepare_dem(bbox,folder/"raster",effective_settings,manual,deadline=deadline,cache_dir=ROOT/".dem-cache",reserve=reserve+flat_estimate)
                 require_store_space(ROOT,flat_estimate,reserve)
                 if dem_fallback:terrain.update(requested_mode=settings["dem_mode"],reason=dem_fallback)
                 terrain["bbox"]=bbox
@@ -701,7 +707,7 @@ def main():
                 print("Ready generation",g,"mode","direct","bounds",bbox,"terrain",terrain.get("coverage_fraction"),"stage_seconds",json.dumps(timings),flush=True)
                 # Retire only old managed data. A stale renderer should be
                 # stopped before importing; launcher does so.
-                if old and not automatic and old.get("settings",{}).get("import_profile","flex")=="osmium":
+                if old and not automatic and not retry_old_cap and old.get("settings",{}).get("import_profile","flex")=="osmium":
                     if cleanup_generation(conn,old["generation"],old["inventory"]):
                         cur.execute("SELECT to_regclass('region_control.compose_history')")
                         if cur.fetchone()[0]:

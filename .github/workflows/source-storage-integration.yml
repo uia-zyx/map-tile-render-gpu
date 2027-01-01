@@ -231,7 +231,7 @@ jobs:
           trap '"${compose[@]}" down -v --remove-orphans >/dev/null 2>&1 || true' EXIT
           "${compose[@]}" config --quiet
           "${compose[@]}" run --rm --build -T importer
-          "${compose[@]}" run --rm --no-deps -T --entrypoint python3 importer -m unittest -v test_regional_data test_import_auto test_osmium_thematic
+          "${compose[@]}" run --rm --no-deps -T --entrypoint python3 importer -m unittest -v test_regional_data test_dem_capacity test_import_auto test_osmium_thematic
           rev=$(cat "$MAP_GENERATIONS_HOST_DIR/active")
           [[ "$rev" =~ ^[0-9a-f]{16}$ ]]
           python3 - "$MAP_GENERATIONS_HOST_DIR/$rev/manifest.json" "$OSM_SHA256" <<'PY'

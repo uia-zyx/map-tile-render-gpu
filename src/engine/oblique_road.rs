@@ -39,7 +39,7 @@ pub fn parse_width(s:&str)->Option<f64>{
  v.trim().parse::<f64>().ok().map(|n|n*factor).filter(|n|n.is_finite()&&(0.5..=60.).contains(n))
 }
 pub fn parse_lanes(v:f64)->Option<u8>{(v.is_finite()&&v.fract()==0.&&(1. ..=16.).contains(&v)).then_some(v as u8)}
-fn class_width(class:&str,oneway:bool)->Option<f64>{
+pub(super) fn class_width(class:&str,oneway:bool)->Option<f64>{
  Some(match class{
  "motorway"=>if oneway{7.5}else{10.},"trunk"=>if oneway{7.}else{9.},"primary"=>if oneway{5.5}else{8.},"secondary"=>if oneway{4.8}else{7.},"tertiary"=>if oneway{4.}else{6.5},
  "motorway_link"|"trunk_link"|"primary_link"|"secondary_link"|"tertiary_link"=>4.5,

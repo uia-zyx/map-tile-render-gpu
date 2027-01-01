@@ -47,7 +47,7 @@ impl SceneStyle {
  }
 }
 #[derive(Default,Debug,Serialize)]
-pub struct SceneStats { pub supplied_height:usize, pub inferred_levels:usize,pub estimated_height:usize,pub height_capped:usize,pub buildings:usize,pub trees:usize,pub surfaces:usize,pub roads:usize,pub road_width_tagged:usize,pub road_width_lanes:usize,pub road_width_estimated:usize,pub road_width_authored:usize,pub road_marking_segments:usize,pub terrain_skipped:usize,pub asset_instances:usize,pub illustrative_vehicles:usize,pub illustrative_vehicle_limited_layers:usize,pub streetlight_models:usize,pub canopy_aggregated:usize,pub canopy_plain_fallback:usize,pub visibility_culled_features:usize,pub visibility_culled_assets:usize,pub shadow_only_buildings:usize,pub building_parts:usize,pub building_raised_parts:usize,pub compound_parents_suppressed:usize,pub invalid_building_dimensions:usize }
+pub struct SceneStats { pub supplied_height:usize, pub inferred_levels:usize,pub estimated_height:usize,pub height_capped:usize,pub buildings:usize,pub trees:usize,pub surfaces:usize,pub roads:usize,pub road_width_tagged:usize,pub road_width_lanes:usize,pub road_width_estimated:usize,pub road_width_authored:usize,pub road_marking_segments:usize,pub terrain_skipped:usize,pub asset_instances:usize,pub illustrative_vehicles:usize,pub illustrative_vehicle_limited_layers:usize,pub streetlight_models:usize,pub canopy_aggregated:usize,pub canopy_plain_fallback:usize,pub forest_model_limited_layers:usize,pub visibility_culled_features:usize,pub visibility_culled_assets:usize,pub shadow_only_buildings:usize,pub building_parts:usize,pub building_raised_parts:usize,pub compound_parents_suppressed:usize,pub invalid_building_dimensions:usize }
 
 #[cfg(test)]
 mod tests {
@@ -93,6 +93,31 @@ mod tests {
   }
   assert!(serde_json::to_value(SceneStyle::default()).unwrap().get("source_detail").is_none());
   assert!(serde_json::from_value::<SceneStyle>(serde_json::to_value(building).unwrap()).unwrap().source_detail);
+ }
+ #[test]fn full_source_implicit_highway_width_is_physical_and_preserves_nonroad_style(){
+   let scene=|properties|Scene::new(serde_json::from_value(serde_json::json!({"type":"FeatureCollection","features":[{
+      "type":"Feature","properties":properties,
+      "geometry":{"type":"LineString","coordinates":[[0.0001,0.0003],[0.001,0.0003]]}
+   }]})).unwrap()).unwrap();
+   let source=scene(serde_json::json!({"highway":"footway","width":"2.2"}));
+   let railroad=scene(serde_json::json!({"railway":"rail","category":"railway"}));
+   let style=Style{generalize:false,stroke:[0.3,0.3,0.3,1.],width:1.,scene3d:Some(SceneStyle{role:Role::Ground,source_detail:true,..Default::default()}),..Default::default()};
+   for z in [10,17,20]{
+      let tile=Tile::new(z,1<<(z-1),(1<<(z-1))-1).unwrap();
+      let mut a=Mesh::default();let mut stats=SceneStats::default();
+      source.append_oblique_mesh(tile,32.,&style,false,10.,1,&mut a,&mut stats).unwrap();
+      assert_eq!(stats.roads,1);assert_eq!(stats.road_width_tagged,1);
+      let min=a.triangles().iter().flat_map(|t|t.vertices).map(|p|p[1]).fold(f64::INFINITY,f64::min);
+      let max=a.triangles().iter().flat_map(|t|t.vertices).map(|p|p[1]).fold(f64::NEG_INFINITY,f64::max);
+      assert!((max-min-2.2).abs()<0.0001,"width depends on z{z}");
+      let mut explicit=style.clone();explicit.scene3d.as_mut().unwrap().road_appearance=Some(crate::engine::oblique_road::RoadAppearance::default());
+      let mut b=Mesh::default();source.append_oblique_mesh(tile,32.,&explicit,false,10.,1,&mut b,&mut SceneStats::default()).unwrap();
+      assert_eq!(a.triangles().iter().map(|t|t.vertices).collect::<Vec<_>>(),b.triangles().iter().map(|t|t.vertices).collect::<Vec<_>>());
+      assert_eq!(crate::cpu_raster::cpu(&source.vertices(tile,&style).unwrap()),crate::cpu_raster::cpu(&source.vertices(tile,&explicit).unwrap()));
+      let mut r=Mesh::default();let mut rs=SceneStats::default();
+      railroad.append_oblique_mesh(tile,32.,&style,false,10.,1,&mut r,&mut rs).unwrap();
+      assert_eq!(rs.roads,1);assert_eq!(rs.road_width_tagged+rs.road_width_estimated+rs.road_width_lanes,0);
+   }
  }
  #[test]fn roads_generate_only_opt_in_illustrative_models_and_leave_2d_pixels_unchanged(){
    use crate::engine::oblique_road::{RoadAppearance,vehicle_order};

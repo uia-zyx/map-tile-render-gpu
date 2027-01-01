@@ -116,6 +116,38 @@ fn surface_noise(pos:vec2<f32>,count:i32,chart:vec2<i32>,footprint:f32)->vec3<f3
 fn terrain_noise(pos:vec3<f32>,count:i32,footprint:f32)->vec4<f32>{
     let n=surface_noise(pos.xy,count,g.world_cells.xy,footprint);return vec4(n,0.0);
 }
+// Whole-canopy reflectance: same fixed metric lattice, interpolation,
+// scale weights and attenuation as scene_assets::canopy_reflectance. The
+// 1024-m integer chart preserves phase for negative coordinates and far
+// Web Mercator positions, including octave scales larger than a chart.
+const CANOPY_SCALES:array<i32,8>=array<i32,8>(8,32,128,512,2048,8192,32768,131072);
+fn canopy_octave(pos:vec2<f32>,step:i32,i:i32)->vec3<f32>{
+    let chart=g.world_cells.xy;
+    var base:vec2<i32>;
+    var q:vec2<f32>;
+    if step<=1024{base=chart*(1024/step);q=pos/f32(step);}
+    else{let d=step/1024;let rem=((chart%vec2(d))+vec2(d))%vec2(d);base=(chart-rem)/vec2(d);q=(pos+vec2<f32>(rem)*1024.0)/f32(step);}
+    q+=fract(vec2(f32(i)*0.371,f32(i)*0.613));
+    let cell=base+vec2<i32>(floor(q))+vec2(i*7919,i*104729);
+    let f=fract(q);let u=f*f*(3.0-2.0*f);let du=6.0*f*(1.0-f);
+    let a=lattice(cell);let b=lattice(cell+vec2(1,0));let c=lattice(cell+vec2(0,1));let d=lattice(cell+vec2(1,1));
+    let ab=mix(a,b,u.x);let cd=mix(c,d,u.x);
+    return vec3(mix(ab,cd,u.y),mix(b-a,d-c,u.y)*du.x,(cd-ab)*du.y);
+}
+fn canopy_reflectance(pos:vec2<f32>,footprint:f32)->vec3<f32>{
+    let m=max(footprint,0.05);let strength=0.36+0.64*smoothstep(0.35,2.4,m);
+    var n=0.0;var grad=0.0;var sum=0.0;
+    for(var i=0u;i<8u;i+=1u){
+        let step=CANOPY_SCALES[i];let attenuation=1.0-smoothstep(0.15,0.5,m/f32(step));if attenuation<=0.0{continue;}
+        let age=log2(f32(step)/(m*4.0));let weight=attenuation/(1.0+0.7*age*age);
+        let v=canopy_octave(pos,step,i32(i));n+=v.x*weight;grad+=(v.y*0.55-v.z*0.45)*weight;sum+=weight;
+    }
+    if sum<=0.0{return vec3(1.0);}
+    n/=sum;grad=clamp(grad/sum,-1.0,1.0);
+    let lighting=clamp(0.76+0.50*smoothstep(-0.45,0.45,n)+0.13*grad,0.58,1.42);
+    let channels=lighting*vec3(0.96+0.10*n,1.025-0.04*n,0.93+0.08*n);
+    return mix(vec3(1.0),channels,strength);
+}
 fn muted(c:vec3<f32>,amount:f32)->vec3<f32>{
     return mix(c,vec3(dot(c,vec3(0.2126,0.7152,0.0722))),amount);
 }
@@ -206,6 +238,7 @@ fn shade(v:Out)->vec4<f32>{
     let kind=u32(v.emission_kind.w+0.5);
     let night=g.settings.x;
     var base=v.color;
+    if v.material_surface.w< -0.5 {base*=pow(canopy_reflectance(v.pos.xy,footprint),vec3(2.2));}
     var n=normalize(v.normal);
     // Foliage cutout is a visibility mask, even when material photo maps
     // are disabled for benchmarking. Two-sided leaf cards face the camera
