@@ -63,8 +63,8 @@ func TestPageStageFailureWitnessPreservesExactLimits(t *testing.T){
  if _,err=pageRecord(noMVT,"l_aa");!errors.As(err,&stage)||stage.receipt.Reason!="page_mvt_absent"{t.Fatal("missing MVT witness",err)}
  valid:=row;valid.MetricsKnown=true;valid.LargestFeatureWKB=41
  if _,err=pageRecord(valid,"l_aa");err!=nil{t.Fatal("valid source witness",err)}
- expanded:=row;expanded.Raw=make([]byte,maxExpanded+1);if _,err=pageRecord(expanded,"l_aa");!errors.As(err,&stage)||stage.receipt.Reason!="page_expanded_bytes"||stage.receipt.ExpandedBytes!=maxExpanded+1{t.Fatal("expanded page witness",err)}
+ expanded:=row;expanded.Raw=make([]byte,maxPageExpanded+1);if _,err=pageRecord(expanded,"l_aa");!errors.As(err,&stage)||stage.receipt.Reason!="page_expanded_bytes"||stage.receipt.ExpandedBytes!=maxPageExpanded+1{t.Fatal("expanded page witness",err)}
  payload:=make([]byte,3<<20);rand.New(rand.NewSource(95)).Read(payload);compressed:=row;compressed.Raw=fixtureFrame("l_aa",payload)
- if _,err=pageRecord(compressed,"l_aa");!errors.As(err,&stage)||stage.receipt.Reason!="page_compressed_bytes"||stage.receipt.CompressedBytes<=maxTile{t.Fatal("compressed page witness",err)}
+ if _,err=pageRecord(compressed,"l_aa");!errors.As(err,&stage)||stage.receipt.Reason!="page_compressed_bytes"||stage.receipt.CompressedBytes<=maxPageTile{t.Fatal("compressed page witness",err)}
  t.Logf("PAGE_STAGE_DIAGNOSTIC_LIMITS_PASS compressed=%d expanded=%d",stage.receipt.CompressedBytes,stage.receipt.ExpandedBytes)
 }

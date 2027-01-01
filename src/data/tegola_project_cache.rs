@@ -70,7 +70,12 @@ impl CacheFault{
               "native measure decoded layer budget exceeded"|"native MVT restored layer budget exceeded"|"native restored properties exceed layer budget"=>("native_layer_bytes",Budget),
               "gzip tile exceeds budget or has trailing data"=>("native_expanded_or_trailing_data",InvalidData),
               "invalid vector tile size"|"cache file exceeds byte limit"|"group compressed budget exceeded"|"assembled group compressed budget exceeded"|"group compressed budget overflow"=>("encoded_bytes",Budget),
-              "group expanded budget exceeded"=>("native_expanded_bytes",Budget),
+              "group expanded budget exceeded"|"MVT expanded bytes budget exceeded"|"portable MVT expanded budget"|"public MVT subset expanded budget"=>("native_expanded_bytes",Budget),
+              "portable MVT compressed budget"|"public MVT subset compressed budget"=>("encoded_bytes",Budget),
+              "aggregate MVT input coordinate budget exceeded"|"aggregate MVT feature/geometry budget exceeded"|"aggregate MVT attribute byte budget exceeded"|"aggregate MVT output byte budget exceeded"|"MVT clipping geometry exceeds byte budget"|"MVT clipped geometry exceeds byte limit"=>("portable_geometry_budget",Budget),
+              "MVT line collapsed at quantization"|"MVT ring collapsed at quantization"|"MVT polygon topology invalid after quantization"|"invalid source MVT geometry"|"MVT clipping failed"|"MVT clipping geometry invalid"|"invalid MVT clipping geometry"=>("portable_geometry_invalid",InvalidData),
+              "portable MVT conversion deadline exceeded"|"aggregate MVT encode exceeded deadline"=>("portable_conversion_timeout",Busy),
+              "Tegola portable preview workers busy"=>("portable_preview_busy",Busy),
               "Tegola group publication not complete"=>("producer_group_pending",Busy),
               "Tegola request physical anchor budget exceeded"=>("request_anchor_count",Budget),
               "managed membership index budget exceeded"|"Tegola derived membership scene budget exceeded"=>("request_membership_bytes",Budget),
@@ -294,7 +299,12 @@ impl TegolaProjectCache{
     fn validate_limits(limits:&Value)->Result<usize>{
         let decoded_layer_allowance=limits["decoded_layer_bytes"].as_u64().filter(|v|matches!(*v,8388608|33554432)).context("Tegola project consumer limits mismatch")?;
         ensure!(limits.as_object().is_some_and(|v|v.len()==8),"Tegola project consumer limits mismatch");
-        for (name,value) in [("compressed_bytes",2097152),("expanded_bytes",8388608),("features",20000),("vertices_per_layer",250000),("command_varints",750000),("tags",500000),("decoded_layer_bytes",decoded_layer_allowance),("decoded_project_bytes",33554432)]{
+        // Accept the complete historical tuple or the complete current tuple, never
+        // a mixture or arbitrary manifest-supplied memory limits.
+        let legacy=limits["compressed_bytes"].as_u64()==Some(2097152);
+        let wire=if legacy{(2097152,8388608,20000,750000,500000)}else{
+            (mvt_decode::MAX_COMPRESSED_BYTES as u64,mvt_decode::MAX_EXPANDED_BYTES as u64,mvt_decode::MAX_WIRE_FEATURES as u64,mvt_decode::MAX_WIRE_COMMANDS as u64,mvt_decode::MAX_WIRE_TAGS as u64)};
+        for (name,value) in [("compressed_bytes",wire.0),("expanded_bytes",wire.1),("features",wire.2),("vertices_per_layer",250000),("command_varints",wire.3),("tags",wire.4),("decoded_layer_bytes",decoded_layer_allowance),("decoded_project_bytes",33554432)]{
             ensure!(limits[name].as_u64()==Some(value),"Tegola project consumer limits mismatch");
         }Ok(decoded_layer_allowance as usize)
     }
@@ -747,6 +757,20 @@ mod flight_tests{
 #[cfg(test)]
 mod fault_tests{
     use super::*;
+    #[test]fn immutable_wire_profile_accepts_old_and_current_but_rejects_mixed_limits(){
+        let old=serde_json::json!({"compressed_bytes":2097152,"expanded_bytes":8388608,"features":20000,"vertices_per_layer":250000,"command_varints":750000,"tags":500000,"decoded_layer_bytes":8388608,"decoded_project_bytes":33554432});
+        assert_eq!(TegolaProjectCache::validate_limits(&old).unwrap(),8388608);
+        let mut current=old.clone();
+        current["compressed_bytes"]=serde_json::json!(mvt_decode::MAX_COMPRESSED_BYTES);
+        assert!(TegolaProjectCache::validate_limits(&current).is_err());
+        current["expanded_bytes"]=serde_json::json!(mvt_decode::MAX_EXPANDED_BYTES);
+        current["features"]=serde_json::json!(mvt_decode::MAX_WIRE_FEATURES);
+        current["command_varints"]=serde_json::json!(mvt_decode::MAX_WIRE_COMMANDS);
+        current["tags"]=serde_json::json!(mvt_decode::MAX_WIRE_TAGS);
+        assert_eq!(TegolaProjectCache::validate_limits(&current).unwrap(),8388608);
+        current["decoded_layer_bytes"]=serde_json::json!(mvt_decode::MAX_EXPANDED_BYTES+1);
+        assert!(TegolaProjectCache::validate_limits(&current).is_err());
+    }
     #[test]fn safe_receipts_keep_budget_and_anchor_without_arbitrary_details(){
         let anchor=Tile::new(9,321,187).unwrap();
         let reply:Reply=serde_json::from_value(serde_json::json!({"ok":false,"error":"expanded_budget","bytes":12345,"expanded_bytes":8388609})).unwrap();
@@ -770,13 +794,13 @@ mod fault_tests{
         use geozero::mvt::{Tile as MvtTile,Message,tile};
         let anchor=Tile::new(9,321,187).unwrap();
         let feature=tile::Feature{id:None,tags:vec![],r#type:Some(1),geometry:vec![9,0,0]};
-        let layer=tile::Layer{version:2,name:"points".into(),features:vec![feature;20_001],keys:vec![],values:vec![],extent:Some(4096)};
+        let layer=tile::Layer{version:2,name:"points".into(),features:vec![feature;mvt_decode::MAX_WIRE_FEATURES+1],keys:vec![],values:vec![],extent:Some(4096)};
         let bytes=MvtTile{layers:vec![layer]}.encode_to_vec();
         let spec=ProjectMvtLayerSpec{layer:MvtLayerSpec{name:"points".into(),fields:BTreeMap::new(),filter:None},geometry_kind:MvtGeometryKind::Point};
-        let err=mvt_decode::validate_project_bytes(anchor,&bytes,&[spec]).err().expect("must reject 20001 features");
+        let err=mvt_decode::validate_project_bytes(anchor,&bytes,&[spec]).err().expect("must reject over wire feature cap");
         let fault=CacheFault::from_error(&err,"native_decode",Some(anchor));
         assert_eq!(fault.cause,"native_feature_count");assert_eq!(fault.class,CacheFaultClass::Budget);assert_eq!(fault.anchor,Some(anchor));
-        println!("TEGOLA_FAULT_BUDGET_PASS source=9/321/187 count=20001 encoded_bytes={} cause={}",bytes.len(),fault.cause);
+        println!("TEGOLA_FAULT_BUDGET_PASS source=9/321/187 count_over_wire_limit encoded_bytes={} cause={}",bytes.len(),fault.cause);
     }
 }
 

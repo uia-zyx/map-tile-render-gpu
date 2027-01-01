@@ -207,7 +207,7 @@ pub(super) fn source_error(app:&App,idx:Option<usize>,target:Tile,error:anyhow::
         class=?fault.class,target_z=target.z,target_x=target.x,target_y=target.y,
         source_z=anchor.z,source_x=anchor.x,source_y=anchor.y,source_anchor_known=fault.anchor.is_some(),
         encoded_bytes=?fault.encoded_bytes,expanded_bytes=?fault.expanded_bytes,sqlstate=?sqlstate,
-        compressed_limit=map_tile_render_gpu::mvt_decode::MAX_COMPRESSED_BYTES,expanded_limit=8usize*1024*1024);
+        compressed_limit=map_tile_render_gpu::mvt_decode::MAX_COMPRESSED_BYTES,expanded_limit=map_tile_render_gpu::mvt_decode::MAX_EXPANDED_BYTES);
     let (status,code,message,retryable)=match fault.class{
         CacheFaultClass::Budget=>(StatusCode::UNPROCESSABLE_ENTITY,"tegola_feature_budget","Tegola physical source tile exceeds the bounded native cache profile",false),
         CacheFaultClass::InvalidData=>(StatusCode::UNPROCESSABLE_ENTITY,"tegola_source_invalid","Tegola physical source tile failed strict validation; inspect source fault diagnostics",false),
@@ -1055,8 +1055,8 @@ async fn portable_bytes(app:&Shared,t:Tile,groups:&BTreeSet<String>,preview:Opti
     use geozero::mvt::{Message,Tile as MvtTile};
     let mut output=if portable.is_empty(){Vec::new()}else{
         let mut raw=Vec::new();
-        flate2::read::GzDecoder::new(portable.as_slice()).take((8*1024*1024+1) as u64).read_to_end(&mut raw)?;
-        ensure!(raw.len()<=8*1024*1024,"portable MVT expanded budget");
+        flate2::read::GzDecoder::new(portable.as_slice()).take((map_tile_render_gpu::mvt_decode::MAX_EXPANDED_BYTES+1) as u64).read_to_end(&mut raw)?;
+        ensure!(raw.len()<=map_tile_render_gpu::mvt_decode::MAX_EXPANDED_BYTES,"portable MVT expanded budget");
         MvtTile::decode(raw.as_slice())?.layers
     };
     let bbox=t.lonlat_bounds(sources::MVT_BUFFER_PX);
@@ -1090,6 +1090,109 @@ async fn portable_bytes(app:&Shared,t:Tile,groups:&BTreeSet<String>,preview:Opti
     rt.verify(app)?;Ok(result)
 }
 
+// Only the explicitly approximate, authorized Studio preview may recover
+// from a typed, source-local failure. Strict vector tiles and MBTiles remain
+// all-or-error; generation/worker/transport uncertainty never becomes empty data.
+fn portable_preview_local_fault(error:&anyhow::Error,t:Tile)->Option<CacheFault>{
+    let fault=CacheFault::from_error(error,"portable_preview",Some(t));
+    if matches!(fault.cause,"portable_geometry_invalid")||recoverable_tegola_fault(&fault).is_some(){
+        Some(fault)
+    }else{None}
+}
+fn note_preview_omission(t:Tile,name:&str,fault:&CacheFault){
+    tracing::warn!(target:"map_observability",message="tegola_pbf_preview_group_omitted",
+        request_id=observability::request_id(),source_z=t.z,source_x=t.x,source_y=t.y,
+        group=name,phase=fault.phase,cause=fault.cause,class=?fault.class);
+}
+async fn portable_preview_bytes(app:&Shared,t:Tile,groups:&BTreeSet<String>,profiles:&BTreeMap<String,map_tile_render_gpu::mvt_decode::PublicMvtLayerSubset>)->Result<(Vec<u8>,usize)>{
+    // Large protobuf materialization happens outside the native source decode
+    // permits; independently bound concurrent preview conversion.
+    static PREVIEW_CONVERSIONS:tokio::sync::Semaphore=tokio::sync::Semaphore::const_new(4);
+    let _permit=tokio::time::timeout(Duration::from_secs(2),PREVIEW_CONVERSIONS.acquire()).await.context("Tegola portable preview workers busy")??;
+    let rt=app.tegola.as_ref().context("Tegola generation unavailable")?;
+    let deadline=Instant::now()+Duration::from_secs(60);
+    let initial=match portable_bytes(app,t,groups,Some(profiles)).await{
+        Ok(bytes)=>return Ok((bytes,0)),
+        Err(error)=>{
+            if !rt.cache.group_shards_enabled()||portable_preview_local_fault(&error,t).is_none(){return Err(CacheFault::at(error,"portable_preview",Some(t),None))}
+            error
+        }
+    };
+    rt.verify(app)?;
+    // The full aggregate could be over budget because of a single group, or
+    // because several individually valid groups exceed the aggregate budget.
+    // Retry once per active, independently authorized group. Original geometry
+    // groups already use the native adaptive/paged parent path where eligible.
+    let active=rt.bindings.iter().filter(|(idx,leaf)|groups.contains(&leaf.source_layer)&&
+        source_visibility_mask(&app.layers[**idx],rt.cache.maxzoom())&(1u32<<t.z)!=0)
+        .map(|(_,leaf)|leaf.source_layer.clone()).collect::<BTreeSet<_>>();
+    let mut retained=Vec::<(String,Vec<u8>)>::new();
+    let mut retained_bytes=0usize;
+    let mut omitted=0usize;
+    for name in active{
+        ensure!(Instant::now()<deadline,"portable MVT conversion deadline exceeded");
+        let selected=BTreeSet::from([name.clone()]);
+        let bytes=match portable_bytes(app,t,&selected,Some(profiles)).await{
+            Ok(bytes)=>bytes,
+            Err(error)=>{
+                let Some(fault)=portable_preview_local_fault(&error,t)else{return Err(CacheFault::at(error,"portable_preview",Some(t),None))};
+                note_preview_omission(t,&name,&fault);omitted+=1;continue;
+            }
+        };
+        let raw=tokio::task::spawn_blocking(move||->Result<Vec<u8>>{
+            if bytes.is_empty(){return Ok(Vec::new())}
+            let cap=map_tile_render_gpu::mvt_decode::MAX_EXPANDED_BYTES;
+            let mut raw=Vec::new();
+            flate2::read::GzDecoder::new(bytes.as_slice()).take((cap+1) as u64).read_to_end(&mut raw)?;
+            ensure!(raw.len()<=cap,"portable MVT expanded budget");
+            Ok(raw)
+        }).await??;
+        if retained_bytes.saturating_add(raw.len())>map_tile_render_gpu::mvt_decode::MAX_EXPANDED_BYTES{
+            let error=anyhow::anyhow!("portable MVT expanded budget");
+            let fault=CacheFault::from_error(&error,"portable_preview",Some(t));
+            note_preview_omission(t,&name,&fault);omitted+=1;continue;
+        }
+        retained_bytes+=raw.len();
+        retained.push((name,raw));
+        rt.verify(app)?;
+    }
+    // Never call a total failure a valid empty tile. An actually empty source
+    // group is a successful verified source, and can legitimately contain 0 rows.
+    if retained.is_empty()||(retained_bytes==0&&omitted>0){return Err(CacheFault::at(initial,"portable_preview",Some(t),None))}
+    loop{
+        let mut raw=Vec::with_capacity(retained_bytes);
+        for (_,frame) in &retained{raw.extend_from_slice(frame);}
+        let profiles=profiles.clone();
+        let result=tokio::task::spawn_blocking(move||map_tile_render_gpu::mvt_decode::public_cache_mvt_subset(&raw,&profiles)).await?;
+        match result{
+            Ok(bytes)=>{rt.verify(app)?;return Ok((bytes,omitted))}
+            Err(error)=>{
+                let Some(fault)=portable_preview_local_fault(&error,t)else{return Err(CacheFault::at(error,"portable_preview",Some(t),None))};
+                if fault.class!=CacheFaultClass::Budget||retained.len()<=1{return Err(CacheFault::at(error,"portable_preview",Some(t),None))}
+                // The aggregate still exceeds a hard wire count/size budget.
+                // Discard the largest complete source deterministically, never
+                // truncate an encoded geometry or partial protobuf frame.
+                let i=retained.iter().enumerate().max_by_key(|(_,(_,raw))|raw.len()).map(|(i,_)|i).expect("nonempty retained groups");
+                let (name,raw)=retained.remove(i);retained_bytes-=raw.len();
+                note_preview_omission(t,&name,&fault);omitted+=1;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn portable_preview_recovers_only_typed_group_faults(){
+    let t=Tile::new(13,5188,3033).unwrap();
+    for message in ["portable MVT compressed budget","aggregate MVT input coordinate budget exceeded","MVT ring collapsed at quantization","public MVT subset expanded budget"]{
+        let fault=portable_preview_local_fault(&anyhow::anyhow!(message),t).expect("known local fault");
+        assert_eq!(fault.anchor,Some(t));
+    }
+    for message in ["portable MVT conversion deadline exceeded","Tegola generation replaced","unknown IPC failure","Tegola cold cache queue busy"]{
+        assert!(portable_preview_local_fault(&anyhow::anyhow!(message),t).is_none());
+    }
+}
+
 pub(super) async fn tile(app:&Shared,z:u8,x:u32,y:&str,query:TileQuery)->ApiResult<Response>{
     if !super::mvt::enabled(){return Err(ApiError(StatusCode::FORBIDDEN,"vector tiles disabled by operator".into()));}
     let rt=active(app)?;
@@ -1100,9 +1203,13 @@ pub(super) async fn tile(app:&Shared,z:u8,x:u32,y:&str,query:TileQuery)->ApiResu
     if query.preview{
         let plan=preview_plan(app,rt).map_err(|e|source_error(app,None,t,e))?;
         let groups=plan.profiles.keys().cloned().collect::<BTreeSet<_>>();
-        let bytes=portable_bytes(app,t,&groups,Some(&plan.profiles)).await.map_err(|e|source_error(app,None,t,e))?;
+        let (bytes,omitted)=portable_preview_bytes(app,t,&groups,&plan.profiles).await.map_err(|e|source_error(app,None,t,CacheFault::at(e,"portable_preview",Some(t),None)))?;
         rt.verify(app).map_err(|e|source_error(app,None,t,e))?;
-        return Ok(([(header::CONTENT_TYPE,"application/vnd.mapbox-vector-tile"),(header::CONTENT_ENCODING,"gzip"),(header::CACHE_CONTROL,"no-store")],bytes).into_response());
+        let mut response=([(header::CONTENT_TYPE,"application/vnd.mapbox-vector-tile"),(header::CONTENT_ENCODING,"gzip"),(header::CACHE_CONTROL,"no-store")],bytes).into_response();
+        if omitted>0{
+            response.headers_mut().insert("x-map-pbf-partial",header::HeaderValue::from_str(&omitted.to_string()).map_err(|e|fail(e.into()))?);
+        }
+        return Ok(response);
     }
     let groups=rt.public_groups(app,t.z);
     if groups.is_empty()&&(rt.cache.group_shards_enabled()||rt.retained_native_subset){

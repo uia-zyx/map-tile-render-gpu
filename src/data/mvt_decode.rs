@@ -7,7 +7,12 @@ use geozero::mvt::{Message,Tile as MvtTile,tile};
 use serde::{Deserialize,Serialize};
 use serde_json::{Map,Value};
 use std::{collections::{BTreeMap,BTreeSet},io::Read,path::{Path,PathBuf},fs};
-pub const MAX_COMPRESSED_BYTES:usize=2*1024*1024;
+// Wire admission is independent of the native decoded GeoJSON/scene budgets.
+pub const MAX_COMPRESSED_BYTES:usize=16*1024*1024;
+pub const MAX_EXPANDED_BYTES:usize=32*1024*1024;
+pub const MAX_WIRE_FEATURES:usize=100_000;
+pub const MAX_WIRE_COMMANDS:usize=3_000_000;
+pub const MAX_WIRE_TAGS:usize=2_000_000;
 const MAX_BLOB:usize=MAX_COMPRESSED_BYTES;
 const MAX_OUTPUT:usize=8*1024*1024;
 pub const MAX_PROJECT_DECODED_BYTES:usize=32*1024*1024;
@@ -114,12 +119,13 @@ pub fn accepts(f:&FilterExpr,props:&Map<String,Value>)->bool {
     }
 }
 fn uncompressed(blob:&[u8],allow_empty:bool)->Result<Vec<u8>>{
- ensure!((allow_empty||!blob.is_empty())&&blob.len()<=MAX_BLOB,"invalid vector tile size");
+ ensure!((allow_empty||!blob.is_empty())&&blob.len()<=if blob.starts_with(&[0x1f,0x8b]){MAX_BLOB}else{MAX_EXPANDED_BYTES},"invalid vector tile size");
  if blob.starts_with(&[0x1f,0x8b]){
    // bufread single-member decoder exposes any trailing bytes.
    let mut z=flate2::bufread::GzDecoder::new(blob);let mut out=Vec::new();
-   z.by_ref().take(MAX_OUTPUT as u64+1).read_to_end(&mut out)?;
-   ensure!((allow_empty||!out.is_empty())&&out.len()<=MAX_OUTPUT&&z.get_ref().is_empty(),"gzip tile exceeds budget or has trailing data");
+   z.by_ref().take(MAX_EXPANDED_BYTES as u64+1).read_to_end(&mut out)?;
+   ensure!(out.len()<=MAX_EXPANDED_BYTES,"MVT expanded bytes budget exceeded");
+   ensure!((allow_empty||!out.is_empty())&&z.get_ref().is_empty(),"gzip tile exceeds budget or has trailing data");
    Ok(out)
  }else{Ok(blob.to_vec())}
 }
@@ -163,7 +169,7 @@ pub(crate) fn assemble_group_shards(shards:&[(String,Vec<u8>)])->Result<(String,
             }}
             ensure!(found,"group shard missing source layer name");
         }
-        ensure!(raw.len().saturating_add(body.len())<=MAX_OUTPUT,"group expanded budget exceeded");
+        ensure!(raw.len().saturating_add(body.len())<=MAX_EXPANDED_BYTES,"group expanded budget exceeded");
         raw.extend_from_slice(&body);
     }
     let digest=group_sha(&raw);
@@ -233,17 +239,47 @@ fn preflight(mut b:&[u8],strict_project:bool)->Result<()> {
    15=>{ensure!(!version&&w==0&&n==2,"unsupported MVT version");version=true;},
    5=>{ensure!(!extent&&w==0&&(1..=16384).contains(&n),"invalid MVT extent");extent=true;},
    3=>{keys+=1;ensure!(w==2&&keys<=512&&v.len()<=128,"excessive MVT keys");},
-   4=>{total_values+=1;ensure!(w==2&&total_values<=MAX_FEATURES,"excessive MVT values");let(mut cnt,mut last)=(0,0);while !v.is_empty(){let(k,t,d,n)=frame(&mut v)?;cnt+=1;last=k;ensure!(cnt==1&&match k{1=>t==2&&d.len()<=2048,2=>t==5,3=>t==1,4..=6=>t==0,7=>t==0&&n<=1,_=>false},"invalid MVT scalar");}ensure!(cnt==1&&last>0,"invalid MVT scalar");},
-   2=>{total_features+=1;ensure!(w==2&&total_features<=MAX_FEATURES,"excessive MVT features");let(mut typ,mut geom,mut tags,mut id,mut cnt)=(false,false,false,false,0);while !v.is_empty(){let(k,t,mut d,n)=frame(&mut v)?;cnt+=1;ensure!(cnt<=16,"excessive MVT feature fields");match k{
+   4=>{total_values+=1;ensure!(w==2&&total_values<=MAX_WIRE_FEATURES,"excessive MVT values");let(mut cnt,mut last)=(0,0);while !v.is_empty(){let(k,t,d,n)=frame(&mut v)?;cnt+=1;last=k;ensure!(cnt==1&&match k{1=>t==2&&d.len()<=2048,2=>t==5,3=>t==1,4..=6=>t==0,7=>t==0&&n<=1,_=>false},"invalid MVT scalar");}ensure!(cnt==1&&last>0,"invalid MVT scalar");},
+   2=>{total_features+=1;ensure!(w==2&&total_features<=MAX_WIRE_FEATURES,"excessive MVT features");let(mut typ,mut geom,mut tags,mut id,mut cnt)=(false,false,false,false,0);while !v.is_empty(){let(k,t,mut d,n)=frame(&mut v)?;cnt+=1;ensure!(cnt<=16,"excessive MVT feature fields");match k{
     1=>{ensure!(!id&&t==0,"invalid MVT ID");id=true;},
     3=>{ensure!(!typ&&t==0&&(1..=3).contains(&n),"invalid MVT geometry kind");typ=true;},
     2|4=>{let flag=if k==2{&mut tags}else{&mut geom};ensure!(!*flag&&t==2,"invalid MVT packed array");*flag=true;let mut count=0;while !d.is_empty(){ensure!(varint(&mut d)?<=u32::MAX as u64,"MVT parameter exceeds u32");count+=1;}
-      if k==2{total_tags+=count;ensure!(count<=1024&&total_tags<=500_000,"excessive MVT tags");}else{total_commands+=count;ensure!(total_commands<=MAX_VERTICES*3,"excessive MVT geometry commands");}},
+      if k==2{total_tags+=count;ensure!(count<=1024&&total_tags<=MAX_WIRE_TAGS,"excessive MVT tags");}else{total_commands+=count;ensure!(total_commands<=MAX_WIRE_COMMANDS,"excessive MVT geometry commands");}},
     _=>{ensure!(!strict_project,"unexpected MVT project feature field");}
    }}ensure!(typ&&geom,"missing MVT geometry");},
    _=>{ensure!(!strict_project,"unexpected MVT project layer field");}
   }}ensure!(name&&version,"missing MVT name/version");
  }Ok(())
+}
+#[cfg(test)]
+#[test]
+fn dense_wire_frame_exceeds_legacy_caps_but_preserves_new_hard_bounds()->Result<()>{
+    use std::io::Write;
+    let count=38_886usize;
+    let mut state=0x9e3779b97f4a7c15u64;
+    let mut values=Vec::with_capacity(count);
+    let mut features=Vec::with_capacity(count);
+    for i in 0..count{
+        let text=(0..370).map(|_|{state^=state<<13;state^=state>>7;state^=state<<17;
+            (b'a'+(state%26) as u8) as char}).collect::<String>();
+        values.push(tile::Value{string_value:Some(text),..Default::default()});
+        features.push(tile::Feature{id:None,tags:vec![0,i as u32],r#type:Some(1),geometry:vec![9,0,0]});
+    }
+    let raw=MvtTile{layers:vec![tile::Layer{name:"l_aa".into(),version:2,extent:Some(4096),features,keys:vec!["name".into()],values}]}.encode_to_vec();
+    let mut encoder=flate2::write::GzEncoder::new(Vec::new(),flate2::Compression::fast());
+    encoder.write_all(&raw)?;
+    let bytes=encoder.finish()?;
+    assert!(bytes.len()>2*1024*1024&&bytes.len()<MAX_COMPRESSED_BYTES);
+    assert!(raw.len()>8*1024*1024&&raw.len()<MAX_EXPANDED_BYTES);
+    let decoded=uncompressed(&bytes,false)?;
+    assert_eq!(decoded,raw);preflight(&decoded,true)?;
+    let parsed=MvtTile::decode(decoded.as_slice())?;
+    assert_eq!(parsed.layers[0].features.len(),count);
+    let mut excessive=flate2::write::GzEncoder::new(Vec::new(),flate2::Compression::fast());
+    for _ in 0..33 {excessive.write_all(&vec![0;1024*1024])?;}
+    assert_eq!(uncompressed(&excessive.finish()?,true).unwrap_err().to_string(),"MVT expanded bytes budget exceeded");
+    println!("TEGOLA_DENSE_WIRE_PASS compressed={} expanded={} features={}",bytes.len(),raw.len(),count);
+    Ok(())
 }
 fn scalar(v:&tile::Value)->Result<Value>{
  let x=if let Some(s)=v.string_value.as_ref(){ensure!(s.len()<=2048&&!s.chars().any(|c|c<' '),"invalid MVT string");Value::String(s.clone())}else if let Some(f)=v.float_value{Value::from(f as f64)}else if let Some(f)=v.double_value{Value::from(f)}else if let Some(n)=v.int_value{Value::from(n)}else if let Some(n)=v.uint_value{Value::from(n)}else if let Some(n)=v.sint_value{Value::from(n)}else if let Some(b)=v.bool_value{Value::Bool(b)}else{bail!("invalid MVT scalar")};
@@ -364,7 +400,7 @@ pub fn portable_cache_mvt(bytes:&[u8])->Result<Vec<u8>>{
     if !changed&&bytes.starts_with(&[0x1f,0x8b]){return Ok(bytes.to_vec())}
     use std::io::Write;
     let mut encoder=flate2::write::GzEncoder::new(Vec::new(),flate2::Compression::fast());
-    if changed{let message=tile.encode_to_vec();ensure!(message.len()<=MAX_OUTPUT,"portable MVT expanded budget");encoder.write_all(&message)?;}else{encoder.write_all(&raw)?;}
+    if changed{let message=tile.encode_to_vec();ensure!(message.len()<=MAX_EXPANDED_BYTES,"portable MVT expanded budget");encoder.write_all(&message)?;}else{encoder.write_all(&raw)?;}
     let out=encoder.finish()?;ensure!(out.len()<=MAX_COMPRESSED_BYTES,"portable MVT compressed budget");Ok(out)
 }
 
@@ -456,7 +492,7 @@ fn public_cache_mvt_subset_inner(bytes:&[u8],selected:&BTreeMap<String,PublicMvt
     if omit_empty{tile.layers.retain(|l|!l.features.is_empty());}
     let raw=tile.encode_to_vec();
     if omit_empty&&raw.is_empty(){return Ok(Vec::new())}
-    ensure!(raw.len()<=MAX_OUTPUT,"public MVT subset expanded budget");
+    ensure!(raw.len()<=MAX_EXPANDED_BYTES,"public MVT subset expanded budget");
     preflight(&raw,true)?;
     use std::io::Write;
     let mut encoder=flate2::write::GzEncoder::new(Vec::new(),flate2::Compression::fast());

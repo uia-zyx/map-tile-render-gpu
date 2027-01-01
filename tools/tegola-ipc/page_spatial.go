@@ -351,7 +351,7 @@ func goSpatialMVT(ctx context.Context, features []goSpatialFeature, page goSpati
 		}
 	}
 	raw, err := proto.Marshal(&vt.Tile{Layers: []*vt.Tile_Layer{layer}})
-	if err != nil || len(raw) > maxExpanded {
+	if err != nil || len(raw) > maxPageExpanded {
 		return row, pageStageError("page_expanded_bytes", row, 0, 0, 0)
 	}
 	row.Raw = raw

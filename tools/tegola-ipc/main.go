@@ -37,8 +37,10 @@ import (
 	_ "github.com/go-spatial/tegola/provider/postgis"
 )
 
-const maxTile = 2 << 20
-const maxExpanded = 8 << 20
+const maxTile = 16 << 20
+const maxPageTile = 2 << 20
+const maxExpanded = 32 << 20
+const maxPageExpanded = 8 << 20
 const maxProjectLayers = 24
 const maxPending = 16
 const maxRootPending = 32
@@ -197,7 +199,11 @@ func readManifest(path string) (manifest, error) {
 	if !ok {
 		return m, errors.New("missing consumer limits")
 	}
-	expected := map[string]int{"compressed_bytes": maxTile, "expanded_bytes": maxExpanded, "features": 20000, "vertices_per_layer": 250000, "command_varints": 750000, "tags": 500000, "decoded_layer_bytes": maxExpanded, "decoded_project_bytes": 32 << 20}
+	expected := map[string]int{"compressed_bytes": maxTile, "expanded_bytes": maxExpanded, "features": 100000, "vertices_per_layer": 250000, "command_varints": 3000000, "tags": 2000000, "decoded_layer_bytes": 8<<20, "decoded_project_bytes": 32 << 20}
+    // Preserve old immutable generation descriptors; reject mixed tuples.
+    if n,ok:=limits["compressed_bytes"].(json.Number);ok&&n.String()==fmt.Sprint(2<<20){
+        expected["compressed_bytes"]=2<<20; expected["expanded_bytes"]=8<<20;expected["features"]=20000;expected["command_varints"]=750000;expected["tags"]=500000
+    }
 	if len(limits) != len(expected) {
 		return m, errors.New("consumer limit mismatch")
 	}

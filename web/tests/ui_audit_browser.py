@@ -247,13 +247,44 @@ with sync_playwright() as pw:
   # in a bounded Settings browser. This tests the library’s own real fallback
   # rather than making an operator-interaction test depend on software shader
   # timing. Ordinary app tests cover the automatic low-cost runtime fallback.
-  state=copy.deepcopy(project);kit_browser=pw.chromium.launch(executable_path=os.environ.get('CHROME_BINARY','/usr/bin/chromium'),args=['--no-sandbox','--disable-dev-shm-usage','--disable-webgl','--disable-webgl2']);c=kit_browser.new_context(viewport={'width':1440,'height':900},color_scheme='light');c.route('**/*',route);p=c.new_page();p.goto(f'{base}/studio?project=audit&lang=ru&workspace=settings&glass=on');p.locator('#health[data-status=ok]').wait_for(state='attached',timeout=120000);store_select=p.locator('.studio-liquid-select').filter(has_text='Тип хранилища');cache_select=p.locator('.studio-liquid-select').filter(has_text='Кеширование карты');store_select.wait_for(state='attached',timeout=120000);source_details=p.locator('details.settings-configured');source_details.locator('summary').click();store_select.wait_for(timeout=90000);store_select.locator('[data-glass-host]').click(timeout=90000);p.get_by_role('option',name='PostGIS',exact=True).click(timeout=90000);p.locator('.settings-configured-list .structure-row').last.wait_for();assert p.locator('.settings-configured-list .structure-row').count()==3;source_details.locator('summary').click();cache_select.wait_for(timeout=120000);p.locator('.studio-liquid-button[data-glass-host]').first.wait_for(timeout=120000)
-  assert p.locator('.studio-liquid-card[data-glass-host]').count()>0 and p.locator('.studio-liquid-select [data-glass-host]').count()>0
+  state=copy.deepcopy(project);kit_browser=pw.chromium.launch(executable_path=os.environ.get('CHROME_BINARY','/usr/bin/chromium'),args=['--no-sandbox','--disable-dev-shm-usage','--disable-webgl','--disable-webgl2']);c=kit_browser.new_context(viewport={'width':1440,'height':900},color_scheme='light');c.route('**/*',route);p=c.new_page();p.goto(f'{base}/studio?project=audit&lang=ru&workspace=settings&glass=on');p.locator('#health[data-status=ok]').wait_for(state='attached',timeout=120000);store_select=p.locator('.studio-liquid-select').filter(has_text='Тип хранилища');cache_select=p.locator('.studio-liquid-select').filter(has_text='Кеширование карты');store_select.wait_for(state='attached',timeout=120000);source_details=p.locator('details.settings-configured');source_details.locator('summary').click();store_select.wait_for(timeout=90000);store_select.get_by_role('combobox').click(timeout=90000);p.get_by_role('option',name='PostGIS',exact=True).click(timeout=90000);p.locator('.settings-configured-list .structure-row').last.wait_for();assert p.locator('.settings-configured-list .structure-row').count()==3;source_details.locator('summary').click();cache_select.wait_for(timeout=120000);p.locator('.studio-liquid-button[data-glass-host]').first.wait_for(timeout=120000)
+  assert p.locator('.studio-liquid-card[data-glass-host]').count()>0 and p.locator('.studio-liquid-select .studio-liquid-select-trigger[role=combobox]').count()>0
   assert p.locator('.studio-liquid-button[data-glass-host]>canvas').count()>0
   p.screenshot(path=str(out/'1440-liquid-full-kit-settings.png'));print('LIQUID_GLASS_FULL_KIT_MOUNTED',p.locator('.studio-liquid-button[data-glass-host]').count(),'GPU_RASTER_READY',p.locator('[data-glass-ready]').count(),flush=True)
   # The real SDK select and menu open/close without modifying the project. Software
   # WebGL may use the original kit CSS fallback while its GPU shaders compile.
-  cache_select.locator('[data-glass-host]').click(timeout=90000);p.get_by_role('option',name='Прямой SQL · без кеша').wait_for(timeout=90000);p.keyboard.press('Escape');p.locator('.studio-liquid-action-trigger').wait_for(timeout=90000);p.locator('.studio-liquid-action-trigger').click(timeout=90000);p.get_by_role('menuitem',name='Топография').wait_for(timeout=90000);p.keyboard.press('Escape');c.close();kit_browser.close()
+  selector=cache_select.get_by_role('combobox')
+  # Tab into the existing SDK trigger, then assert one keyboard outline (no
+  # duplicated utility ring/canvas rim). Escape must not change its selection.
+  selector.focus();p.keyboard.press('Tab');p.keyboard.press('Shift+Tab')
+  assert selector.evaluate("e=>document.activeElement===e&&e.matches(':focus-visible')")
+  assert selector.evaluate("e=>getComputedStyle(e).outlineStyle==='solid'&&getComputedStyle(e).outlineWidth==='2px'&&getComputedStyle(e).boxShadow==='none'")
+  before=selector.inner_text();selector.press('Enter')
+  popup=p.locator('.studio-liquid-select-popup:visible');popup.wait_for(timeout=90000)
+  p.get_by_role('option',name='Прямой SQL · без кеша').wait_for(timeout=90000)
+  assert popup.locator('canvas').count()==0
+  assert popup.evaluate("e=>{const c=getComputedStyle(e),ref=getComputedStyle(document.documentElement).getPropertyValue('--panel').trim();const probe=document.createElement('span');probe.style.backgroundColor=ref;document.body.append(probe);const expected=getComputedStyle(probe).backgroundColor;probe.remove();return c.backgroundColor===expected&&c.opacity==='1'&&!c.backgroundColor.includes('rgba')}")
+  assert popup.bounding_box()['width']>=min(selector.bounding_box()['width'],576,p.viewport_size['width']-24)-1
+  p.screenshot(path=str(out/'1440-liquid-opaque-select.png'))
+  p.keyboard.press('Escape');popup.wait_for(state='hidden');assert selector.inner_text()==before
+  p.locator('.studio-liquid-action-trigger').wait_for(timeout=90000);p.locator('.studio-liquid-action-trigger').click(timeout=90000);p.get_by_role('menuitem',name='Топография').wait_for(timeout=90000);p.keyboard.press('Escape')
+  # Scroll the actual selected layer, not a document/page or map: expanded
+  # controls must remain reachable and sticky action footer inside the dock.
+  p.locator('.workspace-nav>button').nth(2).click();p.locator('[data-node-id="places"] .layer-name').click()
+  panel=p.locator('#studio-dock-right .inspector-scroll');panel.wait_for(state='visible')
+  p.set_viewport_size({'width':1440,'height':520})
+  for name in ('Упрощение и масштаб','Подписи объектов'):
+   summary=panel.locator('summary').filter(has_text=name).first
+   if not summary.evaluate("e=>e.parentElement.open"):summary.click()
+  panel.evaluate('e=>e.scrollTop=0')
+  assert panel.evaluate("e=>e.scrollHeight>e.clientHeight+30"),'expanded inspector did not produce bounded scrolling'
+  before_map=p.locator('.map-main').bounding_box();before_doc=p.evaluate('window.scrollY')
+  panel.hover(position={'x':10,'y':20});p.mouse.wheel(0,400)
+  p.wait_for_function("()=>document.querySelector('#studio-dock-right .inspector-scroll').scrollTop>0")
+  assert p.evaluate('window.scrollY')==before_doc and p.locator('.map-main').bounding_box()==before_map
+  panel.evaluate('e=>e.scrollTop=e.scrollHeight')
+  assert panel.evaluate("e=>{const footer=e.querySelector('.editor-actions'),a=e.getBoundingClientRect(),b=footer.getBoundingClientRect();return b.top>=a.top-1&&b.bottom<=a.bottom+2}"),'layer action buttons clipped below viewport'
+  p.screenshot(path=str(out/'1440-liquid-inspector-scroll.png'));c.close();kit_browser.close()
   # History navigation cannot bypass the unsaved style confirmation.
   state=copy.deepcopy(project);c=browser.new_context(viewport={'width':1440,'height':900});c.route('**/*',route);p=c.new_page();p.goto(f'{base}/studio?project=audit&lang=ru');p.locator('#health[data-status=ok]').wait_for(state='attached',timeout=90000);p.locator('.workspace-nav>button').nth(1).click();p.locator('.sources-workspace').wait_for();p.locator('.workspace-nav>button').nth(2).click();p.locator('[data-node-id="places"] .layer-name').click();p.locator('.style-editor').wait_for()
   p.get_by_text('Подписи объектов',exact=True).click();p.get_by_role('checkbox',name='Показывать подписи').check();p.get_by_text('Черновик',exact=True).wait_for();p.locator('.studio-project-title').get_by_text('Не сохранено',exact=True).wait_for();deny=[]
@@ -287,3 +318,4 @@ with sync_playwright() as pw:
  browser.close()
 server.shutdown()
 print('UI fixture actual Chromium complete')
+

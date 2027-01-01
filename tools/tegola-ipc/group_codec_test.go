@@ -39,7 +39,7 @@ func TestGroupBundlePreservesExactFramesAndEmptyShard(t *testing.T){
 
 func TestOversizedUnionDiagnosticRetainsIndividualGroupSizes(t *testing.T){
     rng:=rand.New(rand.NewSource(42));names:=[]string{"l_aa","l_bb","l_cc","l_dd"};var frames [][]byte;var raw []byte
-    for _,name:=range names[:3]{payload:=make([]byte,1<<20);if _,err:=rng.Read(payload);err!=nil{t.Fatal(err)};frame:=fixtureFrame(name,payload);frames=append(frames,frame);raw=append(raw,frame...)}
+    for _,name:=range names[:3]{payload:=make([]byte,6<<20);if _,err:=rng.Read(payload);err!=nil{t.Fatal(err)};frame:=fixtureFrame(name,payload);frames=append(frames,frame);raw=append(raw,frame...)}
     union,err:=groupGzip(raw);if err!=nil{t.Fatal(err)};if len(union)<=maxTile{t.Fatal("fixture must exceed ordinary union cap")}
     if _,err=splitGroupBundle(union,names);err==nil{t.Fatal("ordinary publication budget was relaxed")}
     got,err:=inspectGroupSizes(union,names);if err!=nil||len(got)!=4{t.Fatal(got,err)}
@@ -51,9 +51,9 @@ func TestOversizedUnionDiagnosticRetainsIndividualGroupSizes(t *testing.T){
 }
 
 func TestSingleOversizedGroupDiagnosticStreamsFrameAndCountsFeatures(t *testing.T){
-    rng:=rand.New(rand.NewSource(84));payload:=make([]byte,9<<20);if _,err:=rng.Read(payload);err!=nil{t.Fatal(err)}
+    rng:=rand.New(rand.NewSource(84));payload:=make([]byte,20<<20);if _,err:=rng.Read(payload);err!=nil{t.Fatal(err)}
     raw:=fixtureFrame("l_aa",payload);encoded,err:=groupGzip(raw);if err!=nil{t.Fatal(err)}
-    if len(encoded)<=maxTile||len(raw)<=maxExpanded{t.Fatal("fixture must exceed both wire budgets")}
+    if len(encoded)<=maxTile{t.Fatal("fixture must exceed compressed wire budget")}
     got,err:=inspectSingleGroupSize(encoded,"l_aa");if err!=nil{t.Fatal(err)}
     if got.Group!="l_aa"||got.CompressedBytes!=len(encoded)||got.ExpandedBytes!=len(raw)||got.Features!=1{t.Fatal("single group diagnostic mismatch",got)}
     if _,err=inspectSingleGroupSize(encoded,"l_bb");err==nil{t.Fatal("unknown group accepted")}

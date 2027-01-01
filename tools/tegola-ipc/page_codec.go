@@ -81,16 +81,16 @@ func pageRecord(row completePageRow,group string)(completePageRecord,error){
     if row.WKBBytes<=0||row.WKBBytes>4<<20{return p,pageStageError("page_wkb_bytes",row,0,0,0)}
     if !validPageBounds(row.Bounds){return p,pageStageError("invalid_page_bounds",row,0,0,0)}
     if len(row.Raw)==0{return p,pageStageError("page_missing_payload",row,0,0,0)}
-    if len(row.Raw)>maxExpanded{return p,pageStageError("page_expanded_bytes",row,0,0,0)}
+    if len(row.Raw)>maxPageExpanded{return p,pageStageError("page_expanded_bytes",row,0,0,0)}
     order,_,err:=groupFrames(row.Raw,map[string]bool{group:true});if err!=nil||len(order)!=1||order[0]!=group{return p,pageStageError("page_frame_invalid",row,0,0,0)}
-    encoded,err:=groupGzip(row.Raw);if err!=nil{return p,pageStageError("page_encode_failed",row,0,0,0)};if len(encoded)>maxTile{return p,pageStageError("page_compressed_bytes",row,len(encoded),0,0)}
+    encoded,err:=groupGzip(row.Raw);if err!=nil{return p,pageStageError("page_encode_failed",row,0,0,0)};if len(encoded)>maxPageTile{return p,pageStageError("page_compressed_bytes",row,len(encoded),0,0)}
     sum:=sha256.Sum256(encoded)
     p.Descriptor=completePageDescriptor{uint32(row.ID),uint32(row.Features),uint64(row.WKBBytes),row.Bounds,uint32(len(encoded)),hex.EncodeToString(sum[:])}
     p.Gzip=encoded;return p,nil
 }
 func writePageRecord(w io.Writer,p completePageRecord)error{
     d:=p.Descriptor
-    if d.Bytes!=uint32(len(p.Gzip))||d.Bytes==0||d.Bytes>maxTile||d.Features==0||d.Features>20000||d.WKBBytes==0||d.WKBBytes>4<<20||!validPageBounds(d.Bounds){return errors.New("invalid page descriptor")}
+    if d.Bytes!=uint32(len(p.Gzip))||d.Bytes==0||d.Bytes>maxPageTile||d.Features==0||d.Features>20000||d.WKBBytes==0||d.WKBBytes>4<<20||!validPageBounds(d.Bounds){return errors.New("invalid page descriptor")}
     sum:=sha256.Sum256(p.Gzip);if d.SHA!=hex.EncodeToString(sum[:]){return errors.New("page digest mismatch")}
     var h [pageHeaderBytes]byte
     binary.BigEndian.PutUint32(h[0:4],d.ID);binary.BigEndian.PutUint32(h[4:8],d.Features);binary.BigEndian.PutUint64(h[8:16],d.WKBBytes)
@@ -104,7 +104,7 @@ func readPageRecord(r io.Reader,group string)(completePageRecord,error){
     if _,err:=io.ReadFull(r,h[:]);err!=nil{return p,err}
     d:=completePageDescriptor{ID:binary.BigEndian.Uint32(h[0:4]),Features:binary.BigEndian.Uint32(h[4:8]),WKBBytes:binary.BigEndian.Uint64(h[8:16]),Bytes:binary.BigEndian.Uint32(h[48:52]),SHA:hex.EncodeToString(h[52:])}
     for i:=range d.Bounds{d.Bounds[i]=math.Float64frombits(binary.BigEndian.Uint64(h[16+8*i:24+8*i]))}
-    if d.Bytes==0||d.Bytes>maxTile||d.Features==0||d.Features>20000||d.WKBBytes==0||d.WKBBytes>4<<20||!validPageBounds(d.Bounds){return p,errors.New("invalid page descriptor")}
+    if d.Bytes==0||d.Bytes>maxPageTile||d.Features==0||d.Features>20000||d.WKBBytes==0||d.WKBBytes>4<<20||!validPageBounds(d.Bounds){return p,errors.New("invalid page descriptor")}
     raw:=make([]byte,d.Bytes);if _,err:=io.ReadFull(r,raw);err!=nil{return p,err}
     sum:=sha256.Sum256(raw);if d.SHA!=hex.EncodeToString(sum[:]){return p,errors.New("page digest mismatch")}
     expanded,err:=groupGunzip(raw);if err!=nil{return p,err};order,_,err:=groupFrames(expanded,map[string]bool{group:true});if err!=nil||len(order)!=1||order[0]!=group{return p,errors.New("invalid page frame")}

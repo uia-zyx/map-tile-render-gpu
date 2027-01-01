@@ -101,7 +101,7 @@ func samePageIdentity(p completeParentReceipt, parent cache.Key, group string) b
 		if _, ok := pageXYZKey(parent, group, d.ID); !ok {
 			return false
 		}
-		if p.Budgets[i].ID != d.ID || p.Budgets[i].DecodedBytes == 0 || p.Budgets[i].DecodedBytes > 32<<20 || (i > 0 && d.ID <= p.Pages[i-1].ID) || d.Features == 0 || d.Features > 20000 || d.WKBBytes == 0 || d.WKBBytes > 4<<20 || d.Bytes == 0 || d.Bytes > maxTile || !pageDigestValid(d.SHA) || !validPageBounds(d.Bounds) {
+		if p.Budgets[i].ID != d.ID || p.Budgets[i].DecodedBytes == 0 || p.Budgets[i].DecodedBytes > 32<<20 || (i > 0 && d.ID <= p.Pages[i-1].ID) || d.Features == 0 || d.Features > 20000 || d.WKBBytes == 0 || d.WKBBytes > 4<<20 || d.Bytes == 0 || d.Bytes > maxPageTile || !pageDigestValid(d.SHA) || !validPageBounds(d.Bounds) {
 			return false
 		}
 	}

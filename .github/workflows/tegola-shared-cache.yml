@@ -83,7 +83,7 @@ jobs:
           SELECT false,'excluded',0,'never expose',ST_Translate(ST_Centroid(ST_TileEnvelope(14,5000,5000)),100,0)::geometry(Point,3857);
           CREATE INDEX ON map_tile_test.tegola_polygons USING gist(geom);
           CREATE INDEX ON map_tile_test.tegola_points USING gist(geom);
-          INSERT INTO map_tile_test.tegola_dense SELECT true,'dense-'||i,i,'never expose',ST_Translate(ST_Centroid(ST_TileEnvelope(14,5000,5000)),(i%145)-72,(i/145)-72)::geometry(Point,3857) FROM generate_series(1,20001) AS i;
+          INSERT INTO map_tile_test.tegola_dense SELECT true,'dense',1,'never expose',ST_Translate(ST_Centroid(ST_TileEnvelope(14,5000,5000)),(i%317)-158,(i/317)-158)::geometry(Point,3857) FROM generate_series(1,100001) AS i;
           CREATE INDEX ON map_tile_test.tegola_dense USING gist(geom);
           CREATE ROLE map_reader LOGIN PASSWORD :'fixture_password';
           GRANT CONNECT ON DATABASE map_test TO map_reader;

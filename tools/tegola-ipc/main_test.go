@@ -221,3 +221,14 @@ func TestDecodedLayerAllowanceIsGenerationBound(t *testing.T) {
     }
   }
 }
+
+func TestExpandedWireBudgetAcceptsObservedHeavyGroup(t *testing.T) {
+    // Deterministic incompressible bytes and repeated tail approximate the
+    // reported 7.65 MiB compressed / 14.6 MiB expanded source.
+    raw:=make([]byte,14632888)
+    var state uint64=0x9e3779b97f4a7c15
+    for i:=0;i<7652380;i++ {state^=state<<13;state^=state>>7;state^=state<<17;raw[i]=byte(state)}
+    body:=compressed(raw)
+    if len(body)<=2<<20||len(body)>maxTile {t.Fatal("fixture compressed size",len(body))}
+    if code,n:=gzipFailure(body);code!=""||n!=len(raw){t.Fatal(code,n)}
+}

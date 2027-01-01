@@ -11,7 +11,7 @@ const EXTENT:u32=4096;
 const BUFFER:i64=1024;
 pub(super) const MAX_FEATURES:usize=20_000;
 pub(super) const MAX_VERTICES:usize=250_000;
-pub(super) const MAX_OUTPUT:usize=8*1024*1024;
+pub(super) const MAX_OUTPUT:usize=map_tile_render_gpu::mvt_decode::MAX_EXPANDED_BYTES;
 const MAX_INPUT_BYTES:usize=16*1024*1024;
 type Handle=*mut c_void;
 struct Api{

@@ -75,7 +75,7 @@ impl OriginalPageSelection{
     }
 }
 fn validate_descriptor(d:&PageDescriptor)->Result<()>{
-    ensure!(d.features>0&&d.features<=20_000&&d.wkb_bytes>0&&d.wkb_bytes<=4*1024*1024&&d.bytes>0&&d.bytes as usize<=mvt_decode::MAX_COMPRESSED_BYTES&&lowercase_hex(&d.sha256,64)&&valid_bounds(d.bbox),"invalid original page descriptor");Ok(())
+    ensure!(d.features>0&&d.features<=20_000&&d.wkb_bytes>0&&d.wkb_bytes<=4*1024*1024&&d.bytes>0&&d.bytes as usize<=(2*1024*1024)&&lowercase_hex(&d.sha256,64)&&valid_bounds(d.bbox),"invalid original page descriptor");Ok(())
 }
 fn page_witness(tile:&ValidatedMvtTile,d:&PageDescriptor,scheduled:bool)->Result<Vec<[u8;16]>>{
     let w=tile.original_page_witness()?;
@@ -156,7 +156,7 @@ impl TegolaProjectCache{
                 mvt_decode::reserve_dense(self.decoded_layer_allowance,scratch_and_retained,&mut reservation)?;
             }
             let stage_start=std::time::Instant::now();
-            let raw=mvt_decode::read_bounded_file(&self.root,&page_parts(&self.map,group,d.id,anchor)?,mvt_decode::MAX_COMPRESSED_BYTES)?.context("original page receipt without file")?;
+            let raw=mvt_decode::read_bounded_file(&self.root,&page_parts(&self.map,group,d.id,anchor)?,(2*1024*1024))?.context("original page receipt without file")?;
             ensure!(raw.len()==d.bytes as usize&&hash(&raw)==d.sha256,"original page digest mismatch");
             selected_compressed_bytes=selected_compressed_bytes.checked_add(raw.len()).context("selected compressed page bytes overflow")?;
             read_hash_ms+=stage_start.elapsed().as_secs_f64()*1000.;
