@@ -241,7 +241,7 @@ impl Default for RayMaterial{fn default()->Self{Self{kind:0,roughness:0.78,metal
  pub shadow:u8,pub softness:u8,pub ambient:u8,pub relief:u16,
 }
 impl Default for RayOptions{fn default()->Self{Self{shadow:70,softness:2,ambient:50,relief:100}}}
-#[derive(Clone,Copy)]struct Surface{base:V,n:V,rough:f64,metal:f64,ao:f64,emissive:V,kind:u32}
+#[derive(Clone,Copy)]struct Surface{base:V,n:V,rough:f64,metal:f64,ao:f64,emissive:V,kind:u32,leaf:bool}
 fn blend(a:f64,b:f64,w:f64)->f64{a+(b-a)*w}
 fn rgb_mix(a:V,b:V,w:f64)->V{std::array::from_fn(|i|blend(a[i],b[i],w))}
 fn mul_rgb(a:V,b:V)->V{std::array::from_fn(|i|a[i]*b[i])}
@@ -322,7 +322,7 @@ fn hit_surface(mesh:&Mesh,h:Hit,p:V,dir:V,m:f64,options:RayOptions,material:&dyn
   let src=std::array::from_fn(|i|linear((s[i]*255.).round().clamp(0.,255.)as u8));
   c=if im.blend==super::oblique_imagery::ImageryBlend::Normal&&a>=1.-1e-8{src}else{rgb_mix(c,if im.blend==super::oblique_imagery::ImageryBlend::Multiply{mul_rgb(c,src)}else{src},a)};
  }
- Surface{base:c,n,rough:rough.clamp(0.08,1.),metal:metal.clamp(0.,1.),ao:ao.clamp(0.,1.),emissive:mat.emissive,kind:mat.kind}
+ Surface{base:c,n,rough:rough.clamp(0.08,1.),metal:metal.clamp(0.,1.),ao:ao.clamp(0.,1.),emissive:mat.emissive,kind:mat.kind,leaf:leaf.is_some()}
 }
 fn fresnel(c:f64,f0:V)->V{f0.map(|v|v+(1.-v)*(1.-c.clamp(0.,1.)).powi(5))}
 fn f0(s:Surface)->V{rgb_mix([if s.kind==1{0.02}else{0.04};3],s.base,s.metal)}
@@ -331,7 +331,10 @@ fn environment(light:Lighting)->V{match light{Lighting::Night=>[0.018,0.032,0.07
 /// with actual ray-computed visibility. Not a bounced-light GI solution.
 fn radiance(s:Surface,eye:V,sun:V,light:Lighting,visibility:f64,ambient:f64)->V{
  if s.kind==6{return if light==Lighting::Night{mul_rgb(s.base,[0.16,0.23,0.39])}else{s.base}}
- let n=s.n;let nv=dot(n,eye).max(0.001);let nl=dot(n,sun).max(0.);let h=unit(add(sun,eye));
+ let n=s.n;let nv=dot(n,eye).max(0.001);let cosine=dot(n,sun);
+ // The existing raster PBR shader allows a small, bounded direct
+ // backlight term only on explicit two-sided cutout leaf cards.
+ let nl=cosine.max(if s.leaf{0.16*(-cosine).max(0.)}else{0.});let h=unit(add(sun,eye));
  let nh=dot(n,h).max(0.);let vh=dot(eye,h).max(0.);let a=s.rough.powi(2);let a2=a*a;
  let d=a2/(std::f64::consts::PI*(nh*nh*(a2-1.)+1.).powi(2)).max(1e-7);
  let g1=|x:f64|{let k=(s.rough+1.).powi(2)/8.;x/(x*(1.-k)+k).max(1e-6)};
@@ -387,10 +390,14 @@ fn render_pbr_inner(mesh:&Mesh,rect:TileRect,camera:Camera,background:[u8;3],lig
    let (point,geom,surface,ignore)=if let Some(h)=hit{
     let point=ray.at(h.t);let geom=if dot(h.normal,dir)>0.{mul(h.normal,-1.)}else{h.normal};
     (point,geom,hit_surface(mesh,h,point,dir,m,options,material,atlas),Some(h.index))
-   }else if mesh.dem_surface(){continue}else{(p,[0.,0.,1.],Surface{base:background.map(linear),n:[0.,0.,1.],rough:1.,metal:0.,ao:1.,emissive:[0.;3],kind:6},None)};
+   }else if mesh.dem_surface(){continue}else{(p,[0.,0.,1.],Surface{base:background.map(linear),n:[0.,0.,1.],rough:1.,metal:0.,ao:1.,emissive:[0.;3],kind:6,leaf:false},None)};
    let phase=hash(seed^si as u64)*std::f64::consts::TAU;
    let mut visibility=1.;
-   if light!=Lighting::Night&&options.shadow>0&&dot(geom,sun)>0.{
+   // Backlit leaf transmission must use the same actual sun visibility
+   // as the front face; never shine through an opaque blocker. Other
+   // back-facing surfaces retain the old no-shadow-query path.
+   let incidence=dot(geom,sun);
+   if light!=Lighting::Night&&options.shadow>0&&(incidence>0.||(surface.leaf&&incidence<0.)){
     let mut occluded=0;
     for i in 0..sun_samples{
      let radius=if sun_samples==1{0.}else{f64::from(options.softness)*0.0045*((i as f64+0.5)/sun_samples as f64).sqrt()};
@@ -416,7 +423,10 @@ fn render_pbr_inner(mesh:&Mesh,rect:TileRect,camera:Camera,background:[u8;3],lig
        let rr=Ray{origin:add(point,mul(rd,EPS*8.)),dir:rd};
        if let Some(h)=bvh.trace(rr,f64::INFINITY,Some(index),false,&mut work)?{
         let s=hit_surface(mesh,h,rr.at(h.t),rd,m,options,material,atlas);
-        incoming=radiance(s,mul(rd,-1.),sun,light,1.,ambient);
+        // The lightweight reflected-hit estimate has no sun-visibility
+        // query. Preserve its previous one-sided direct term rather than
+        // adding unoccluded leaf transmission on the secondary path.
+        incoming=radiance(Surface{leaf:false,..s},mul(rd,-1.),sun,light,1.,ambient);
        }
       }
      }
@@ -456,7 +466,7 @@ fn render_pbr_inner(mesh:&Mesh,rect:TileRect,camera:Camera,background:[u8;3],lig
   // The raster PBR shader has a blue Night incident light, distinct from
   // the sky/ambient and independent emissive material. Isolate direct light
   // from these terms so a white-tinted raytrace cannot pass by accident.
-  let s=Surface{base:[0.5;3],n:[0.,0.,1.],rough:0.42,metal:0.,ao:1.,emissive:[0.;3],kind:0};
+  let s=Surface{base:[0.5;3],n:[0.,0.,1.],rough:0.42,metal:0.,ao:1.,emissive:[0.;3],kind:0,leaf:false};
   let direct=radiance(s,[0.,0.,1.],unit(Lighting::Night.solar().direction),Lighting::Night,1.,0.);
   assert!(direct[2]>0.001);
   assert!((direct[0]/direct[2]-0.34).abs()<1e-6,"night red / blue must match PBR shader: {direct:?}");
@@ -484,6 +494,47 @@ fn render_pbr_inner(mesh:&Mesh,rect:TileRect,camera:Camera,background:[u8;3],lig
   assert!(warm[0]>165&&warm[0]>warm[1]&&warm[1]>warm[2],"emissive panel must retain its warm color: {warm:?}");
   let child=render_pbr(&m,TileRect::new(19,r.x+1,r.y,1).unwrap(),cam,[0;3],Lighting::Night,1,opt,&material,&|_,rgb|rgb).unwrap();
   for y in 0..256{assert_eq!(&child.rgba[y*1024..(y+1)*1024],&all.rgba[y*2048+1024..(y+1)*2048]);}
+ }
+ #[test]fn backlit_cutout_leaf_matches_raster_transmission_and_respects_shadow(){
+  // The actual bundled cutout atlas on a vertical two-sided card. Camera
+  // views from the east; the existing Day sun comes from the west.
+  // The shadow wall is behind the card and cannot cover its camera view.
+  let mesh=|blocker:bool,leaf:bool|{
+   let mut m=Mesh::default();m.set_dem_surface(true);
+   let v=[[0.,-22.,4.],[0.,22.,4.],[0.,22.,42.],[0.,-22.,42.]];
+   let uv=[[0.,0.],[0.5,0.],[0.5,0.5],[0.,0.5]];
+   for [a,b,c] in [[0,1,2],[0,2,3]]{
+    let t=super::super::oblique_raster::Triangle{vertices:[v[a],v[b],v[c]],color:[180,210,150],order:1,lit:true,shadow:false};
+    if leaf{m.add_foliage(t,[uv[a],uv[b],uv[c]]).unwrap()}else{m.add(t).unwrap()}
+   }
+   if blocker{m.quad([-25.,-65.,20.],[-25.,65.,20.],[-25.,65.,120.],[-25.,-65.,120.],[120;3],2,true).unwrap();}
+   m
+  };
+  let rect=TileRect::new(19,(1<<18)-1,(1<<18)-1,2).unwrap();let camera=Camera::new(45,90).unwrap();
+  let mat=|order|Some(RayMaterial{kind:if order==1{2}else{0},roughness:0.91,normal_strength:0.,..Default::default()});
+  let render=|m:&Mesh,shadow|render_pbr(m,rect,camera,[1;3],Lighting::Day,1,RayOptions{shadow,softness:0,ambient:25,relief:0},&mat,&|_,rgb|rgb).unwrap();
+  let leaf=mesh(false,true);let wall=mesh(true,true);
+  let unblocked=render(&leaf,100);let blocked=render(&wall,100);let disabled=render(&wall,0);
+  let mut count=0;let mut total=0u64;let mut shadowed=0u64;
+  for ((a,b),c) in unblocked.rgba.chunks_exact(4).zip(blocked.rgba.chunks_exact(4)).zip(disabled.rgba.chunks_exact(4)){
+   if a[3]==0{continue}
+   count+=1;assert_eq!(a,c,"wall is behind the card, and shadow strength zero retains its lighting");
+   assert_eq!(b[3],a[3]);total+=u64::from(a[1]);shadowed+=u64::from(b[1]);
+  }
+  assert!(count>2000&&count<15000,"actual cutout coverage must leave alpha holes: {count}");
+  assert!(total>shadowed+count as u64*3,"backlit cutout must receive transmitted direct light and respect occluders: mean delta {}",(total as f64-shadowed as f64)/count as f64);
+  // The wide occluder blocks the full sampled sun disc. Soft rays must
+  // not leak through it, and independently rendered XYZ children retain
+  // the same world-space coverage, color and shadow samples.
+  let soft=RayOptions{shadow:100,softness:8,ambient:25,relief:0};
+  let wide=render_pbr(&wall,rect,camera,[1;3],Lighting::Day,1,soft,&mat,&|_,rgb|rgb).unwrap();
+  for (p,q) in unblocked.rgba.chunks_exact(4).zip(wide.rgba.chunks_exact(4)).enumerate().filter_map(|(i,(p,q))|if p[3]>0{Some((&blocked.rgba[i*4..(i+1)*4],q))}else{None}){assert_eq!(p,q);}
+  assert!(wide.tested_samples>blocked.tested_samples);
+  let child=render_pbr(&wall,TileRect::new(19,rect.x,rect.y,1).unwrap(),camera,[1;3],Lighting::Day,1,soft,&mat,&|_,rgb|rgb).unwrap();
+  for y in 0..256{assert_eq!(&child.rgba[y*1024..(y+1)*1024],&wide.rgba[y*2048..y*2048+1024]);}
+  let opaque=mesh(false,false);let opaque_wall=mesh(true,false);
+  let a=render(&opaque,100);let b=render(&opaque_wall,100);
+  for (p,q) in a.rgba.chunks_exact(4).zip(b.rgba.chunks_exact(4)){if p[3]>0{assert_eq!(p,q,"opaque non-leaf geometry must stay one-sided");}}
  }
  #[test]fn actual_atlas_pbr_channels_and_parallax(){
   let atlas=super::super::material_assets::cpu_atlas().unwrap();
