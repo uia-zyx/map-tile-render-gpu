@@ -76,7 +76,7 @@ fn detail_reject(message:impl Into<String>)->anyhow::Error{
 }
 /// Effective host and cgroup memory, including ancestor limits. Unknown
 /// measurements fall back to the existing shared bounded source pool.
-fn detail_memory()->(Option<usize>,Option<usize>){
+pub(crate) fn detail_memory()->(Option<usize>,Option<usize>){
     use std::{fs,path::{Path,Component}};
     let info=fs::read_to_string("/proc/meminfo").unwrap_or_default();
     let mem=|key:&str|info.lines().find_map(|l|l.strip_prefix(key)?.split_whitespace().next()?.parse::<usize>().ok().map(|k|k/1024));

@@ -8,7 +8,7 @@ from regional_sources import atomic_json,sha,checked_bbox
 from scene_catalog import catalog as scene_catalog,profiles
 from gallery_contract import capability_issue,validate_variant_response,summarize_relief
 from PIL import Image,ImageDraw,ImageFont
-p=argparse.ArgumentParser();p.add_argument('base');p.add_argument('out');p.add_argument('--span',type=int,choices=[2,4],default=2);p.add_argument('--prefix',default='');p.add_argument('--project-style',choices=[x['id'] for x in profiles()]);p.add_argument('--include-raytrace',action='store_true',help='Opt in to additional experimental CPU-BVH PNG presets');p.add_argument('--zoom',type=int);p.add_argument('--lon',type=float);p.add_argument('--lat',type=float);p.add_argument('--dem',default='registry:region-copdem');p.add_argument('--manifest',type=Path);p.add_argument('--imagery-layer',help='Optional saved GeoTIFF layer id or auto for manifest-owned hybrid comparisons');p.add_argument('--allow-partial-imagery',action='store_true',help='Permit hybrid mosaic window extending outside the declared imagery footprint; record limitation');p.add_argument('--variants',help='Comma-separated variant IDs, default: all');args=p.parse_args()
+p=argparse.ArgumentParser();p.add_argument('base');p.add_argument('out');p.add_argument('--span',type=int,choices=[2,4],default=2);p.add_argument('--prefix',default='');p.add_argument('--project-style',choices=[x['id'] for x in profiles()]);p.add_argument('--include-raytrace',action='store_true',help='Opt in to additional experimental CPU-BVH PNG presets');p.add_argument('--zoom',type=int);p.add_argument('--lon',type=float);p.add_argument('--lat',type=float);p.add_argument('--dem',default='registry:region-copdem');p.add_argument('--manifest',type=Path);p.add_argument('--imagery-layer',help='Optional saved GeoTIFF layer id or auto for manifest-owned hybrid comparisons');p.add_argument('--allow-partial-imagery',action='store_true',help='Permit hybrid mosaic window extending outside the declared imagery footprint; record limitation');p.add_argument('--variants',help='Comma-separated variant IDs, default: six photographic presets');args=p.parse_args()
 if args.project_style and args.prefix:p.error('--project-style and --prefix are mutually exclusive')
 if args.project_style:args.prefix='/api/projects/'+args.project_style
 if args.prefix and not re.fullmatch(r'/api/projects/[A-Za-z0-9_-]{1,80}',args.prefix):p.error('Invalid project API prefix')
@@ -60,7 +60,7 @@ if explicit:
   row=by_id[id]
   if row['mode']=='live':p.error(f'{id} is a Live 3D camera preset, not a native PNG variant')
   if not row['available']:p.error(f'{id} requires prepared local imagery and --imagery-layer auto')
-selected=[row for row in rows if row['mode']!='live' and row['available'] and (row['id'] in explicit if explicit else not row.get('gallery_opt_in',False) and (not row['experimental'] or args.include_raytrace))]
+selected=[row for row in rows if row['mode']!='live' and row['available'] and (row['id'] in explicit if explicit else row.get('primary_photo',False) or args.include_raytrace and row['experimental'] and not row.get('gallery_opt_in',False))]
 with urllib.request.urlopen(args.base.rstrip('/')+'/tiles3d/capabilities',timeout=30) as resp:caps=json.load(resp)
 if not caps.get('enabled') or not caps.get('sensor',{}).get('synthetic'):raise SystemExit('Current runtime does not expose experimental 3D/synthetic sensor capability.')
 project_revision=None

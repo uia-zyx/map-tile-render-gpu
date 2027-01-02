@@ -14,13 +14,13 @@ impl LightingOptions{
 #[derive(Clone,Copy)]struct Surface{z:f64,depth:f64,n:[f32;3],order:u32}
 fn normal(v:[[f64;3];3])->[f32;3]{let a=[v[1][0]-v[0][0],v[1][1]-v[0][1],v[1][2]-v[0][2]];let b=[v[2][0]-v[0][0],v[2][1]-v[0][1],v[2][2]-v[0][2]];let n=[a[1]*b[2]-a[2]*b[1],a[2]*b[0]-a[0]*b[2],a[0]*b[1]-a[1]*b[0]];let l=n[0].hypot(n[1]).hypot(n[2]);if l<1e-14{[0.,0.,1.]}else{n.map(|x|(x/l) as f32)}}
 fn edge(a:[f64;2],b:[f64;2],p:[f64;2])->f64{(b[0]-a[0])*(p[1]-a[1])-(b[1]-a[1])*(p[0]-a[0])}
-fn raster(v:[[f64;3];3],origin:[i64;2],size:[usize;2],work:&mut u64,foliage:Option<[[f32;2];3]>,mut write:impl FnMut(usize,[f64;3]))->Result<(),Error>{
+fn raster(v:[[f64;3];3],origin:[i64;2],size:[usize;2],work:&mut u64,max_work:u64,foliage:Option<[[f32;2];3]>,mut write:impl FnMut(usize,[f64;3]))->Result<(),Error>{
  let a=[v[0][0],v[0][1]];let b=[v[1][0],v[1][1]];let c=[v[2][0],v[2][1]];let area=edge(a,b,c);if area.abs()<1e-12{return Ok(())}
  let leaf_mip=foliage.map_or(0,|uv|super::scene_assets::leaf_mip_for_projection([a,b,c],uv));
  let min_x=((a[0].min(b[0]).min(c[0])-0.5).ceil() as i64).max(origin[0]);let max_x=((a[0].max(b[0]).max(c[0])-0.5).floor() as i64).min(origin[0]+size[0] as i64-1);
  let min_y=((a[1].min(b[1]).min(c[1])-0.5).ceil() as i64).max(origin[1]);let max_y=((a[1].max(b[1]).max(c[1])-0.5).floor() as i64).min(origin[1]+size[1] as i64-1);
  if max_x<min_x||max_y<min_y{return Ok(())}
- *work=work.saturating_add(((max_x-min_x+1)*(max_y-min_y+1)) as u64);if *work>MAX_WORK{return Err(Error("geometry lighting raster work budget exceeded; reduce quality or zoom in"))}
+ *work=work.saturating_add(((max_x-min_x+1)*(max_y-min_y+1)) as u64);if *work>max_work{return Err(Error("geometry lighting raster work budget exceeded; reduce quality or zoom in"))}
  for y in min_y..=max_y{for x in min_x..=max_x{let p=[x as f64+0.5,y as f64+0.5];let inv=area.recip();let w=[edge(b,c,p)*inv,edge(c,a,p)*inv,edge(a,b,p)*inv];if w.iter().all(|w|*w>=-1e-12){
    if let Some(uv)=foliage{let alpha=super::scene_assets::leaf_sample(super::scene_assets::leaf_uv_at(uv,w),leaf_mip)[3];if alpha<super::scene_assets::LEAF_ALPHA_CUTOFF{continue}}
    write((y-origin[1]) as usize*size[0]+(x-origin[0]) as usize,w)
@@ -47,14 +47,14 @@ pub fn apply_with_water(mesh:&Mesh,rect:TileRect,camera:Camera,light:Lighting,op
  let mist=solar.water_haze>0.&&!water_orders.is_empty();
  if rgba.len()!=n*n*4{return Err(Error("invalid 3D lighting buffer"))}
  if opt.quality==0&&!mist{return Ok(LightingMetrics{raster_samples:0,shadow_samples:0,shaded_pixels:0})}
- let mut g=vec![Surface{z:0.,depth:f64::NEG_INFINITY,n:[0.,0.,1.],order:0};n*n];let mut work=0;
+ let mut g=vec![Surface{z:0.,depth:f64::NEG_INFINITY,n:[0.,0.,1.],order:0};n*n];let mut work=0;let max_work=mesh.scaled_raster_work_limit(MAX_WORK);
  // A separate bit mask keeps ordinary daytime G-buffer memory unchanged.
  let mut emitters=if light==Lighting::Night{vec![false;n*n]}else{Vec::new()};
  if !mesh.dem_surface(){for y in 0..n{for x in 0..n{let p=f.world(x,y,0.);g[y*n+x].depth=(f.u[0]*p[0]+f.u[1]*p[1])*f.sin;}}}
  for (index,t) in mesh.triangles().iter().enumerate().filter(|(_,t)|!t.shadow){
   let v=t.vertices.map(|p|f.project(p));let norm=normal(t.vertices);
   let self_emissive=light==Lighting::Night&&mesh.material_surface(index).is_some_and(|s|s.night_emission!=super::building_material::NightEmission::Off);
-  raster(v,f.origin,[n,n],&mut work,mesh.foliage_uv(index),|i,w|{let d=w[0]*v[0][2]+w[1]*v[1][2]+w[2]*v[2][2];let z=w[0]*t.vertices[0][2]+w[1]*t.vertices[1][2]+w[2]*t.vertices[2][2];let old=g[i];if d>old.depth+1e-5||((d-old.depth).abs()<1e-5&&t.order>=old.order){g[i]=Surface{z,depth:d,n:norm,order:t.order};if let Some(tag)=emitters.get_mut(i){*tag=self_emissive;}}})?;
+  raster(v,f.origin,[n,n],&mut work,max_work,mesh.foliage_uv(index),|i,w|{let d=w[0]*v[0][2]+w[1]*v[1][2]+w[2]*v[2][2];let z=w[0]*t.vertices[0][2]+w[1]*t.vertices[1][2]+w[2]*t.vertices[2][2];let old=g[i];if d>old.depth+1e-5||((d-old.depth).abs()<1e-5&&t.order>=old.order){g[i]=Surface{z,depth:d,n:norm,order:t.order};if let Some(tag)=emitters.get_mut(i){*tag=self_emissive;}}})?;
  }
  // Fixed globally aligned light grid; quality and zoom determine texel size
  // independently of metatile extent or triangle density.
@@ -73,7 +73,7 @@ pub fn apply_with_water(mesh:&Mesh,rect:TileRect,camera:Camera,light:Lighting,op
   dims=[(hi[0]-lo[0]+1) as usize,(hi[1]-lo[1]+1) as usize];let count=dims[0].checked_mul(dims[1]).ok_or(Error("3D light map overflow"))?;if count>MAX_LIGHT_SAMPLES{return Err(Error("3D shadow map budget exceeded; reduce quality or zoom out"))}
   map=vec![f32::NEG_INFINITY;count];for (index,t) in mesh.triangles().iter().enumerate().filter(|(_,t)|!t.shadow){
    let v=t.vertices.map(|p|{let q=light_xy(p,lm,sun);[q[0],q[1],p[2]]});
-   raster(v,lo,dims,&mut work,mesh.foliage_uv(index),|i,w|{let z=(w[0]*v[0][2]+w[1]*v[1][2]+w[2]*v[2][2]) as f32;map[i]=map[i].max(z)})?;
+   raster(v,lo,dims,&mut work,max_work,mesh.foliage_uv(index),|i,w|{let z=(w[0]*v[0][2]+w[1]*v[1][2]+w[2]*v[2][2]) as f32;map[i]=map[i].max(z)})?;
   }
  }
  let decode:[f32;256]=std::array::from_fn(|i|{let v=i as f32/255.;if v<=0.04045{v/12.92}else{((v+0.055)/1.055).powf(2.4)}});

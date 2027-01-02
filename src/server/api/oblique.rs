@@ -84,6 +84,22 @@ async fn backend()->ApiResult<Backend>{
 
 fn disabled()->ApiError{ApiError(StatusCode::FORBIDDEN,"Experimental 3D rendering is disabled in public viewer".into())}
 fn work_limit(e:impl ToString)->ApiError{ApiError(StatusCode::UNPROCESSABLE_ENTITY,e.to_string())}
+/// Only locally authored native geometry work/allocator errors are classified.
+/// Unknown errors retain the previous non-retryable response; no drivers or
+/// user source text are interpreted as resource errors.
+fn native_work_class(message:&str)->Option<(&'static str,&'static str,StatusCode,bool)>{
+ if message.contains("3D triangle byte allocation failed"){Some(("mesh_memory_unavailable","mesh_build",StatusCode::SERVICE_UNAVAILABLE,true))}
+ else if message.contains("3D triangle budget exceeded")||message.contains("3D triangle byte budget exceeded"){Some(("mesh_resource_budget","mesh_build",StatusCode::UNPROCESSABLE_ENTITY,false))}
+ else if message.contains("DEM overlay clipping budget exceeded"){Some(("dem_clip_work_budget","mesh_build",StatusCode::UNPROCESSABLE_ENTITY,false))}
+ else if message.contains("3D AA raster work budget exceeded")||message.contains("3D raster work budget exceeded"){Some(("raster_work_budget","cpu_raster",StatusCode::UNPROCESSABLE_ENTITY,false))}
+ else if message.contains("geometry lighting raster work budget exceeded")||message.contains("3D shadow map budget exceeded"){Some(("lighting_work_budget","geometry_lighting",StatusCode::UNPROCESSABLE_ENTITY,false))}
+ else{None}
+}
+fn native_worker_error(error:anyhow::Error)->ApiError{
+ let message=error.to_string();
+ if let Some((code,stage,status,retryable))=native_work_class(&message){return ApiErrorData::typed(status,&message,code,retryable).at(stage,None)}
+ work_limit(message)
+}
 fn cancelled()->ApiError{ApiErrorData::typed(StatusCode::SERVICE_UNAVAILABLE,"3D request cancelled by disconnected client","render_cancelled",true)}
 fn checkpoint()->ApiResult<()>{if admission::client_cancelled(){Err(cancelled())}else{Ok(())}}
 fn native_checkpoint(token:Option<&admission::ClientCancellation>)->anyhow::Result<()>{
@@ -248,6 +264,11 @@ pub(super) async fn tile(State(app):State<Shared>,AxPath((z,x,y)):AxPath<(u8,u32
  let local_lamps=light==r::Lighting::Night&&z>=map_tile_render_gpu::engine::oblique_raytrace::STREET_LIGHT_MIN_ZOOM&&ids.iter().any(|&i|app.layers[i].cfg.style.scene3d.as_ref().and_then(|s|s.assets.as_ref()).is_some_and(|a|a.asset==map_tile_render_gpu::engine::scene_assets::Asset::Streetlight&&z>=a.min_zoom));
  let full_source=ids.iter().any(|&i|app.layers[i].cfg.style.scene3d.as_ref().is_some_and(|s|s.source_detail));
  let dem=tokio::task::spawn_blocking({let project=app.project_slug.clone();let choice=p.dem.clone();move||terrain::select_oblique_dem(project.as_deref(),choice.as_deref())}).await.map_err(|e|fail(e.into()))?.map_err(|_|bad("invalid or unavailable 3D DEM selector"))?;
+ // CPU raster lighting and terrain use fixed pixel/per-feature scratch.
+ // Keep BVH/local lamps, GPU, GLB and transactional roof displacement on
+ // their existing separately tested mesh contract.
+ let expanded_cpu=full_source&&geometry_relief_cm==0&&!local_lamps&&matches!(backend,Backend::Cpu);
+
  checkpoint()?;
  // Deliberately narrow analytic coverage: original complete-source,
  // flat, nadir CPU reference without geometry-dependent lighting/imagery.
@@ -259,7 +280,7 @@ pub(super) async fn tile(State(app):State<Shared>,AxPath((z,x,y)):AxPath<(u8,u32
  let terrain_surface=dem.as_ref().map(terrain::ObliqueDem::surface_kind).unwrap_or("none");
  let terrain_grounding=dem.as_ref().map(terrain::ObliqueDem::grounding_mode).unwrap_or("flat");
  if real_imagery&&dem.is_none(){return Err(work_limit("3D georeferenced imagery requires a measured DEM"));}
- let render_stamp={use sha2::{Digest,Sha256};let mut h=Sha256::new();h.update(b"physical-dem-v2-flat-preview");h.update(material_stamp);if light==r::Lighting::Night{h.update(b"facade-window-emission-v1");}if local_lamps{h.update(b"street-lamp-direct-v1");if weather.weather==2&&weather.intensity>0{h.update(b"street-lamp-single-scattering-v1");}}if full_source{h.update(b"coarse-canopy-v1-source-reserved-single-tile");h.update(b"full-source-physical-highway-v1");h.update(b"full-source-forest-transaction-v2");}if !light.is_legacy(){h.update(b"solar-directional-water-haze-v1");h.update(p.lighting.as_bytes());}if raytrace{h.update(b"cpu-bvh-photoscan-pbr-v3-foliage-transmission");if light==r::Lighting::Night{h.update(b"ray-night-direct-tint-v1");}h.update([p.shadow,p.shadow_softness,p.ambient]);h.update(p.ray_relief.to_le_bytes());}if real_imagery{h.update(imagery.stamp(&app).map_err(fail)?);if p.imagery_roofs{h.update(b"roof-source-projection-v1");}}
+ let render_stamp={use sha2::{Digest,Sha256};let mut h=Sha256::new();h.update(b"physical-dem-v2-flat-preview");h.update(material_stamp);if light==r::Lighting::Night{h.update(b"facade-window-emission-v1");}if local_lamps{h.update(b"street-lamp-direct-v1");if weather.weather==2&&weather.intensity>0{h.update(b"street-lamp-single-scattering-v1");}}if full_source{h.update(b"coarse-canopy-v1-source-reserved-single-tile");h.update(b"full-source-physical-highway-v1");h.update(b"full-source-forest-transaction-v2");if expanded_cpu{h.update(b"full-source-cpu-physical-work-v2");}}if !light.is_legacy(){h.update(b"solar-directional-water-haze-v1");h.update(p.lighting.as_bytes());}if raytrace{h.update(b"cpu-bvh-photoscan-pbr-v3-foliage-transmission");if light==r::Lighting::Night{h.update(b"ray-night-direct-tint-v1");}h.update([p.shadow,p.shadow_softness,p.ambient]);h.update(p.ray_relief.to_le_bytes());}if real_imagery{h.update(imagery.stamp(&app).map_err(fail)?);if p.imagery_roofs{h.update(b"roof-source-projection-v1");}}
  if geometry_relief_cm>0{h.update(b"supplied-roof-pinned-geometry-relief-v1");h.update([geometry_relief_cm]);h.update(include_bytes!("../../engine/material_assets/roof_tiles-height-ao.png"));h.update(include_bytes!("../../engine/material_assets/concrete_wall_005-height-ao.png"));}
  if planar_coverage{h.update(b"conservative-planar-pixel-area-v1");} update_terrain_stamp(&mut h,dem.as_ref().map(|d|&d.identity));if sensor.mode!=0{h.update(b"synthetic-optical-v5");h.update(sensor.bytes());}h.update(aa_samples.to_le_bytes());if light_options.quality!=0{h.update(b"geometry-lighting-v1");h.update(light_options.bytes());}if weather.active(){h.update(b"volumetric-cloud-v9-continuous-lod-warp");h.update(weather.bytes());h.update([cloud_type as u8]);}let result:[u8;32]=h.finalize().into();result};
  let policy=if imagery.versioned(){composite::final_source_stamp(&app,t,&ids).ok()}else{None};
@@ -308,12 +329,11 @@ pub(super) async fn tile(State(app):State<Shared>,AxPath((z,x,y)):AxPath<(u8,u32
  let (terrain_kind,terrain_surface,terrain_grounding)=if flat_preview{("flat-preview","none","no-measured-facets")}else{(terrain_kind,terrain_surface,terrain_grounding)};
  let fallback=p.fallback_height;let roof_imagery=p.imagery_roofs;let ray_relief=p.ray_relief;let worker_backend=backend.clone();
  checkpoint()?;
- // The cold mutex and render permit remain held through the native worker.
- // Only the flat legacy CPU raster has no BVH/upload/DEM clip allocations.
- // Account for actual available memory after source preparation; other
- // 3D backends retain their existing tested bound.
- let mesh_budget=if full_source&&dem.is_none()&&geometry_relief_cm==0&&!local_lamps&&light.is_legacy()
-     &&light_options.quality==0&&matches!(backend,Backend::Cpu){admission::full_source_raster_mesh_bytes()}else{0};
+ // Cold mutex and render permit remain held through the native worker.
+ // Account for actual available RAM after all source/DEM preparation,
+ // including grounding/drape scratch and the fixed CPU lighting G-buffer.
+ let mesh_budget=if expanded_cpu{admission::full_source_raster_mesh_bytes()}else{0};
+ let request_id=observability::request_id();
  let worker_cancel=admission::client_cancellation();
  let worker=tokio::task::spawn_blocking(move||->anyhow::Result<_>{
     let _permit=permit;
@@ -341,14 +361,20 @@ pub(super) async fn tile(State(app):State<Shared>,AxPath((z,x,y)):AxPath<(u8,u32
              palette.insert(*order,PbrMaterial::preset(match opts.role{Role::Building=>MaterialKind::Masonry,Role::Tree=>MaterialKind::Grass,_=>MaterialKind::Ground}));
            }
           }
-          scene.append_oblique_mesh_with_terrain(view,pad,style,*hint,fallback as f64,*order,&mut mesh,&mut stats,terrain_grid.as_ref())?;
+          if let Err(error)=scene.append_oblique_mesh_with_terrain(view,pad,style,*hint,fallback as f64,*order,&mut mesh,&mut stats,terrain_grid.as_ref()){
+              if let Some((code,stage,_,_))=native_work_class(&error.to_string()){
+                 tracing::warn!(target:"map_tile_render_gpu::oblique",request_id,stage,code,layer_order=order,triangles=mesh.triangles().len(),mesh_triangle_limit=mesh.triangle_limit(),mesh_reserved_bytes=mesh.reserved_triangle_bytes(),mesh_budget_bytes=mesh_budget,reduced,"native 3D geometry work admission exhausted");
+              }
+              return Err(error)
+          }
         }
         Ok((mesh,stats,palette,terrain_faces))
     };
     let ((mut mesh,stats,palette,terrain_faces),detail_profile)=match build_mesh(false){
       Ok(v)=>{let detail=if flat_preview{"flat-vector-preview"}else if v.1.canopy_plain_fallback!=0||v.1.forest_model_limited_layers!=0||v.1.illustrative_vehicle_limited_layers!=0{"reduced-decoration"}else{"full"};(v,detail)},
-      Err(e) if geometry_relief_cm==0&&!flat_preview&&(e.to_string().contains("3D triangle budget exceeded")||e.to_string().contains("DEM overlay clipping budget exceeded"))=>{
-        tracing::debug!(target:"map_tile_render_gpu::oblique","retry with reduced illustrative mesh decoration");
+      Err(e) if geometry_relief_cm==0&&!flat_preview&&native_work_class(&e.to_string()).is_some_and(|(code,_,_,_)|matches!(code,"mesh_resource_budget"|"dem_clip_work_budget"))=>{
+        let code=native_work_class(&e.to_string()).map(|v|v.0).unwrap_or("mesh_resource_budget");
+        tracing::debug!(target:"map_tile_render_gpu::oblique",request_id,code,mesh_budget_bytes=mesh_budget,"retry with reduced illustrative mesh decoration");
         (build_mesh(true)?,"reduced-decoration")
       },
       Err(e)=>return Err(e)
@@ -402,7 +428,7 @@ pub(super) async fn tile(State(app):State<Shared>,AxPath((z,x,y)):AxPath<(u8,u32
     tracing::debug!(target:"map_tile_render_gpu::oblique",elapsed_ms=render_started.elapsed().as_secs_f64()*1000.,backend=worker_backend.label(),triangles,mesh_triangle_limit=mesh.triangle_limit(),mesh_reserved_bytes=mesh.reserved_triangle_bytes(),?submitted,?tested,?uploaded,buildings=stats.buildings,trees=stats.trees,supplied_height=stats.supplied_height,estimated_height=stats.estimated_height,inferred_levels=stats.inferred_levels,height_capped=stats.height_capped,terrain_faces,terrain_skipped=stats.terrain_skipped,road_width_tagged=stats.road_width_tagged,road_width_lanes=stats.road_width_lanes,road_width_estimated=stats.road_width_estimated,road_marking_segments=stats.road_marking_segments,asset_instances=stats.asset_instances,illustrative_vehicles=stats.illustrative_vehicles,illustrative_vehicle_limited_layers=stats.illustrative_vehicle_limited_layers,streetlight_models=stats.streetlight_models,canopy_aggregated=stats.canopy_aggregated,canopy_plain_fallback=stats.canopy_plain_fallback,forest_model_limited_layers=stats.forest_model_limited_layers,flat_clipped,actual_samples,visibility_culled_features=stats.visibility_culled_features,visibility_culled_assets=stats.visibility_culled_assets,shadow_only_buildings=stats.shadow_only_buildings,geometry_relief_faces=relief_report.source_faces,geometry_relief_added=relief_report.added_triangles,detail_profile,"oblique 3D render");Ok((result,actual_samples,detail_profile,relief_report,coverage_report))
  }).await;
  checkpoint()?;
- let (outputs,actual_samples,detail_profile,relief_report,coverage_report)=worker.map_err(|_|work_limit("3D worker failed"))?.map_err(|e|work_limit(e.to_string()))?;
+ let (outputs,actual_samples,detail_profile,relief_report,coverage_report)=worker.map_err(|_|work_limit("3D worker failed"))?.map_err(native_worker_error)?;
  let result=outputs.iter().find(|(child,_)|*child==t).map(|(_,png)|png.clone()).ok_or_else(||work_limit("missing 3D tile crop"))?;
  if sql_halo_fallbacks>0{tegola_live::active(&app)?.verify_stamp(&app).map_err(fail)?;}
  // The SQL fallback uses full non-quantized geometry, not the native

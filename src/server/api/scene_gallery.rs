@@ -44,6 +44,7 @@ fn presets_valid(data:&serde_json::Value)->bool{
   ["title","title_ru","description","description_ru","project_style"].iter().all(|k|v[*k].as_str().is_some_and(|s|!s.is_empty()&&s.len()<=1024))&&
   matches!(v["mode"].as_str(),Some("png"|"live"|"both"))&&
   ["requires_imagery","experimental","available"].iter().all(|k|v[*k].is_boolean())&&
+  (v.get("primary_photo").is_none()||v["primary_photo"].is_boolean())&&
   params.len()<=40&&params.values().all(|p|p.is_boolean()||p.is_number()||p.as_str().is_some_and(|s|s.len()<=128))
  })
 }
@@ -59,6 +60,9 @@ fn bundled_presets()->ApiResult<serde_json::Value>{
   if needs{item["params"]["imagery"]="none".into();}
  }
  if !presets_valid(&data){return Err(missing())}
+ let primary=data["items"].as_array().ok_or_else(missing)?.iter().filter(|v|v["primary_photo"]==true).cloned().collect::<Vec<_>>();
+ if primary.len()!=6{return Err(missing())}
+ data["primary_items"]=serde_json::Value::Array(primary);
  data["synthetic"]=true.into();
  Ok(data)
 }
@@ -83,7 +87,11 @@ pub(super) async fn serve(AxPath(name):AxPath<String>)->ApiResult<Response>{
    if !presets_valid(&data){return Err(missing())}
    Ok::<_,ApiError>(data)
   }.await;
-  let data=match local{Ok(data)=>data,Err(_)=>bundled_presets()?};
+  // Keep a configured/legacy gallery catalog intact, while the six current
+  // primary controls are always supplied by this binary. Old archived PNGs
+  // and explicit variant IDs remain available instead of being deleted.
+  let bundled=bundled_presets()?;
+  let data=match local{Ok(mut data)=>{data["primary_items"]=bundled["primary_items"].clone();data},Err(_)=>bundled};
   return Ok(([(header::CACHE_CONTROL,"no-store")],Json(data)).into_response())
  }
  let (root,data)=root_and_catalog().await?;
@@ -108,7 +116,10 @@ pub(super) async fn serve(AxPath(name):AxPath<String>)->ApiResult<Response>{
  }
  #[test]fn ordinary_server_has_camera_recipes_but_not_fake_imagery(){
   let data=bundled_presets().unwrap_or_else(|_|panic!("bundled camera presets must be valid"));assert!(presets_valid(&data));
-  let rows=data["items"].as_array().unwrap();assert!(rows.len()>40);
+  let rows=data["items"].as_array().unwrap();assert_eq!(rows.len(),87);
+  let primary=data["primary_items"].as_array().unwrap();assert_eq!(primary.len(),6);
+  assert!(primary.iter().all(|v|v["project_style"]=="scene-aerial"&&v["available"]==true&&v["params"]["tilt"]==0));
+  assert_eq!(primary.last().unwrap()["params"]["lighting"],"night");
   assert!(rows.iter().any(|r|r["params"]["gsd_cm"]==10&&r["available"]==true));
   assert!(rows.iter().any(|r|r["params"]["gsd_cm"]==1000&&r["available"]==true));
   assert!(rows.iter().all(|r|r["requires_imagery"]!=true||r["available"]==false&&r["params"]["imagery"]=="none"));

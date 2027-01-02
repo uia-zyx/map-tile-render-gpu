@@ -24,6 +24,10 @@ pub struct TerrainGrid {
     /// constant across every tile, for stable shared boundaries.
     elevations:Vec<Option<f64>>,
     visibility:Option<Visibility>,
+    // Sorted X indices of cells containing a valid camera-visible facet.
+    // Avoid charging invisible/nodata DEM cells in every polygon's clip
+    // envelope; no geometry approximation and no new raster sampling.
+    visible_clip_cells:Option<Vec<Vec<usize>>>,
     surface_kind:SurfaceKind,
     allow_approximate_grounding:bool,
 }
@@ -50,7 +54,7 @@ impl TerrainGrid {
     pub fn from_meters(origin:[f64;2],step:f64,width:usize,height:usize,values:Vec<Option<f64>>,reference_m:f64)->Result<Self,Error>{
         if width<2||height<2||width>160||height>160||width.checked_mul(height)!=Some(values.len())||!step.is_finite()||step<=0.||!reference_m.is_finite()||origin.iter().any(|v|!v.is_finite())||values.iter().flatten().any(|v|!(-12_000.0..=10_000.0).contains(v)){return Err(Error("invalid georeferenced DEM grid"))}
         let elevations=values.into_iter().enumerate().map(|(i,v)|v.map(|z|mercator_height(z-reference_m,origin[1]+(i/width)as f64*step))).collect();
-        Ok(Self{origin,step,width,height,elevations,visibility:None,surface_kind:SurfaceKind::Unknown,allow_approximate_grounding:false})
+        Ok(Self{origin,step,width,height,elevations,visibility:None,visible_clip_cells:None,surface_kind:SurfaceKind::Unknown,allow_approximate_grounding:false})
     }
     pub fn with_surface_kind(mut self,kind:SurfaceKind,allow_approximate_grounding:bool)->Result<Self,Error>{
         if allow_approximate_grounding&&kind!=SurfaceKind::Dsm{return Err(Error("approximate grounding override requires declared DSM"))}
@@ -90,6 +94,10 @@ impl TerrainGrid {
             let margin=(coarse*8.).max(post*12.)+m*2.;r[0]-=margin;r[1]-=margin;r[2]+=margin;r[3]+=margin;r
         }else{[f64::NEG_INFINITY,f64::NEG_INFINITY,f64::INFINITY,f64::INFINITY]};
         self.visibility=Some(Visibility{bounds,shadow_bounds,light_slope,dx,dy});
+        self.visible_clip_cells=Some((0..self.height-1).map(|y|{
+            (0..self.width-1).filter(|&x|self.faces(x,y).into_iter().flatten().any(|f|self.visible(f))).collect()
+        }).collect());
+
     }
     /// Local measured elevation envelope. A piecewise planar sample is a
     /// convex combination of neighboring DEM vertices, so including all
@@ -178,20 +186,29 @@ impl TerrainGrid {
                 Some((lo.floor().max(0.)as usize).min(n-2)..=(hi.floor().max(0.)as usize).min(n-2))
             };
             let (Some(xs),Some(ys))=(range(0,self.width),range(1,self.height))else{continue};
-            for y in ys{for x in xs.clone(){
-                *work=work.saturating_add(2);if *work>2_000_000{return Err(Error("DEM overlay clipping budget exceeded; zoom in"))}
-                for face in self.faces(x,y).into_iter().flatten(){
-                    if !self.visible(face){continue}
-                    let poly=clip_triangle(xy,face);
-                    if poly.len()<3{continue}
-                    let vertex=|p:[f64;2]| [p[0],p[1],plane_height(face,p)+0.01];
-                    for i in 1..poly.len()-1{
-                        let [a,mut b,mut c]=[poly[0],poly[i],poly[i+1]];
-                        let area=cross(a,b,c);if area.abs()<1e-10{continue}if area<0.{std::mem::swap(&mut b,&mut c)}
-                        let vertices=[vertex(a),vertex(b),vertex(c)];if self.visible(vertices){mesh.add_draped(Triangle{vertices,lit:true,..t})?;mesh.set_canopy_surface(mesh.triangles().len()-1,canopy);}
-                    }
-                }
-            }}
+            let max_work=mesh.scaled_raster_work_limit(2_000_000);
+            for y in ys{
+                let mut clip_cell=|x:usize|->Result<(),Error>{
+                    for face in self.faces(x,y).into_iter().flatten(){
+                        if !self.visible(face){continue}
+                        // Charge actual clipping operations, not irrelevant
+                        // cells from a broad DEM halo. No valid facet skipped.
+                        *work=work.saturating_add(1);if *work>max_work{return Err(Error("DEM overlay clipping budget exceeded; zoom in"))}
+                        let poly=clip_triangle(xy,face);
+                        if poly.len()<3{continue}
+                        let vertex=|p:[f64;2]| [p[0],p[1],plane_height(face,p)+0.01];
+                        for i in 1..poly.len()-1{
+                            let [a,mut b,mut c]=[poly[0],poly[i],poly[i+1]];
+                            let area=cross(a,b,c);if area.abs()<1e-10{continue}if area<0.{std::mem::swap(&mut b,&mut c)}
+                            let vertices=[vertex(a),vertex(b),vertex(c)];if self.visible(vertices){mesh.add_draped(Triangle{vertices,lit:true,..t})?;mesh.set_canopy_surface(mesh.triangles().len()-1,canopy);}
+                        }
+                    }Ok(())
+                };
+                if let Some(rows)=&self.visible_clip_cells{
+                    let row=&rows[y];let lo=row.partition_point(|x|*x<*xs.start());let hi=row.partition_point(|x|*x<=*xs.end());
+                    for &x in &row[lo..hi]{clip_cell(x)?;}
+                }else{for x in xs.clone(){clip_cell(x)?;}}
+            }
         }Ok(())
     }
 }
@@ -219,6 +236,35 @@ fn clip_triangle(subject:[[f64;2];3],face:[Point3;3])->Vec<[f64;2]>{
 #[cfg(test)]
 mod tests{
  use super::*;
+ #[test]fn visible_clip_cell_index_preserves_exact_source_faces(){
+  let rect=TileRect::new(20,1<<19,1<<19,1).unwrap();
+  let camera=Camera::new(0,0).unwrap();
+  let mut grid=TerrainGrid::from_meters([-800.,-800.],10.,160,160,vec![Some(0.);25600],0.).unwrap();
+  grid.set_visibility(rect,camera,0.);
+  let indexed_cells=grid.visible_clip_cells.as_ref().unwrap().iter().map(Vec::len).sum::<usize>();
+  assert!(indexed_cells<100,"small camera footprint should visit only relevant DEM cells");
+  let mut oracle=grid.clone();oracle.visible_clip_cells=None;
+  let make=||{
+   let mut m=Mesh::default();m.set_dem_surface(true);
+   // Broad triangles across the complete DEM: the old candidate counter
+   // charged >2M invisible cells although the visible clipping work is tiny.
+   for i in 0..100{
+    m.triangle([[-790.,-790.,0.],[790.,-790.,0.],[790.,790.,0.]],[70,90,50],i+1,false).unwrap();
+    m.set_canopy_surface(i as usize,i%2==0);
+   }m
+  };
+  let mut a=make();let mut b=make();let(mut aw,mut bw)=(0,0);
+  grid.drape(&mut a,0,&mut aw).unwrap();oracle.drape(&mut b,0,&mut bw).unwrap();
+  assert_eq!(aw,bw);assert!(aw<10000);assert!(!a.triangles().is_empty());
+  assert_eq!(a.triangles().len(),b.triangles().len());
+  for (i,(x,y)) in a.triangles().iter().zip(b.triangles()).enumerate(){
+   assert_eq!((x.vertices,x.color,x.order,x.lit,x.shadow),(y.vertices,y.color,y.order,y.lit,y.shadow));
+   assert_eq!(a.is_canopy_surface(i),b.is_canopy_surface(i));assert!(a.is_draped(i)&&b.is_draped(i));
+  }
+  let x=super::super::oblique_raster::render(&a,rect,camera,[1;3]).unwrap();
+  let y=super::super::oblique_raster::render(&b,rect,camera,[1;3]).unwrap();assert_eq!(x.rgba,y.rgba);
+  eprintln!("indexed measured clip: {indexed_cells} cells, {aw} actual facet clips, {} unchanged output triangles",a.triangles().len());
+ }
  #[test]fn horizontal_roof_and_measured_foundation(){
   let g=TerrainGrid::from_meters([0.,0.],10.,2,2,vec![Some(0.),Some(4.),Some(0.),Some(4.)],0.).unwrap();
   let mut m=Mesh::default();let ring=vec![[1.,1.],[9.,1.],[9.,9.],[1.,9.]];

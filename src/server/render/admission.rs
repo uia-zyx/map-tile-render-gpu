@@ -99,10 +99,11 @@ impl ResourceLimit{
 /// Shared effective container RAM detector for bounded cache sizing. Never
 /// size from an unlimited cgroup sentinel or the physical host alone.
 pub(super) fn cache_memory_mib()->Option<u64>{ResourceLimit::detect().memory_mib}
-/// Bounded payload budget for ONE exclusive cold flat CPU source-detail
-/// scene. Keep considerable slack for resident source, other 2D leases,
-/// transient allocator growth and the fixed raster buffers. No expanded
-/// budget if effective RAM or available RAM cannot be established.
+/// Adaptive payload budget for ONE exclusive cold CPU source-detail
+/// raster scene, including measured terrain and post-lighting. Reserve
+/// extra slack for per-feature grounding/drape tail copies, fixed buffers,
+/// source retention, other 2D leases and allocator growth. No expanded
+/// budget if effective or available physical RAM cannot be established.
 pub(super) fn full_source_raster_mesh_bytes()->usize{
     use std::fs;
     let resources=ResourceLimit::detect();
@@ -114,8 +115,8 @@ pub(super) fn full_source_raster_mesh_bytes()->usize{
     let usage=["/sys/fs/cgroup/memory.current","/sys/fs/cgroup/memory/memory.usage_in_bytes"].into_iter()
         .find_map(|p|fs::read_to_string(p).ok()?.trim().parse::<u64>().ok());
     let cgroup_slack=usage.map_or(if resources.cgroup_seen{0}else{available},|u|total.saturating_sub(u));
-    let bytes=(total/16).min(available/4).min(cgroup_slack/4);
-    (bytes.min(map_tile_render_gpu::engine::oblique_raster::MAX_FULL_SOURCE_RASTER_BYTES as u64)) as usize
+    let bytes=(total/16).min(available/6).min(cgroup_slack/6);
+    usize::try_from(bytes).unwrap_or(usize::MAX).min(map_tile_render_gpu::engine::oblique_raster::full_source_cpu_mesh_byte_ceiling())
 }
 #[derive(Clone, Copy, Debug)]
 struct Config { active: usize, queued: usize, wait: Duration, burst: usize, source_fanout: Option<usize>,resources:Option<ResourceLimit> }

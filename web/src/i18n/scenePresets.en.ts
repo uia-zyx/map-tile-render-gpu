@@ -1,4 +1,6 @@
 export default {
+ 'Профиль съёмки':'Imaging profile',
+ 'Синтетическая съёмка · параметры камеры. Стиль и данные текущего проекта не меняются.':'Synthetic imaging · camera settings. Current project style and data remain unchanged.',
  'Недоступно':'Unavailable',
  'Не удалось загрузить готовые параметры рендера.':'Could not load ready render settings.',
  'Недоступен текущий регион 3D PNG.':'The current 3D PNG region is unavailable.',

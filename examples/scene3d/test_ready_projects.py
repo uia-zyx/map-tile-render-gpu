@@ -12,7 +12,7 @@ from regional_sources import sha
 class ReadyProjectTests(unittest.TestCase):
  def test_camera_presets_ray_and_imagery(self):
     empty=catalog();full=catalog('real-imagery');items=full['items'];ids={i['id'] for i in items}
-    self.assertEqual(len(ids),len(items));self.assertEqual(len(items),81)
+    self.assertEqual(len(ids),len(items));self.assertEqual(len(items),87)
     self.assertEqual(len(profiles()),16)
     deep=next(i for i in items if i['id']=='81-night-deep-grain')
     night=next(i for i in items if i['id']=='02-3d-night')
@@ -24,6 +24,18 @@ class ReadyProjectTests(unittest.TestCase):
         self.assertTrue(i['experimental']);self.assertEqual(i['mode'],'png');self.assertEqual(i['params']['light_quality'],0)
     self.assertTrue({'43-dawn','44-sunset','45-bright','13-mono','14-pan-070','15-pan-143'}<=ids)
     self.assertTrue(any(i['mode']=='live' for i in items));self.assertEqual({i['params']['cloud_type'] for i in items if 'cloud_type' in i['params']},{'cumulus','stratus','cirrus','cumulonimbus'});self.assertTrue(all(i.get('gallery_opt_in') and i.get('min_zoom')==19 and i['mode']=='png' for i in items if 'geometry_relief_cm' in i['params']));self.assertTrue(all('sensor' not in i['params'] for i in items if i['mode']=='live'))
+
+ def test_six_primary_photographic_choices_share_physical_source(self):
+    rows=catalog()['primary_items']
+    self.assertEqual([i['id'] for i in rows],['photo-spring','photo-summer','photo-autumn','photo-winter','photo-day-mono','photo-night-mono'])
+    self.assertEqual({i['project_style'] for i in rows},{'scene-aerial'})
+    self.assertEqual([i['params']['season'] for i in rows[:4]],['spring','summer','autumn','winter'])
+    self.assertTrue(all(i['params']['tilt']==0 and i['params']['gsd_cm']==70 and not i['requires_imagery'] and not i['experimental'] for i in rows))
+    self.assertEqual([i['params']['sensor'] for i in rows],['optical']*4+['pan','pan'])
+    self.assertEqual([i['params']['lighting'] for i in rows],['day']*5+['night'])
+    self.assertEqual([i['mode'] for i in rows],['both']*4+['png','png'])
+    self.assertTrue(all('fallback_height' not in i['params'] and 'geometry_relief_cm' not in i['params'] and 'layers' not in i['params'] and 'dem' not in i['params'] for i in rows))
+    self.assertEqual(catalog('real-imagery')['primary_items'],rows)
 
  def test_new_material_styles_are_distinct_and_selectable(self):
     styles=profiles();new=styles[5:]
@@ -42,7 +54,7 @@ class ReadyProjectTests(unittest.TestCase):
     self.assertEqual(linked['scene-autumn']['params']['season'],'autumn')
     self.assertEqual(linked['scene-spring']['params']['season'],'spring')
     self.assertEqual(linked['scene-ruby']['params']['sensor'],'none')
-    self.assertEqual(sum(i['available'] for i in catalog()['items']),70)
+    self.assertEqual(sum(i['available'] for i in catalog()['items']),76)
 
  def test_group_order_and_style_definitions(self):
     ids=['land','sea','forest','major-roads','streams','buildings','trees','lamps','real-imagery']

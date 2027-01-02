@@ -35,7 +35,7 @@ def parse_args():
     dem=p.add_mutually_exclusive_group();dem.add_argument('--dem',type=Path);dem.add_argument('--dem-dir',type=Path)
     p.add_argument('--sea-seed',nargs=2,type=float);p.add_argument('--vehicles-per-km',type=float,default=5);p.add_argument('--vehicle-seed',type=int,default=1)
     p.add_argument('--imagery',type=Path);p.add_argument('--imagery-attribution');p.add_argument('--imagery-kind',choices=['aerial','satellite','other','unknown'])
-    p.add_argument('--project-style',choices=[profile['id'] for profile in profiles()],default='scene-natural',help='Suggested saved project and optional gallery render style')
+    p.add_argument('--project-style',choices=[profile['id'] for profile in profiles()],default='scene-aerial',help='Suggested saved project and optional gallery render style')
     p.add_argument('--gallery-include-raytrace',action='store_true',help='Opt in to slow experimental CPU BVH variants')
     p.add_argument('--gallery',action='store_true',help='After readiness, generate native gallery in the prepared fixture')
     p.add_argument('--gallery-allow-partial-imagery',action='store_true');p.add_argument('--gallery-lon',type=float);p.add_argument('--gallery-lat',type=float);p.add_argument('--gallery-zoom',type=int,choices=range(1,23));p.add_argument('--gallery-span',type=int,choices=[2,4],default=2);p.add_argument('--gallery-variants')

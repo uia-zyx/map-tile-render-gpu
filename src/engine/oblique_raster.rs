@@ -9,9 +9,21 @@ pub use coverage::CoverageReport;
 pub fn resolve_flat_nadir_coverage(mesh:&Mesh,rect:TileRect,camera:Camera,background:[u8;3],lighting:Lighting,image:&mut Rendered)->CoverageReport{coverage::resolve(mesh,rect,camera,background,lighting,image)}
 pub const WORLD: f64 = 20_037_508.342789244;
 pub const MAX_TRIANGLES: usize = 180_000;
-// Only the admitted, serialized flat CPU PNG route may use the larger mesh.
-// It never enters the GPU upload, BVH, DEM overlay or GLB paths.
+// Legacy fallback ceiling for native callers on platforms without measured
+// RAM. The admitted CPU PNG path on measurable hosts derives its own ceiling
+// from effective RAM and current available physical/cgroup memory instead.
+// Expanded meshes must never enter BVH, GPU upload or GLB.
 pub const MAX_FULL_SOURCE_RASTER_BYTES: usize = 384 * 1024 * 1024;
+/// Headroom for the original-detail source, fixed pixel buffers, per-feature
+/// DEM staging tails, forest decoration and transient Vec growth. The server
+/// also calculates this after loading all source data under its cold permit.
+pub fn full_source_cpu_mesh_byte_ceiling()->usize{
+    const MIB:usize=1024*1024;
+    match crate::sources::detail_memory(){
+        (Some(total),Some(available))=>(total/16).min(available/6).saturating_mul(MIB),
+        _=>MAX_FULL_SOURCE_RASTER_BYTES,
+    }
+}
 const TRIANGLE_STORAGE_BYTES: usize = std::mem::size_of::<Triangle>()
     + 3 * std::mem::size_of::<bool>()
     + std::mem::size_of::<Option<super::building_material::MaterialSurface>>()
@@ -82,17 +94,26 @@ pub struct Triangle {
 #[derive(Default)]
 pub struct Mesh { triangles:Vec<Triangle>, draped:Vec<bool>, roofs:Vec<bool>, material_surfaces:Vec<Option<super::building_material::MaterialSurface>>, foliage:Vec<Option<[[f32;2];3]>>, canopy:Vec<bool>, dem_surface:bool, imagery:Option<super::oblique_imagery::ImageryGrid>, imagery_roofs:bool, roof_relief_requested:bool, roof_relief_known:std::collections::BTreeMap<usize,f64>, raster_capacity_bytes:Option<usize> }
 impl Mesh {
-    /// Explicit byte-budgeted storage for a flat CPU raster request. The
-    /// caller must own exclusive cold-admission and account for resident source
-    /// data. All default constructors keep the legacy triangle bound.
+    /// Explicit admitted CPU raster storage (flat or measured terrain).
+    /// Caller must own exclusive cold-admission and account for resident
+    /// source data and auxiliary buffers. Default constructors keep the
+    /// legacy triangle bound and non-raster consumers still enforce it.
     pub fn for_full_source_raster(bytes:usize)->Self{
-        let bytes=bytes.min(MAX_FULL_SOURCE_RASTER_BYTES);
+        let bytes=bytes.min(full_source_cpu_mesh_byte_ceiling()).min(isize::MAX as usize);
         let mut mesh=Self::default();
         if bytes/TRIANGLE_STORAGE_BYTES>MAX_TRIANGLES{mesh.raster_capacity_bytes=Some(bytes);}
         mesh
     }
     pub fn triangle_limit(&self)->usize{
         self.raster_capacity_bytes.map_or(MAX_TRIANGLES,|b|b/TRIANGLE_STORAGE_BYTES)
+    }
+    /// These raster and clipping passes require only fixed-size pixel or
+    /// per-face scratch, not a second unbounded whole-scene representation.
+    /// Scale their deterministic work envelopes with actually admitted mesh
+    /// capacity; the ordinary SDK/GPU/BVH/GLB contract stays at the old cap.
+    pub(super) fn scaled_raster_work_limit(&self,base:u64)->u64{
+        let scale=self.triangle_limit().div_ceil(MAX_TRIANGLES) as u64;
+        base.saturating_mul(scale.max(1))
     }
     /// The expanded CPU storage contract does not cover GPU vertex copies,
     /// BVH nodes, or GLB expansion. Reject oversize input before allocating
@@ -188,7 +209,9 @@ impl Mesh {
         let tail=self.take_tail(start);for (mut t,(roof,surface,leaf,canopy,relief)) in tail.into_iter().zip(tags).filter(|(t,_)|!t.shadow){for p in &mut t.vertices{p[2]+=dz}if let Some(uv)=leaf{self.add_foliage(t,uv)?}else if roof{self.add_roof(t)?}else{self.add(t)?}self.set_material_surface(self.triangles.len()-1,surface);self.set_canopy_surface(self.triangles.len()-1,canopy);if let Some(depth)=relief{self.roof_relief_known.insert(self.triangles.len()-1,depth);}}Ok(())
     }
     pub fn add(&mut self, t:Triangle)->Result<(),Error>{
-        if self.triangles.len()>=self.triangle_limit(){return Err(Error("3D triangle budget exceeded; zoom in"));}
+        if self.triangles.len()>=self.triangle_limit(){
+            return Err(Error(if self.raster_capacity_bytes.is_some(){"3D triangle byte budget exceeded; physical CPU mesh capacity exhausted"}else{"3D triangle budget exceeded; zoom in"}));
+        }
         if t.vertices.iter().flatten().any(|v|!v.is_finite()||v.abs()>WORLD*2.) {return Err(Error("invalid mesh coordinates"));}
         self.reserve_full_source_triangle()?;self.triangles.push(t);self.draped.push(false);self.roofs.push(false);self.material_surfaces.push(None);self.foliage.push(None);self.canopy.push(false);Ok(())
     }
@@ -396,7 +419,8 @@ pub fn render_with_light(mesh:&Mesh,rect:TileRect,camera:Camera,background:[u8;3
 pub fn render_with_quality(mesh:&Mesh,rect:TileRect,camera:Camera,background:[u8;3],lighting:Lighting,samples:u32)->Result<Rendered,Error>{
     if !matches!(samples,0|1|4){return Err(Error("3D AA samples must be auto(0), 1 or 4"))}
     Camera::new(camera.tilt,camera.azimuth)?;TileRect::new(rect.z,rect.x,rect.y,rect.span)?.with_halo(rect.halo)?;
-    if samples==1||aa_work_estimate(mesh,rect,camera,lighting)>MAX_SAMPLE_WORK/4{
+    let max_work=mesh.scaled_raster_work_limit(MAX_SAMPLE_WORK);
+    if samples==1||aa_work_estimate(mesh,rect,camera,lighting,max_work)>max_work/4{
         return render_sample(mesh,rect,camera,background,lighting,[0.5,0.5])
     }
     let size=rect.size();let mut accum=vec![[0u32;4];size*size];let mut total=0u64;
@@ -404,7 +428,7 @@ pub fn render_with_quality(mesh:&Mesh,rect:TileRect,camera:Camera,background:[u8
     for offset in [[0.25,0.25],[0.75,0.25],[0.25,0.75],[0.75,0.75]]{
         let r=render_sample(mesh,rect,camera,background,lighting,offset)?;
         total=total.saturating_add(r.tested_samples);
-        if total>MAX_SAMPLE_WORK{return Err(Error("3D AA raster work budget exceeded; zoom in"))}
+        if total>max_work{return Err(Error("3D AA raster work budget exceeded; zoom in"))}
         for (sum,p) in accum.iter_mut().zip(r.rgba.chunks_exact(4)){
             if p[3]>0{for i in 0..3{sum[i]+=u32::from(to_linear[p[i] as usize]);}sum[3]+=1;}
         }
@@ -427,7 +451,7 @@ fn color_tables()->(&'static [u16;256],&'static [u8;65536]){
     });
     (linear,srgb)
 }
-fn aa_work_estimate(mesh:&Mesh,rect:TileRect,camera:Camera,lighting:Lighting)->u64{
+fn aa_work_estimate(mesh:&Mesh,rect:TileRect,camera:Camera,lighting:Lighting,max_work:u64)->u64{
     let [ox,oy]=rect.origin();let size=rect.size() as i64;let mut total=0u64;
     for t in mesh.triangles.iter().filter(|t|!t.shadow||lighting==Lighting::Day){
         let v=t.vertices.map(|p|project(p,rect.z,camera).px);
@@ -437,7 +461,7 @@ fn aa_work_estimate(mesh:&Mesh,rect:TileRect,camera:Camera,lighting:Lighting)->u
             (hi.min(origin+size-1)-lo.max(origin)+1).max(0) as u64
         };
         total=total.saturating_add(count(0,ox).saturating_mul(count(1,oy)));
-        if total>MAX_SAMPLE_WORK/4{return total}
+        if total>max_work/4{return total}
     }total
 }
 fn render_sample(mesh:&Mesh,rect:TileRect,camera:Camera,background:[u8;3],lighting:Lighting,offset:[f64;2])->Result<Rendered,Error>{
@@ -449,7 +473,7 @@ fn render_sample(mesh:&Mesh,rect:TileRect,camera:Camera,background:[u8;3],lighti
     // Ground depth also covers empty background, allowing shadows onto it.
     let (u,_,sin,_)=camera.basis();let m=metres_per_pixel(rect.z);
     if !mesh.dem_surface(){for y in 0..size{for x in 0..size{let gx=(ox+x as i64) as f64+offset[0];let gy=(oy+y as i64) as f64+offset[1];depths[y*size+x]=(u[0]*(gx*m-WORLD)+u[1]*(WORLD-gy*m))*sin;}}}
-    let mut work=0u64;
+    let mut work=0u64;let max_work=mesh.scaled_raster_work_limit(MAX_SAMPLE_WORK);
     for shadows in [false,true] {if shadows&&lighting!=Lighting::Day{continue}for (index,t) in mesh.triangles.iter().enumerate().filter(|(_,t)|t.shadow==shadows){
         let imagery=if mesh.uses_imagery(index){mesh.imagery()}else{None};
         let foliage=mesh.foliage_uv(index);let canopy=mesh.is_canopy_surface(index);
@@ -461,7 +485,7 @@ fn render_sample(mesh:&Mesh,rect:TileRect,camera:Camera,background:[u8;3],lighti
         let leaf_mip=foliage.map_or(0,|uv|super::scene_assets::leaf_mip_for_projection([a,b,c],uv));
         let minx=((a[0].min(b[0]).min(c[0])-offset[0]).ceil() as i64).max(ox);let maxx=((a[0].max(b[0]).max(c[0])-offset[0]).floor() as i64).min(ox+size as i64-1);
         let miny=((a[1].min(b[1]).min(c[1])-offset[1]).ceil() as i64).max(oy);let maxy=((a[1].max(b[1]).max(c[1])-offset[1]).floor() as i64).min(oy+size as i64-1);
-        if minx>maxx||miny>maxy{continue}work=work.saturating_add(((maxx-minx+1)*(maxy-miny+1)) as u64);if work>MAX_SAMPLE_WORK{return Err(Error("3D raster work budget exceeded; zoom in"))}
+        if minx>maxx||miny>maxy{continue}work=work.saturating_add(((maxx-minx+1)*(maxy-miny+1)) as u64);if work>max_work{return Err(Error("3D raster work budget exceeded; zoom in"))}
         let factor=surface_factor(t,lighting);let color=shade_rgb(t.color,factor,lighting);
         let semantic=mesh.material_surface(index);
         let emission=semantic.map_or([0.;3],|s|s.night_emission.radiance(lighting==Lighting::Night));
@@ -516,7 +540,8 @@ mod tests {
    assert_eq!(expanded.triangle_limit(),limit);
    assert_eq!(Mesh::default().triangle_limit(),MAX_TRIANGLES);
    assert_eq!(Mesh::for_full_source_raster(1).triangle_limit(),MAX_TRIANGLES);
-   assert!(Mesh::for_full_source_raster(usize::MAX).triangle_limit()*TRIANGLE_STORAGE_BYTES<=MAX_FULL_SOURCE_RASTER_BYTES);
+   let measured_ceiling=full_source_cpu_mesh_byte_ceiling();
+   assert!(Mesh::for_full_source_raster(measured_ceiling).triangle_limit()*TRIANGLE_STORAGE_BYTES<=measured_ceiling.max(MAX_TRIANGLES*TRIANGLE_STORAGE_BYTES));
    let t=Triangle{vertices:[[0.,0.,0.],[1.,0.,0.],[0.,1.,0.]],color:[1,2,3],order:1,lit:false,shadow:false};
    for _ in 0..limit{expanded.add(t).unwrap();}
    assert_eq!(expanded.triangles().len(),limit);
@@ -525,7 +550,7 @@ mod tests {
    assert_eq!(expanded.roofs.len(),limit);
    assert_eq!(expanded.material_surfaces.len(),limit);
    assert_eq!(expanded.foliage.len(),limit);assert_eq!(expanded.canopy.len(),limit);
-   assert!(expanded.add(t).unwrap_err().to_string().contains("triangle budget exceeded"));
+   assert!(expanded.add(t).unwrap_err().to_string().contains("triangle byte budget exceeded"));
    assert!(expanded.validate_standard_triangle_budget().is_err());
    let rect=TileRect::new(19,1<<18,(1<<18)-1,1).unwrap();
    let camera=Camera::new(0,0).unwrap();
@@ -540,6 +565,29 @@ mod tests {
    expanded.truncate(MAX_TRIANGLES);
    assert!(expanded.validate_standard_triangle_budget().is_ok());
 
+ }
+ #[test]fn cpu_measured_lighting_uses_admitted_capacity_without_changing_samples(){
+   use super::super::{oblique_terrain::TerrainGrid,oblique_lighting::{apply,LightingOptions}};
+   let rect=TileRect::new(16,1<<15,1<<15,1).unwrap();
+   let camera=Camera::new(30,135).unwrap();
+   let terrain=TerrainGrid::from_meters([0.,-1000.],100.,8,12,vec![Some(15.);96],0.).unwrap();
+   let make=|mut mesh:Mesh|{
+     terrain.append_with_occluders(&mut mesh,[166,170,144],true).unwrap();
+     let ring=vec![[20.,-100.],[60.,-100.],[60.,-60.],[20.,-60.]];
+     let start=mesh.triangles().len();
+     mesh.building_prism(&[ring[0],ring[1],ring[2],ring[0],ring[2],ring[3]],&[ring],20.,[158,95,60],1).unwrap();
+     assert!(terrain.ground_building(&mut mesh,start,[40.,-80.]).unwrap());
+     mesh
+   };
+   let a=make(Mesh::default());let b=make(Mesh::for_full_source_raster(64*1024*1024));
+   assert!(b.triangle_limit()>=a.triangle_limit());
+   let mut x=render_with_quality(&a,rect,camera,[0;3],Lighting::Sunset,4).unwrap();
+   let mut y=render_with_quality(&b,rect,camera,[0;3],Lighting::Sunset,4).unwrap();
+   assert_eq!(x.aa_samples,4);assert_eq!(x.rgba,y.rgba);
+   let opt=LightingOptions{quality:3,..Default::default()};
+   apply(&a,rect,camera,Lighting::Sunset,opt,&mut x.rgba).unwrap();
+   apply(&b,rect,camera,Lighting::Sunset,opt,&mut y.rgba).unwrap();
+   assert_eq!(x.rgba,y.rgba);
  }
  fn test_mesh()->Mesh{let mut m=Mesh::default();let ring=vec![[-120.,-60.],[120.,-60.],[120.,60.],[-120.,60.]];let roof=[ring[0],ring[1],ring[2],ring[0],ring[2],ring[3]];m.prism(&roof,&[ring],95.,[198,150,106],5).unwrap();m.road(&[[-170.,-110.],[180.,-110.]],16.,[92,93,91],3).unwrap();m}
  #[test]fn real_leaf_alpha_holes_do_not_write_depth_or_color(){

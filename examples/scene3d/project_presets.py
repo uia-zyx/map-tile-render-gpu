@@ -111,7 +111,7 @@ def provision(base,manifest_path,api=None):
         activated=api.call(path,'PUT',styled(draft,profile),rev)
         if activated.get('applied') is not True or activated.get('revision')==rev:raise ValueError(f'Native project {key} did not confirm style activation')
         result.append({'id':key,'title':profile['title'],'state':'created','revision':activated['revision'],'url':'/?project='+key})
-    out={'version':1,'source_sha256':manifest['source']['osm']['sha256'],'projects':result,'default_url':'/?project=scene-natural'}
+    out={'version':1,'source_sha256':manifest['source']['osm']['sha256'],'projects':result,'default_url':'/?project=scene-aerial'}
     atomic_json(manifest_path.parent/'gallery'/'projects.json',out)
     return out
 

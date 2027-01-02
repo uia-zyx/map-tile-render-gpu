@@ -1,18 +1,29 @@
 import type {ObliqueCamera} from './ObliqueControls';
-export type ScenePreset={id:string;title:string;title_ru:string;description:string;description_ru:string;project_style:string;mode:'png'|'live'|'both';requires_imagery:boolean;experimental:boolean;available:boolean;recommended_zoom?:number;min_zoom?:number;max_zoom?:number;gallery_opt_in?:boolean;requires_geometry_visibility?:boolean;params:Record<string,unknown>};
-export type ScenePresets={version:1;items:ScenePreset[]};
+export type ScenePreset={id:string;title:string;title_ru:string;description:string;description_ru:string;project_style:string;mode:'png'|'live'|'both';requires_imagery:boolean;experimental:boolean;available:boolean;recommended_zoom?:number;min_zoom?:number;max_zoom?:number;gallery_opt_in?:boolean;requires_geometry_visibility?:boolean;primary_photo?:boolean;params:Record<string,unknown>};
+export type ScenePresets={version:1;items:ScenePreset[];primary_items?:ScenePreset[]};
+export const photoPresetIds=['photo-spring','photo-summer','photo-autumn','photo-winter','photo-day-mono','photo-night-mono'] as const;
 const plain=(v:unknown):v is Record<string,unknown>=>!!v&&typeof v==='object'&&!Array.isArray(v);
 const string=(v:unknown,n=1024):v is string=>typeof v==='string'&&v.length>0&&v.length<=n;
-export function isScenePresets(v:unknown):v is ScenePresets{
- if(!plain(v)||v.version!==1||!Array.isArray(v.items)||v.items.length>96)return false;
+function validRows(rows:unknown):rows is ScenePreset[]{
+ if(!Array.isArray(rows)||rows.length>96)return false;
  const ids=new Set<string>();
- return v.items.every(p=>plain(p)&&string(p.id,100)&&/^[A-Za-z0-9_-]+$/.test(p.id)&&!ids.has(p.id)&&!!ids.add(p.id)
+ return rows.every(p=>plain(p)&&string(p.id,100)&&/^[A-Za-z0-9_-]+$/.test(p.id)&&!ids.has(p.id)&&!!ids.add(p.id)
   &&['title','title_ru','description','description_ru','project_style'].every(k=>string(p[k]))
   &&['png','live','both'].includes(String(p.mode))
   &&['requires_imagery','experimental','available'].every(k=>typeof p[k]==='boolean')
   &&['recommended_zoom','min_zoom','max_zoom'].every(k=>p[k]===undefined||(typeof p[k]==='number'&&Number.isInteger(p[k])&&p[k]>=1&&p[k]<=22))
-  &&['gallery_opt_in','requires_geometry_visibility'].every(k=>p[k]===undefined||typeof p[k]==='boolean')
+  &&['gallery_opt_in','requires_geometry_visibility','primary_photo'].every(k=>p[k]===undefined||typeof p[k]==='boolean')
   &&plain(p.params)&&Object.keys(p.params).length<=40&&Object.values(p.params).every(a=>typeof a==='boolean'||(typeof a==='number'&&Number.isFinite(a))||typeof a==='string'&&a.length<=128));
+}
+export function isScenePresets(v:unknown):v is ScenePresets{
+ if(!plain(v)||v.version!==1||!validRows(v.items))return false;
+ return v.primary_items===undefined||(validRows(v.primary_items)&&v.primary_items.length===photoPresetIds.length
+  &&v.primary_items.every((p,i)=>p.id===photoPresetIds[i]&&p.primary_photo===true));
+}
+/** Explicitly featured recipes come from the current renderer even if an old
+ * local gallery catalog is installed. Preserve archived manifests for CLI. */
+export function primaryScenePresets(catalog:ScenePresets):ScenePreset[]{
+ return catalog.primary_items??catalog.items.filter(p=>p.primary_photo===true&&photoPresetIds.some(id=>id===p.id));
 }
 export type PresetContext={live:boolean;rayAvailable:boolean;lighting:string[];imagery:boolean;cloudTypes?:string[];geometryRelief?:boolean;volumeGeometryVisibility?:boolean;zoom?:number};
 export function presetUsable(p:ScenePreset,c:PresetContext):boolean{

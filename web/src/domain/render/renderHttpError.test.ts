@@ -24,6 +24,20 @@ describe('render HTTP failure contract',()=>{
   }
   expect(await boundedErrorJson(new Response('x'.repeat(70000),{headers:{'content-type':'application/json'}}))).toBeNull();
  });
+ it('distinguishes real 3D work/memory failures from invalid requests',()=>{
+  const cases=[
+   [422,'mesh_resource_budget','mesh_build','3D mesh exceeds the available memory budget.'],
+   [422,'dem_clip_work_budget','mesh_build','Terrain intersection work budget exceeded.'],
+   [422,'raster_work_budget','cpu_raster','3D rasterization work budget exceeded.'],
+   [422,'lighting_work_budget','geometry_lighting','3D lighting work budget exceeded.'],
+   [503,'mesh_memory_unavailable','mesh_build','Insufficient free memory to build the 3D mesh.'],
+  ] as const;
+  for(const [status,code,stage,en] of cases){
+   const f=parseRenderFailure(status,{code,stage,retryable:true,error:'private SQL'},null,layers);
+   expect(f.code).toBe(code);expect(f.stage).toBe(stage);expect(f.retryable).toBe(status===503);
+   expect(formatTranslation(renderFailureMessage(f),{},'en')).toBe(en);expect(JSON.stringify(f)).not.toContain('private');
+  }
+ });
  it('identifies CUDA work limits and actual driver failures without exposing raw driver text',()=>{
   for(const [status,code,message] of [[422,'cuda_raster_budget',/лимит работы CUDA/],[422,'cuda_vertex_budget',/лимит вершин CUDA/],[503,'cuda_driver_error',/Ошибка драйвера CUDA/],[500,'cuda_driver_error',/Ошибка драйвера CUDA/]] as const){
    const failure=parseRenderFailure(status,{error:'/private/driver data',code,stage:'base_raster',retryable:false,request_id:17},'17',layers);

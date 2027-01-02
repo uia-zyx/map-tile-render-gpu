@@ -51,6 +51,7 @@ class GalleryV17(unittest.TestCase):
             if self.path.startswith('/tiles3d/capabilities'):
                 self.send_response(200);self.send_header('Content-Type','application/json');self.end_headers();self.wfile.write(json.dumps(CAPS).encode());return
             url=urllib.parse.urlsplit(self.path);q=urllib.parse.parse_qs(url.query);requests.append((url.path,q));self.send_response(200);self.send_header('Content-Type','image/png');self.send_header('X-Map-3D-Terrain','dem');self.send_header('X-Map-3D-Terrain-Surface','dsm');self.send_header('X-Map-3D-Terrain-Grounding','approximate-dsm');self.send_header('X-Map-3D-Backend','cpu-bvh-raytrace' if q.get('renderer')==['raytrace'] else 'cpu-reference')
+            if q.get('sensor',['none'])!=['none']:self.send_header('X-Map-Imagery','synthetic-scene-not-satellite')
             if q.get('renderer')==['raytrace']:self.send_header('X-Map-3D-Raytrace',RAYTRACE_V15)
             if 'cloud_type' in q:self.send_header('X-Map-3D-Cloud-Type',q['cloud_type'][0])
             if q.get('geometry_relief_cm',['0'])[0]!='0':self.send_header('X-Map-3D-Cache','rendered');self.send_header('X-Map-3D-Geometry-Relief',f'synthetic-roof-only;requested-cm={q["geometry_relief_cm"][0]};source-faces=12;added-triangles=72')
@@ -66,6 +67,14 @@ class GalleryV17(unittest.TestCase):
         subprocess.run(args+['--zoom','18','--variants','64-ray-fog-shafts-day'],check=True,capture_output=True,text=True);self.assertTrue(all(q.get('renderer')==['raytrace'] for p,q in requests))
         data=json.loads((root/'gallery'/'catalog.json').read_text(encoding='utf-8'));rows={i['variant']:i for i in data['items'] if 'variant' in i};self.assertEqual(rows['60-cloud-cumulus']['cloud_type'],'cumulus');self.assertEqual(rows['67-roof-relief-20']['geometry_relief_summary']['status'],'confirmed-changed-geometry');self.assertEqual(rows['64-ray-fog-shafts-day']['raytrace_volume_capability'],RAYTRACE_VOLUME_GEOMETRY);self.assertEqual(rows['67-roof-relief-20']['params']['zoom'],19)
         for item in rows.values():self.assertEqual(item['sha256'],sha(root/'gallery'/item['file']))
+        requests.clear()
+        subprocess.run(args+['--zoom','18'],check=True,capture_output=True,text=True)
+        self.assertEqual(len(requests),24) # only six primary variants x four tiles
+        result=json.loads((root/'gallery'/'gallery-metrics.json').read_text(encoding='utf-8'))
+        self.assertEqual([r['name'] for r in result['variants']],[r['id'] for r in catalog()['primary_items']])
+        after=json.loads((root/'gallery'/'catalog.json').read_text(encoding='utf-8'))
+        self.assertTrue(all(any(v['file']==item['file'] and v['sha256']==item['sha256'] for v in after['items']) for item in rows.values()),"legacy gallery PNGs remain intact")
+
     finally:server.shutdown();server.server_close()
 
 if __name__=='__main__':unittest.main()

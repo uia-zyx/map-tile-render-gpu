@@ -1,4 +1,22 @@
 export default {
+ '3D-сетка превышает доступный бюджет памяти.':'3D mesh exceeds the available memory budget.',
+ 'Превышен бюджет обработки пересечений объектов с рельефом.':'Terrain intersection work budget exceeded.',
+ 'Превышен бюджет работы растеризации 3D.':'3D rasterization work budget exceeded.',
+ 'Превышен бюджет вычисления освещения 3D.':'3D lighting work budget exceeded.',
+ 'Недостаточно свободной памяти для построения 3D-сетки.':'Insufficient free memory to build the 3D mesh.',
+ 'Построение 3D-сетки':'3D mesh construction',
+ 'Растеризация 3D на CPU':'3D CPU rasterization',
+ 'Освещение 3D':'3D lighting',
+
+ '3D PNG отрисовывает процессор. GPU-режим 2D не означает аппаратную отрисовку 3D.':'3D PNG runs on the CPU. GPU rendering in 2D does not imply hardware 3D rendering.',
+ 'Трассировка лучей выполняется на процессоре, не аппаратным RT.':'Ray tracing runs on the CPU, not hardware RT.',
+ 'Аппаратная отрисовка 3D через Vulkan.':'Hardware 3D rendering via Vulkan.',
+ 'Аппаратная отрисовка 3D через OpenGL.':'Hardware 3D rendering via OpenGL.',
+ 'Аппаратная отрисовка 3D через WGPU.':'Hardware 3D rendering via WGPU.',
+ 'Программная реализация Vulkan, не аппаратный GPU.':'Software Vulkan implementation, not hardware GPU.',
+ 'Программная реализация OpenGL, не аппаратный GPU.':'Software OpenGL implementation, not hardware GPU.',
+ 'Программная реализация WGPU, не аппаратный GPU.':'Software WGPU implementation, not hardware GPU.',
+
  'Редактор камеры и рендера':'Camera and render editor','Настройки рендера':'Rendering settings','Редактор 3D-слоя':'3D layer editor','Камера':'Camera','Съёмка':'Imaging','Подложка':'Imagery','Геометрия 3D':'3D geometry','Материалы':'Materials','Модели':'Models','Качество сглаживания':'Antialiasing quality','Высокое качество':'High quality','Подложка поверхности':'Surface imagery','Без снимка':'No imagery','Видимые растровые слои':'Visible raster layers','Непрозрачность подложки':'Imagery opacity','Смешивание подложки':'Imagery blending','Подложка сохраняет геопривязку. Сгенерированные здания и растительность остаются условными.':'Imagery retains georeferencing. Generated buildings and vegetation remain illustrative.','Чистый монохром':'Pure monochrome','Смазывание движения':'Motion blur','Направление вибрации':'Vibration direction'
 ,
  'Галерея примера 3D':'3D example gallery','Галерея ещё не создана. Запустите генерацию в examples/scene3d.':'Gallery not generated yet. Run the gallery task in examples/scene3d.','Загрузка галереи…':'Loading gallery…','Синтетические рендеры, не спутниковые снимки.':'Synthetic renders, not satellite imagery.','Скачать PNG':'Download PNG'

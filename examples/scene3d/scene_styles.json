@@ -1,5 +1,6 @@
 {
   "version": 1,
+  "primary_photo_style": "scene-aerial",
   "profiles": [
     {
       "id": "scene-natural",

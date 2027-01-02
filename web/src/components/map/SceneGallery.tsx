@@ -2,8 +2,8 @@ import {useEffect,useRef,useState} from 'react';
 import {useTranslation} from '../../i18n';
 import type {HomeView} from '../../domain/types';
 import type {ObliqueCamera} from './ObliqueControls';
-import {isScenePresets,presetCamera,type PresetContext} from './scenePresets';
-type Item={id:string;title:string;file:string;width:number;height:number;sha256:string;backend?:string;terrain?:string;available?:boolean;params?:Record<string,unknown>};
+import {isScenePresets,presetCamera,primaryScenePresets,photoPresetIds,type PresetContext} from './scenePresets';
+type Item={id:string;title:string;file:string;variant?:string;width:number;height:number;sha256:string;backend?:string;terrain?:string;available?:boolean;params?:Record<string,unknown>};
 type Catalog={version:1;synthetic:true;items:Item[];attribution?:string};
 type Preview={id:string;title:string;url:string;terrain:string;backend:string;imagery:boolean;tile:string;effectiveGsd:string};
 type Props={prefix:string;layers:string[];getView?:()=>HomeView;defaults:ObliqueCamera;context:PresetContext;params:(camera:ObliqueCamera,layers:string[])=>URLSearchParams;revision?:string};
@@ -18,7 +18,7 @@ export function previewTile(view:HomeView|undefined):{z:number;x:number;y:number
  return {z,x:clamp((view.lon+180)/360*n),y:clamp((1-Math.asinh(Math.tan(lat))/Math.PI)/2*n)};
 }
 const tileKey=(view:HomeView|undefined)=>{const a=previewTile(view);return a?a.z+'/'+a.x+'/'+a.y:''};
-const PICKS=['05-optical-07','14-pan-070','02-3d-night','25-cloudy'];
+const primaryEntry=(i:Item)=>photoPresetIds.some(id=>i.variant===id);
 const pngSignature=async(blob:Blob)=>{const v=new Uint8Array(await blob.slice(0,8).arrayBuffer());return v.length===8&&v.every((b,i)=>b===[137,80,78,71,13,10,26,10][i])};
 export function SceneGallery(props:Props){
  const {t,language}=useTranslation(),[open,setOpen]=useState(false),[catalog,setCatalog]=useState<Catalog|null>(null),[missing,setMissing]=useState(false),[active,setActive]=useState<Item|null>(null);
@@ -28,7 +28,7 @@ export function SceneGallery(props:Props){
  const clear=()=>{run.current?.abort();run.current=null;urls.current.forEach(URL.revokeObjectURL);urls.current=[];setPreviews([]);setSelected(null);setBusy(false);setStatus('')};
  useEffect(()=>{clear();return()=>{run.current?.abort();urls.current.forEach(URL.revokeObjectURL);urls.current=[]}},[open,scope]);
  useEffect(()=>{if(!open)return;const controller=new AbortController();setMissing(false);setCatalog(null);setActive(null);
- fetch('/scene3d/gallery/catalog.json',{signal:controller.signal}).then(r=>{if(!r.ok)throw new Error('Gallery unavailable');return r.json()}).then(v=>{if(!controller.signal.aborted&&valid(v)&&v.items.some(i=>i.available!==false))setCatalog(v);else if(!controller.signal.aborted)setMissing(true)}).catch(()=>{if(!controller.signal.aborted)setMissing(true)});
+ fetch('/scene3d/gallery/catalog.json',{signal:controller.signal}).then(r=>{if(!r.ok)throw new Error('Gallery unavailable');return r.json()}).then(v=>{if(!controller.signal.aborted&&valid(v)&&v.items.some(i=>i.available!==false&&primaryEntry(i)))setCatalog({...v,items:v.items.filter(primaryEntry)});else if(!controller.signal.aborted)setMissing(true)}).catch(()=>{if(!controller.signal.aborted)setMissing(true)});
  return()=>controller.abort();
  },[open]);
  const generate=async()=>{
@@ -38,13 +38,13 @@ export function SceneGallery(props:Props){
   const validRun=()=>!ctrl.signal.aborted&&run.current===ctrl&&tileKey(latest.current.getView?.())===key&&latest.current.prefix+'|'+(latest.current.revision??'')+'|'+latest.current.layers.join(',')+'|'+latest.current.context.live===scopeKey;
   // A pan within the same tile is harmless; a new tile/region cancels the batch.
   const watcher=window.setInterval(()=>{if(!validRun()&&!ctrl.signal.aborted){ctrl.abort();if(run.current===ctrl){urls.current.forEach(URL.revokeObjectURL);urls.current=[];setPreviews([]);setSelected(null);}}},250);
-  const deadline=window.setTimeout(()=>ctrl.abort(),90_000);
+  const deadline=window.setTimeout(()=>ctrl.abort(),150_000);
   try{
    const res=await fetch('/scene3d/gallery/presets.json',{signal:ctrl.signal});const data:unknown=await res.json();
    if(!res.ok||!isScenePresets(data))throw new Error('Presets unavailable');
-   for(const id of PICKS){
+   for(const preset of primaryScenePresets(data)){
     if(!validRun())break;
-    const preset=data.items.find(i=>i.id===id);if(!preset)continue;
+    const id=preset.id;
     const camera=presetCamera(preset,p.defaults,{...p.context,live:false,zoom:tile.z});
     if(!camera)continue;
     // At most one existing native render is admitted by this gallery at a
