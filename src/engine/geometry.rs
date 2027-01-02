@@ -1791,7 +1791,7 @@ impl Scene {
                         }else{asset_budget.scatter_grounded(assets,rings,tile_bounds,[x0,y0,x1,y1],tile.z,order,options.color,target,ground_sampler)};
                         match result{
                             Ok(n)=>{if forest{forest_instances+=n;}else{stats.asset_instances+=n;}}
-                            Err(e) if forest&&(e.to_string().contains("3D vegetation placement budget")||e.to_string().contains("3D vegetation instance budget")||e.to_string().contains("3D triangle budget exceeded"))=>{
+                            Err(e) if forest&&(e.to_string().contains("3D vegetation placement budget")||e.to_string().contains("3D vegetation instance budget")||e.to_string().contains("3D vegetation instance work exceeds admitted mesh capacity")||e.to_string().contains("3D triangle budget exceeded"))=>{
                                 forest_models_limited=true;forest_mesh=r::Mesh::default();forest_instances=0;
                             }
                             Err(e)=>return Err(e),

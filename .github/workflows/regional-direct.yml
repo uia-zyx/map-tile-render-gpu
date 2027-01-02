@@ -431,7 +431,7 @@ jobs:
           docker compose restart renderer
           renderer_ready
           test "$(generation)" = "$direct"
-          /usr/bin/python3 tests/tegola_fresh_example.py http://localhost:18084
+          /usr/bin/python3 tests/tegola_fresh_example.py http://localhost:18084 --allow-prior-direct
           pointer > "$dir/rebuilt-tegola-pointer.json"
           python3 -c 'import json,sys; a,b=(json.load(open(x)) for x in sys.argv[1:]); assert all(a[k]==b[k] for k in ("project","data_revision","style_revision","map","offline_only"))' "$dir/first-tegola-pointer.json" "$dir/rebuilt-tegola-pointer.json"
           docker compose exec -T renderer cat "$first_export/.regions/$second/example-tegola-base/active.json" | cmp - "$dir/second-tegola-pointer.json"
