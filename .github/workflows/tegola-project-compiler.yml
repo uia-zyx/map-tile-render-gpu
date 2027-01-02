@@ -172,11 +172,21 @@ jobs:
           CREATE INDEX ON map_region_0123456789abcdef.planet_osm_line USING gist(way);
           CREATE INDEX ON map_region_0123456789abcdef.planet_osm_polygon USING gist(way);
           CREATE INDEX ON map_region_0123456789abcdef.planet_osm_point USING gist(way);
+          -- Same immutable table schema and PK as the indexed DEM importer.
+          CREATE SCHEMA region_meta_0123456789abcdef;
+          CREATE TABLE region_meta_0123456789abcdef.contours (source_id bigint NOT NULL,part integer NOT NULL,"ELEV" double precision NOT NULL,way geometry(LineString,3857) NOT NULL,PRIMARY KEY(source_id,part));
+          CREATE TABLE region_meta_0123456789abcdef.index_contours (LIKE region_meta_0123456789abcdef.contours INCLUDING ALL);
+          INSERT INTO region_meta_0123456789abcdef.contours SELECT 42,i,123,ST_MakeLine(ST_Translate(c,(i-1)*100,0),ST_Translate(c,i*100,0)) FROM (SELECT ST_Centroid(ST_TileEnvelope(14,5000,5000)) c) center CROSS JOIN generate_series(0,1) i;
+          INSERT INTO region_meta_0123456789abcdef.index_contours SELECT * FROM region_meta_0123456789abcdef.contours;
+          CREATE INDEX ON region_meta_0123456789abcdef.contours USING gist(way);
+          CREATE INDEX ON region_meta_0123456789abcdef.index_contours USING gist(way);
           CREATE ROLE map_reader LOGIN PASSWORD :'fixture_password';
           GRANT CONNECT ON DATABASE map_test TO map_reader;
           GRANT USAGE ON SCHEMA map_tile_test TO map_reader;
           GRANT USAGE ON SCHEMA map_region_0123456789abcdef TO map_reader;
           GRANT SELECT ON ALL TABLES IN SCHEMA map_region_0123456789abcdef TO map_reader;
+          GRANT USAGE ON SCHEMA region_meta_0123456789abcdef TO map_reader;
+          GRANT SELECT ON ALL TABLES IN SCHEMA region_meta_0123456789abcdef TO map_reader;
           GRANT SELECT ON map_tile_test.tegola_polygons,map_tile_test.tegola_points,map_tile_test.tegola_dense TO map_reader;
           SQL
           mkdir -m 700 "$RUNNER_TEMP/tegola-compiled"
@@ -192,6 +202,7 @@ jobs:
           docker exec "$container" psql -X -At -U postgres -d map_test -c 'SELECT pg_stat_statements_reset()' >/dev/null
           printf '%s\n' 0123456789abcdef > "$RUNNER_TEMP/managed-property-active"
           MAP_REGION_DSN="$MAP_TILE_TEST_POSTGIS_DSN" MAP_POSTGIS_FINAL_STATIC_GENERATION=0123456789abcdef MAP_POSTGIS_FINAL_STATIC_POINTER="$RUNNER_TEMP/managed-property-active" RUSTMAP_TEGOLA_MANAGED_PROPERTIES_LIVE=1 cargo test --locked --bin map-tile-render-gpu actual_managed_property_sql_and_soviet_coverage -- --nocapture
+          MAP_REGION_DSN="$MAP_TILE_TEST_POSTGIS_DSN" MAP_POSTGIS_FINAL_STATIC_GENERATION=0123456789abcdef MAP_POSTGIS_FINAL_STATIC_POINTER="$RUNNER_TEMP/managed-property-active" RUSTMAP_TEGOLA_CONTOUR_LIVE=1 cargo test --locked --bin map-tile-render-gpu actual_managed_contour_scope_and_original_sql -- --nocapture
           RUSTMAP_TEGOLA_POINT_DSN="$MAP_TILE_TEST_POSTGIS_DSN" RUSTMAP_TEGOLA_POINT_OUT="$RUNNER_TEMP/tegola-point-reference" cargo test --locked --test tegola_point_exact -- --nocapture
           cargo test --locked --test tegola_point_domain -- --nocapture
           cargo test --locked --lib native_property_tests -- --nocapture

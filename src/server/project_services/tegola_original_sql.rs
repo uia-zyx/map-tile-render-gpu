@@ -2,12 +2,19 @@
 //! Inputs are already compiler-validated identifiers/predicates/projections.
 //! Wire geometry is a standard Point marker; the original WGS84 geometry
 //! remains private, authenticated, chunked and reconstructed before paint.
-pub(super) fn original_geometry_sql(table:&str,geometry:&str,fields:&[(String,String)],predicate:Option<&str>,max_feature_bytes:usize)->String{
-    original_geometry_sql_profile(table,geometry,geometry,fields,predicate,max_feature_bytes,64)
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub(super) enum OriginalIdentity{Osm,ContourPart}
+impl OriginalIdentity{
+    fn sql(self)->&'static str{match self{
+        Self::Osm=>r#"t."id""#,
+        Self::ContourPart=>r#"(t."source_id"::text||':'||t."part"::text)"#,
+    }}
 }
 /// Actual-XYZ simplified original geometry: use the same indexed original
 /// search geometry while preserving the complete post-simplification feature.
-pub(super) fn original_geometry_sql_profile(table:&str,geometry:&str,projected_geometry:&str,fields:&[(String,String)],predicate:Option<&str>,max_feature_bytes:usize,halo_px:u32)->String{
+/// Identity is a fixed compiler-owned enum, never a request-supplied SQL expression.
+pub(super) fn original_geometry_sql_profile(table:&str,geometry:&str,projected_geometry:&str,fields:&[(String,String)],predicate:Option<&str>,max_feature_bytes:usize,halo_px:u32,identity:OriginalIdentity)->String{
+    let identity=identity.sql();
     let selected=fields.iter().map(|(expr,alias)|format!(", {expr} AS {alias}")).collect::<String>();
     let projected=fields.iter().map(|(_,alias)|format!(", CASE WHEN i=0 THEN p.{alias} END AS {alias}")).collect::<String>();
     let nulls=fields.iter().map(|(_,alias)|format!(", NULL AS {alias}")).collect::<String>();
@@ -15,7 +22,7 @@ pub(super) fn original_geometry_sql_profile(table:&str,geometry:&str,projected_g
     // Exact !BBOX! token is required by Tegola's MVT provider. The explicit
     // SELECT wrapper is necessary for provider startup/schema discovery.
     format!("SELECT geom, \"__rms_full_geometry\"{} FROM (WITH bounds AS MATERIALIZED(SELECT ST_TileEnvelope(!Z!,!X!,!Y!) tile, ST_Expand(!BBOX!,!PIXEL_WIDTH!*{halo_px}) frame), \
-        raw AS MATERIALIZED(SELECT t.\"id\" AS __rms_id, ST_XMin(Box3D({geometry})) AS __rms_x, ST_YMin(Box3D({geometry})) AS __rms_y, ST_AsBinary(ST_Transform({projected_geometry},4326),'NDR') AS __rms_wkb{selected} FROM {table} AS t CROSS JOIN bounds b WHERE {geometry} && b.frame AND ST_Intersects({geometry},b.frame){predicate}), \
+        raw AS MATERIALIZED(SELECT {identity} AS __rms_id, ST_XMin(Box3D({geometry})) AS __rms_x, ST_YMin(Box3D({geometry})) AS __rms_y, ST_AsBinary(ST_Transform({projected_geometry},4326),'NDR') AS __rms_wkb{selected} FROM {table} AS t CROSS JOIN bounds b WHERE {geometry} && b.frame AND ST_Intersects({geometry},b.frame){predicate}), \
         prepared AS MATERIALIZED(SELECT raw.*,octet_length(__rms_wkb) AS __rms_bytes,sha256(__rms_wkb) AS __rms_sha,(octet_length(__rms_wkb)+1399)/1400 AS __rms_chunks FROM raw), \
         packets AS(SELECT ST_AsMVTGeom(ST_Centroid(b.tile),b.tile,4096,1024,false) AS geom, \
         'rmsw1:'||replace(encode(decode(md5(p.__rms_id),'hex')||int4send(i)||int4send(p.__rms_chunks)||int4send(p.__rms_bytes)||p.__rms_sha||substring(p.__rms_wkb FROM 1+i*1400 FOR 1400),'base64'),chr(10),'') AS \"__rms_full_geometry\", p.__rms_x,p.__rms_y,p.__rms_id,i AS __rms_seq{projected} FROM prepared p CROSS JOIN bounds b CROSS JOIN LATERAL generate_series(0,p.__rms_chunks-1) i WHERE p.__rms_bytes BETWEEN 1 AND {max_feature_bytes} \
@@ -43,14 +50,15 @@ fn lower_zoom_adaptive_setting_is_explicit_and_bounded(){
  for invalid in ["7","13","0","22","-1","bad"]{assert_eq!(adaptive_min_zoom(Some(invalid)),12);}
  for zoom in 8..=12{assert_eq!(adaptive_min_zoom(Some(&zoom.to_string())),zoom);}
 }
-pub(super) fn original_page_sql(table:&str,geometry:&str,projected_geometry:&str,fields:&[(String,String)],predicate:Option<&str>,max_feature_bytes:usize,halo_px:u32)->String{
+pub(super) fn original_page_sql(table:&str,geometry:&str,projected_geometry:&str,fields:&[(String,String)],predicate:Option<&str>,max_feature_bytes:usize,halo_px:u32,identity:OriginalIdentity)->String{
+ let identity=identity.sql();
  let selected=fields.iter().map(|(expr,alias)|format!(", {expr} AS {alias}")).collect::<String>();
  let projected=fields.iter().map(|(_,alias)|format!(", CASE WHEN i=0 THEN p.{alias} END AS {alias}")).collect::<String>();
  let values=fields.iter().map(|(_,alias)|format!(", p.{alias}")).collect::<String>();
  let attr_cost=fields.iter().map(|(_,alias)|format!("+COALESCE(octet_length({alias}::text),0)*2+64")).collect::<String>();
  let predicate=predicate.map(|p|format!(" AND ({p})")).unwrap_or_default();
  let ordinary=format!("WITH tile AS MATERIALIZED(SELECT ST_TileEnvelope($1,$2,$3) tile), bounds AS MATERIALIZED(SELECT tile,ST_Expand(tile,(ST_XMax(tile)-ST_XMin(tile))*{halo_px}.0/256.0) frame FROM tile), \
- raw AS MATERIALIZED(SELECT t.\"id\" AS __rms_id,ST_XMin(Box3D({geometry})) AS __rms_x,ST_YMin(Box3D({geometry})) AS __rms_y,ST_Transform({geometry},4326) AS __rms_original,ST_AsBinary(ST_Transform({projected_geometry},4326),'NDR') AS __rms_wkb{selected} FROM {table} AS t CROSS JOIN bounds b WHERE {geometry} && b.frame AND ST_Intersects({geometry},b.frame){predicate}), \
+ raw AS MATERIALIZED(SELECT {identity} AS __rms_id,ST_XMin(Box3D({geometry})) AS __rms_x,ST_YMin(Box3D({geometry})) AS __rms_y,ST_Transform({geometry},4326) AS __rms_original,ST_AsBinary(ST_Transform({projected_geometry},4326),'NDR') AS __rms_wkb{selected} FROM {table} AS t CROSS JOIN bounds b WHERE {geometry} && b.frame AND ST_Intersects({geometry},b.frame){predicate}), \
  weighted AS MATERIALIZED(SELECT raw.*,octet_length(__rms_wkb) AS __rms_bytes,sha256(__rms_wkb) AS __rms_sha,(octet_length(__rms_wkb)+1399)/1400 AS __rms_chunks,COALESCE(2*octet_length(__rms_wkb)+256*((octet_length(__rms_wkb)+1399)/1400)+512,512){attr_cost} AS __rms_cost FROM raw), \
  packing AS MATERIALIZED(SELECT GREATEST(1048576::bigint,LEAST(4194304::bigint,ceil(COALESCE(sum(__rms_cost),0)/120.0)::bigint)) AS target FROM weighted), \
  buckets AS MATERIALIZED(SELECT weighted.*,COALESCE(sum(__rms_cost) OVER (ORDER BY __rms_x,__rms_y,__rms_id ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING),0)/packing.target AS __rms_bucket FROM weighted CROSS JOIN packing), \

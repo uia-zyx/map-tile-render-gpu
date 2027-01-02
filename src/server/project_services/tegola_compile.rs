@@ -304,8 +304,23 @@ fn exact_point_frame_sql()->String{
 fn group_for(m:&TableMetadata,fields:BTreeMap<String,String>,f:Option<FilterExpr>,projection:Option<NativeMvtProjection>,source_zoom_policy:Option<SourceZoomPolicy>)->Result<Group>{group_for_profile(m,fields,f,projection,source_zoom_policy,false)}
 fn group_for_profile(m:&TableMetadata,fields:BTreeMap<String,String>,f:Option<FilterExpr>,projection:Option<NativeMvtProjection>,source_zoom_policy:Option<SourceZoomPolicy>,measured:bool)->Result<Group>{group_with_members_exact_profile(m,fields,f,projection,source_zoom_policy,BTreeMap::new(),measured,false,None,BTreeMap::new(),false)}
 fn group_with_members(m:&TableMetadata,fields:BTreeMap<String,String>,f:Option<FilterExpr>,projection:Option<NativeMvtProjection>,source_zoom_policy:Option<SourceZoomPolicy>,members:BTreeMap<String,Option<FilterExpr>>)->Result<Group>{group_with_members_exact_profile(m,fields,f,projection,source_zoom_policy,members,false,false,None,BTreeMap::new(),false)}
+fn original_identity(m:&TableMetadata)->Option<original_sql::OriginalIdentity>{
+ let column=|name:&str,kind:ColumnKind|m.columns.iter().any(|c|c.name==name&&c.kind==kind&&!c.nullable);
+ if m.srid!=3857{return None;}
+ if (m.schema=="map_region"||m.schema.starts_with("map_region_"))
+     &&matches!(m.table.as_str(),"planet_osm_line"|"planet_osm_polygon")&&column("id",ColumnKind::Text){
+  Some(original_sql::OriginalIdentity::Osm)
+ }else if source_cache::managed_contour_table(&m.schema,&m.table,&m.geometry_column)
+     &&m.geometry_type.eq_ignore_ascii_case("LINESTRING")
+     &&column("source_id",ColumnKind::Integer)&&column("part",ColumnKind::Integer){
+  // The importer validates the composite PK and writes each original line
+  // as stable, bounded consecutive parts. Never substitute row number,
+  // geometry hash or a non-unique source_id for the exact part identity.
+  Some(original_sql::OriginalIdentity::ContourPart)
+ }else{None}
+}
 fn group_with_members_exact_profile(m:&TableMetadata,mut fields:BTreeMap<String,String>,f:Option<FilterExpr>,projection:Option<NativeMvtProjection>,source_zoom_policy:Option<SourceZoomPolicy>,members:BTreeMap<String,Option<FilterExpr>>,measured:bool,exact_points:bool,point_domain:Option<PointDomain>,visibility:BTreeMap<String,u32>,original:bool)->Result<Group>{
- ensure!(!original||!measured&&!exact_points&&visibility.is_empty()&&m.srid==3857&&(m.schema=="map_region"||m.schema.starts_with("map_region_"))&&matches!(m.table.as_str(),"planet_osm_line"|"planet_osm_polygon")&&m.columns.iter().any(|c|c.name=="id"&&c.kind==ColumnKind::Text&&!c.nullable),"original geometry requires immutable managed 2D Line/Polygon source and stable ID");
+ ensure!(!original||!measured&&!exact_points&&visibility.is_empty()&&original_identity(m).is_some(),"original geometry requires immutable managed 2D Line/Polygon source and stable ID");
  ensure!(!measured||members.is_empty()&&visibility.is_empty(),"measured membership/visibility is unsupported");
  ensure!(!exact_points||!measured&&source_zoom_policy.is_none()&&m.srid==3857&&m.geometry_type.eq_ignore_ascii_case("POINT")&&m.table=="planet_osm_point"&&m.geometry_column=="way"&&m.schema.starts_with("map_region_")&&m.columns.iter().any(|c|c.name=="id"&&c.kind==ColumnKind::Text&&!c.nullable),"exact point requires attested 2D3857 managed Point source");
  ensure!(exact_points||point_domain.is_none(),"unbound point domain");
@@ -409,8 +424,10 @@ fn group_with_members_exact_profile(m:&TableMetadata,mut fields:BTreeMap<String,
    }
   }
   let combined=(!conditions.is_empty()).then(||conditions.join(" AND "));
-  sql=if source_zoom_policy.is_some(){original_sql::original_geometry_sql_profile(&table,&g,&projected,&measured_fields,combined.as_deref(),ORIGINAL_WKB_MAX_BYTES,SCHEDULED_ORIGINAL_HALO_PX)}else{original_sql::original_geometry_sql(&table,&g,&measured_fields,combined.as_deref(),ORIGINAL_WKB_MAX_BYTES)};
-  original_page_sql=Some(original_sql::original_page_sql(&table,&g,&projected,&measured_fields,combined.as_deref(),ORIGINAL_WKB_MAX_BYTES,if source_zoom_policy.is_some(){SCHEDULED_ORIGINAL_HALO_PX}else{64}));
+  let identity=original_identity(m).context("missing stable original identity")?;
+  let halo_px=if source_zoom_policy.is_some(){SCHEDULED_ORIGINAL_HALO_PX}else{64};
+  sql=original_sql::original_geometry_sql_profile(&table,&g,&projected,&measured_fields,combined.as_deref(),ORIGINAL_WKB_MAX_BYTES,halo_px,identity);
+  original_page_sql=Some(original_sql::original_page_sql(&table,&g,&projected,&measured_fields,combined.as_deref(),ORIGINAL_WKB_MAX_BYTES,halo_px,identity));
   fields.insert(ORIGINAL_FIELD.into(),"String".into());
   Some(std::mem::replace(&mut geometry_type,"Point".into()))
  }else{None};
@@ -725,6 +742,15 @@ async fn compile_saved_queries(app:&Shared,project:&str,req:&Request)->Result<Pl
  if plan.issues.is_empty()&&!groups.is_empty(){plan.bundle=Some(generate(project,req,&scope,revision,&groups,&leaves,paint,&plan.maplibre_unsupported,&plan.native_fidelity_issues,false,false,LEGACY_DECODED_LAYER_BYTES)?);}
  Ok(plan)
 }
+/// Distinct registered aliases may share the same managed generation and
+/// read-only connection only after each leaf independently passes attestation.
+/// A stale managed candidate must never inherit an external revision.
+fn matching_catalog_scope(source:&str,dsn:&str,managed:Option<&str>,candidate_source:&str,candidate_dsn:Option<&str>,candidate_managed:Option<&str>,candidate_reserved:bool)->bool{
+ candidate_dsn==Some(dsn)&&match managed{
+  Some(g)=>candidate_reserved&&candidate_managed==Some(g),
+  None=>!candidate_reserved&&candidate_managed.is_none()&&candidate_source==source,
+ }
+}
 async fn compile(app:&Shared,project:&str,req:&Request)->Result<Plan>{
  ensure!((14..=22).contains(&req.cache_maxzoom)&&valid_revision(&req.revision)&&app.project_slug.as_deref()==Some(project),"invalid saved project revision or cache cap");
  if app.layers.iter().any(|l|l.query.is_some()){return compile_saved_queries(app,project,req).await}
@@ -756,7 +782,8 @@ async fn compile(app:&Shared,project:&str,req:&Request)->Result<Plan>{
   else if let Some(r)=revisions.get(source){r.clone()}else{plan.issues.push(Issue{id:first.cfg.id.clone(),reason:"external_data_revision_required"});return Ok(plan)};
  // Authorization scope, not raw credentials. This opaque digest stays in
  // private bundle; HTTP summary only contains generated map id.
- let scope=format!("src_{}",&hex(&Sha256::digest(serde_json::to_vec(&(source,dsn))?))[..24]);
+ let canonical_source=if managed.is_some(){"regional"}else{source};
+ let scope=format!("src_{}",&hex(&Sha256::digest(serde_json::to_vec(&(canonical_source,dsn))?))[..24]);
  let (mut client,connection)=tokio_postgres::connect(dsn,NoTls).await.context("catalog connection unavailable")?;
  let driver=tokio::spawn(async move{let _=connection.await;});struct Abort(tokio::task::JoinHandle<()>);impl Drop for Abort{fn drop(&mut self){self.0.abort();}}let _driver=Abort(driver);
  let mut tx=client.build_transaction().read_only(true).start().await?;
@@ -764,7 +791,7 @@ async fn compile(app:&Shared,project:&str,req:&Request)->Result<Plan>{
  let mut metadata=BTreeMap::<(String,String,String),std::result::Result<(TableMetadata,i32),&'static str>>::new();let mut groups=BTreeMap::<String,Group>::new();let mut leaves=BTreeMap::new();let mut paint=Vec::new();let mut eligible=Vec::new();let mut measured_built=Vec::new();let mut overlay_profiles=BTreeMap::new();let permit_split=std::env::var("MAP_TEGOLA_SPLIT_OVERLAY_PREVIEW").as_deref()==Ok("1");
  for (idx,l) in candidates{
   let b=l.catalog_leaf.as_ref().unwrap();
-  if b.source_id()!=source||l.dsn.as_deref()!=Some(dsn)||source_cache::managed_regional_generation(l)!=managed{plan.issues.push(Issue{id:l.cfg.id.clone(),reason:"multiple_or_stale_source_scopes"});continue}
+  if !matching_catalog_scope(source,dsn,managed.as_deref(),b.source_id(),l.dsn.as_deref(),source_cache::managed_regional_generation(l).as_deref(),source_cache::managed_regional_candidate(l)){plan.issues.push(Issue{id:l.cfg.id.clone(),reason:"multiple_or_stale_source_scopes"});continue}
   let meta_key=(b.table.schema.clone(),b.table.table.clone(),b.table.geometry_column.clone());
   if !metadata.contains_key(&meta_key){
    let inspected=inspect_metadata(&mut tx,&b.table).await?;
@@ -933,6 +960,31 @@ pub(super) async fn prepare(State(s):State<Service>,AxPath(k):AxPath<String>,Jso
 mod tests{
  use super::*;
  fn m(table:&str)->TableMetadata{TableMetadata{id:table.into(),schema:"fixture".into(),table:table.into(),geometry_column:"geom".into(),geometry_type:"MULTIPOLYGON".into(),srid:3857,columns:vec![]}}
+ #[test]
+ fn managed_contour_compiler_scope_cannot_bind_stale_or_external_sources(){
+  let g="0123456789abcdef";let dsn="fixture-readonly";
+  assert!(matching_catalog_scope("regional",dsn,Some(g),"regional-terrain",Some(dsn),Some(g),true));
+  assert!(matching_catalog_scope("regional-terrain",dsn,Some(g),"regional",Some(dsn),Some(g),true));
+  assert!(!matching_catalog_scope("regional",dsn,Some(g),"regional-terrain",Some(dsn),None,true));
+  assert!(!matching_catalog_scope("regional",dsn,Some(g),"regional-terrain",Some(dsn),Some("aaaaaaaaaaaaaaaa"),true));
+  assert!(!matching_catalog_scope("regional",dsn,Some(g),"regional-terrain",Some("wrong-role"),Some(g),true));
+  assert!(!matching_catalog_scope("regional",dsn,Some(g),"external",Some(dsn),None,false));
+  assert!(!matching_catalog_scope("regional",dsn,None,"regional",Some(dsn),None,true));
+  assert!(!matching_catalog_scope("external",dsn,None,"different-external",Some(dsn),None,false));
+  assert!(matching_catalog_scope("external",dsn,None,"external",Some(dsn),None,false));
+ }
+ #[test]
+ fn contour_original_transport_uses_composite_key_for_both_queries(){
+  use original_sql::OriginalIdentity;
+  let fields=vec![(r#"t."ELEV"::float8"#.into(),r#""ELEV""#.into())];
+  let query=|identity|original_sql::original_geometry_sql_profile(r#""region_meta_0123456789abcdef"."index_contours""#,r#"t."way""#,r#"t."way""#,&fields,None,ORIGINAL_WKB_MAX_BYTES,64,identity);
+  let page=|identity|original_sql::original_page_sql(r#""region_meta_0123456789abcdef"."index_contours""#,r#"t."way""#,r#"t."way""#,&fields,None,ORIGINAL_WKB_MAX_BYTES,64,identity);
+  let stable=r#"(t."source_id"::text||':'||t."part"::text) AS __rms_id"#;
+  for (contour,osm) in [(query(OriginalIdentity::ContourPart),query(OriginalIdentity::Osm)),(page(OriginalIdentity::ContourPart),page(OriginalIdentity::Osm))]{
+   assert!(contour.contains(stable)&&contour.contains(r#"t."ELEV"::float8"#));
+   assert_eq!(contour.replace(stable,r#"t."id" AS __rms_id"#),osm,"existing original source SQL must be byte-for-byte identical apart from fixed identity");
+  }
+ }
  #[test]
  fn exact_point_frame_matches_encoder_buffer(){
   let frame=exact_point_frame_sql();
@@ -1161,6 +1213,79 @@ mod tests{
   }
   tx.commit().await.unwrap();drop(client);connection.await.unwrap();
   println!("TEGOLA_MANAGED_PROPERTY_SQL_PASS actual readonly PostGIS MVT, authorized scalar tags, native nested restoration and strict source fidelity report");
+ }
+ #[tokio::test]
+ async fn actual_managed_contour_scope_and_original_sql(){
+  use axum::{body::{Body,to_bytes},http::Request as HttpRequest};use tower::ServiceExt;
+  if std::env::var("RUSTMAP_TEGOLA_CONTOUR_LIVE").as_deref()!=Ok("1"){return}
+  let generation=std::env::var("MAP_POSTGIS_FINAL_STATIC_GENERATION").unwrap();
+  let dsn=std::env::var("MAP_REGION_DSN").unwrap();
+  let dir=tempfile::tempdir().unwrap();
+  let config=dir.path().join("config.json");
+  let raw:Value=serde_json::from_slice(&std::fs::read(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("examples/import/config.json")).unwrap()).unwrap();
+  let terrain_schema=format!("region_meta_{generation}");let osm_schema=format!("map_region_{generation}");
+  let mut layers=vec![json!({"id":"roads","title":"Roads","kind":"postgis","min_zoom":0,"max_zoom":22,"style":{"generalize":false,"stroke":[1,0,0,1],"width":1.0}})];
+  let mut contour_tables=vec![];let mut trees=vec![json!({"source_id":"regional","table_id":"lines","nodes":[{"kind":"layer","layer_id":"roads"}]})];
+  for (id,table) in [("contours","contours"),("index-contours","index_contours")]{
+   let mut l=raw["layers"].as_array().unwrap().iter().find(|l|l["id"]==id).unwrap().clone();
+   l["kind"]=json!("postgis");l.as_object_mut().unwrap().remove("path");
+   layers.push(l);contour_tables.push(json!({"id":id,"schema":terrain_schema,"table":table,"geometry_column":"way"}));
+   trees.push(json!({"source_id":"regional-terrain","table_id":id,"nodes":[{"kind":"layer","layer_id":id}]}));
+  }
+  std::fs::write(&config,json!({"renderer":"cpu","layers":layers,"catalog":{"sources":[
+   {"id":"regional","title":"OSM","dsn_env":"MAP_REGION_DSN","tables":[{"id":"lines","schema":osm_schema,"table":"planet_osm_line","geometry_column":"way"}]},
+   {"id":"regional-terrain","title":"Relief","dsn_env":"MAP_REGION_DSN","tables":contour_tables}
+  ],"trees":trees}}).to_string()).unwrap();
+  let base=Arc::new(App::new(&config).await.unwrap());
+  assert_eq!(base.layers.len(),3);
+  assert!(base.layers.iter().all(|l|source_cache::managed_regional_generation(l).as_deref()==Some(generation.as_str())));
+  let store=ProjectStore::new(Some(dir.path().join("projects"))).unwrap();
+  let router=super::super::router(store.clone(),base.clone());
+  let res=router.clone().oneshot(HttpRequest::builder().method("POST").uri("/api/projects/contour-proof").header("content-type","application/json")
+    .body(Body::from(json!({"title":"Contours and OSM","clone_configured":true}).to_string())).unwrap()).await.unwrap();
+  assert_eq!(res.status(),StatusCode::OK);
+  let rev=store.active_revision("contour-proof").unwrap().unwrap();
+  let req=Request{revision:rev,cache_maxzoom:22};
+  let draft=store.read_active("contour-proof").unwrap().unwrap();
+  let app=super::super::build(&base,&store,"contour-proof",&draft,CacheBudget::new(tile_cache::ALL_PROJECT_BYTES)).unwrap();
+  let plan=compile(&app,"contour-proof",&req).await.unwrap();
+  assert!(plan.issues.is_empty()&&plan.bundle.is_some(),"{:?}",plan.summary());
+  assert_eq!(plan.postgis_leaves,3);assert_eq!(plan.group_count,3);
+  let res=router.clone().oneshot(HttpRequest::builder().method("POST").uri("/api/projects/contour-proof/tegola/plan").header("content-type","application/json")
+    .body(Body::from(json!({"revision":req.revision,"cache_maxzoom":22}).to_string())).unwrap()).await.unwrap();
+  assert_eq!(res.status(),StatusCode::OK);
+  let summary:Value=serde_json::from_slice(&to_bytes(res.into_body(),1024*1024).await.unwrap()).unwrap();
+  assert_eq!(summary["compile_ready"],true,"{summary}");assert_eq!(summary["data_revision"],generation);
+  assert_eq!(summary["postgis_leaves"],3);
+  let b=plan.bundle.unwrap();let groups=b.manifest["source_manifest"]["layers"].as_array().unwrap();
+  let (client,connection)=tokio_postgres::connect(&dsn,NoTls).await.unwrap();let driver=tokio::spawn(connection);
+  let anchor=Tile::new(14,5000,5000).unwrap();
+  for id in ["contours","index-contours"]{
+   let name=b.bindings["leaves"][id]["source_layer"].as_str().unwrap();
+   let g=groups.iter().find(|g|g["name"]==name).unwrap();
+   assert_eq!(g["original_geometry_type"],"LineString");
+   let sql=g["sql"].as_str().unwrap().replace("!Z!","14").replace("!X!","5000").replace("!Y!","5000").replace("!BBOX!","ST_TileEnvelope(14,5000,5000)").replace("!PIXEL_WIDTH!","9.5546285356");
+   assert!(sql.contains(r#"(t."source_id"::text||':'||t."part"::text) AS __rms_id"#));
+   let data:Vec<u8>=client.query_one(&format!("SELECT ST_AsMVT(q,$1,4096,'geom') FROM ({sql}) q"),&[&name]).await.unwrap().get(0);
+   let spec=MvtLayerSpec{name:name.into(),fields:serde_json::from_value(g["fields"].clone()).unwrap(),filter:None};
+   let raw=map_tile_render_gpu::mvt_decode::MvtSourceTile::from_bytes(anchor,&data).unwrap().decode_layer(&spec).unwrap();
+   let geojson::GeoJson::FeatureCollection(fc)=raw else{panic!("contour packets")};
+   assert_eq!(fc.features.len(),2,"both parts of same source_id must be present");
+   let mut ids=BTreeSet::new();
+   for feature in fc.features{
+    let p=feature.properties.unwrap();let packet=p[ORIGINAL_FIELD].as_str().unwrap();
+    // Two distinct private packet identities, exact same original height.
+    use base64::Engine;
+    let bytes=base64::engine::general_purpose::STANDARD.decode(packet.strip_prefix("rmsw1:").unwrap()).unwrap();
+    ids.insert(hex(&bytes[..16]));
+    if id=="index-contours"{assert_eq!(p["ELEV"].as_f64(),Some(123.0));}
+   }
+   let expected=client.query_one("SELECT md5('42:0'),md5('42:1')",&[]).await.unwrap();
+   let expected=BTreeSet::from([expected.get::<_,String>(0),expected.get::<_,String>(1)]);
+   assert_eq!(ids,expected);
+   println!("MANAGED_CONTOUR_PLAN_AND_SQL_PASS {id}: {} bytes",data.len());
+  }
+  drop(client);driver.await.unwrap().unwrap();
  }
  #[tokio::test]
  async fn actual_saved_43_leaves_compile_real_catalog(){

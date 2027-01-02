@@ -204,8 +204,31 @@ pub(super) fn source_identities(layers:&[Layer])->anyhow::Result<Vec<Option<Sour
 /// Only the launcher validates and sets this immutable generation contract.
 /// External catalog aliases/DSNs, unknown tables and mismatched pointers are
 /// never granted a longer exact-result lifetime merely because they use OSM.
+fn valid_regional_generation(g:&str)->bool{
+    g.len()==16&&g.bytes().all(|c|c.is_ascii_digit()||matches!(c,b'a'..=b'f'))
+}
+pub(super) fn managed_contour_table(schema:&str,table:&str,geom:&str)->bool{
+    schema.strip_prefix("region_meta_").is_some_and(valid_regional_generation)
+        &&matches!(table,"contours"|"index_contours")&&geom=="way"
+}
 fn managed_regional_table(source:&str,schema:&str,table:&str,geom:&str)->bool{
-    source=="regional"&&(schema=="map_region"||schema.strip_prefix("map_region_").is_some_and(|g|g.len()==16&&g.bytes().all(|c|c.is_ascii_digit()||matches!(c,b'a'..=b'f'))))&&matches!(table,"planet_osm_point"|"planet_osm_line"|"planet_osm_polygon")&&geom=="way"
+    match source{
+        "regional"=>(schema=="map_region"||schema.strip_prefix("map_region_").is_some_and(valid_regional_generation))
+            &&matches!(table,"planet_osm_point"|"planet_osm_line"|"planet_osm_polygon")&&geom=="way",
+        "regional-terrain"=>managed_contour_table(schema,table,geom),
+        _=>false,
+    }
+}
+/// The exact generated schema and alias must belong to this immutable
+/// generation. A legacy unversioned schema remains a candidate, not an
+/// attestation; unrelated region_meta tables never inherit managed trust.
+fn managed_schema_matches_generation(source:&str,schema:&str,table:&str,geom:&str,g:&str)->bool{
+    if !valid_regional_generation(g)||!managed_regional_table(source,schema,table,geom){return false;}
+    match source{
+        "regional"=>schema.strip_prefix("map_region_")==Some(g),
+        "regional-terrain"=>schema.strip_prefix("region_meta_")==Some(g),
+        _=>false,
+    }
 }
 pub(super) fn requires_tegola(l:&Layer)->bool{l.query.is_some()||managed_regional_candidate(l)}
 pub(super) fn managed_regional_candidate(l:&Layer)->bool{
@@ -215,11 +238,9 @@ pub(super) fn managed_regional_candidate(l:&Layer)->bool{
 }
 pub(super) fn managed_regional_source(l:&Layer)->Option<String>{
     let generation=std::env::var("MAP_POSTGIS_FINAL_STATIC_GENERATION").ok()?;
-    if generation.len()!=16||!generation.bytes().all(|b|b.is_ascii_digit()||matches!(b,b'a'..=b'f')){return None;}
     let binding=l.catalog_leaf.as_ref()?;
-    if binding.source_id()!="regional"||binding.table.schema!=format!("map_region_{generation}")
-       ||!matches!(binding.table.table.as_str(),"planet_osm_point"|"planet_osm_line"|"planet_osm_polygon")
-       ||binding.table.geometry_column!="way"||l.dsn.as_deref()!=Some(std::env::var("MAP_REGION_DSN").ok()?.as_str()){return None;}
+    if !managed_schema_matches_generation(binding.source_id(),&binding.table.schema,&binding.table.table,&binding.table.geometry_column,&generation)
+       ||l.dsn.as_deref()!=Some(std::env::var("MAP_REGION_DSN").ok()?.as_str()){return None;}
     Some(generation)
 }
 pub(super) fn managed_regional_generation(l:&Layer)->Option<String>{
@@ -646,6 +667,24 @@ mod tests {
         assert!(!managed_regional_table("regional","map_region","other_table","way"));
         assert!(!managed_regional_table("regional","map_region","planet_osm_point","geom"));
         assert!(!managed_regional_table("regional","map_user","planet_osm_point","way"));
+    }
+    #[test]
+    fn managed_contour_identity_is_exact_and_generation_bound(){
+        let g="0123456789abcdef";let s=format!("region_meta_{g}");
+        for table in ["contours","index_contours"]{
+            assert!(managed_regional_table("regional-terrain",&s,table,"way"));
+            assert!(managed_schema_matches_generation("regional-terrain",&s,table,"way",g));
+            assert!(!managed_schema_matches_generation("regional-terrain",&s,table,"way","1111111111111111"));
+            assert!(!managed_regional_table("external",&s,table,"way"));
+            assert!(!managed_regional_table("regional",&s,table,"way"));
+            assert!(!managed_regional_table("regional-terrain",&s,table,"geom"));
+            assert!(!managed_regional_table("regional-terrain","region_meta",table,"way"));
+        }
+        assert!(!managed_regional_table("regional-terrain",&s,"manifest","way"));
+        assert!(!managed_regional_table("regional-terrain","region_meta_0123456789ABCDEF","contours","way"));
+        assert!(!managed_regional_table("regional-terrain","map_region_0123456789abcdef","planet_osm_line","way"));
+        assert!(!managed_schema_matches_generation("regional","map_region","planet_osm_line","way",g));
+        assert!(managed_schema_matches_generation("regional","map_region_0123456789abcdef","planet_osm_line","way",g));
     }
     #[test]
     fn source_deadline_retains_earliest_actual_dependency(){

@@ -8,6 +8,7 @@ from unittest.mock import patch
 from pathlib import Path
 
 from tools import start_renderer as start
+from tools import release_docker as release
 
 
 def result(code=0, stdout="", stderr=""):
@@ -62,6 +63,16 @@ class LauncherTests(unittest.TestCase):
                     with self.subTest(dockerfile=str(dockerfile), source=source):
                         self.assertTrue((examples / source).is_file(), source)
                         self.assertIn(source, allowed, source)
+                        # BuildKit cannot traverse a denied parent directory
+                        # to reach an explicitly included file.
+                        for parent in Path(source).parents:
+                            if parent != Path("."):
+                                self.assertIn(parent.as_posix() + "/", allowed, parent)
+                        # The published managed-import image uses a separate
+                        # reviewed release context. Check the same literal
+                        # COPY inputs against that exact file manifest too.
+                        if dockerfile == examples / "import/Dockerfile":
+                            self.assertIn("examples/" + source, release.IMPORT_PATHS, source)
 
     def test_https_resolved_origin_and_no_plain_renderer_ports(self):
         services={name:{"environment":{"MAP_TILEJSON_ORIGIN":"https://localhost:8443"}} for name in start.RENDERERS}
