@@ -60,14 +60,14 @@ threading.Thread(target=server.serve_forever,daemon=True).start()
 url=f'http://127.0.0.1:{server.server_port}/studio?project=p&workspace=data'
 def layout(page):
  return page.evaluate("""() => {
- const main=document.querySelector('.data-workspace-linear'), selectors=['.data-sources-section','.data-files-section','.data-add-section','.data-terrain-section','.data-layer-diagnostics'];
+ const main=document.querySelector('.data-workspace-linear'), selectors=['.store-explorer','.data-sources-section','.data-files-section','.data-add-section','.data-terrain-section','.data-layer-diagnostics'];
  const boxes=selectors.map(s=>document.querySelector(s).getBoundingClientRect());const mainBox=main.getBoundingClientRect();
- return {ordered:boxes.every((r,i)=>i===0||r.top>=boxes[i-1].bottom-1),wide:boxes.every(r=>r.width>=mainBox.width*.9),noHorizontal:main.scrollWidth<=main.clientWidth+1&&document.documentElement.scrollWidth<=innerWidth+1,inner:[...main.querySelectorAll('.data-source-list,.data-file-list,.data-connection-tables,.structure-content,.project-picker')].every(e=>e.scrollHeight<=e.clientHeight+1||!['auto','scroll'].includes(getComputedStyle(e).overflowY))};
+ return {ordered:boxes.every((r,i)=>i===0||r.top>=boxes[i-1].bottom-1),wide:boxes.every((r,i)=>r.width>=(i>=1&&i<=3?document.querySelector('.data-workflow').clientWidth:document.querySelector('.data-workspace-grid').clientWidth)*.9),noHorizontal:main.scrollWidth<=main.clientWidth+1&&document.documentElement.scrollWidth<=innerWidth+1,inner:[...main.querySelectorAll('.data-source-list,.data-file-list,.data-connection-tables,.structure-content,.project-picker')].every(e=>e.scrollHeight<=e.clientHeight+1||!['auto','scroll'].includes(getComputedStyle(e).overflowY))};
  }""")
 with sync_playwright() as pw:
  browser=pw.chromium.launch(executable_path=os.environ.get('CHROME_PATH','/usr/bin/chromium'),args=['--no-sandbox','--disable-dev-shm-usage'])
  ctx=browser.new_context(viewport={'width':1440,'height':900},color_scheme='dark',locale='ru-RU');page=ctx.new_page();errors=[];page.on('pageerror',lambda e: errors.append(str(e)))
- page.goto(url);page.locator('.data-source-row').first.wait_for()
+ page.goto(url);page.locator('.store-explorer').wait_for();assert not page.locator('.data-advanced-workflow').evaluate('e=>e.open');page.locator('.data-advanced-workflow>summary').click();page.locator('.data-source-row').first.wait_for()
  page.get_by_role('button',name='Настройки',exact=True).click()
  page.get_by_role('button',name='Проверить все подключения').click()
  page.get_by_text('Подключение работает',exact=True).wait_for();page.get_by_text('База недоступна',exact=True).wait_for()
@@ -81,7 +81,7 @@ with sync_playwright() as pw:
  assert page.locator('.data-source-row').count()==6
  assert page.get_by_role('button',name='Удалить источник source-1').is_disabled()
  page.screenshot(path=str(OUT/'data-linear-desktop.png'))
- page.get_by_role('button',name='Следующая страница').click();assert page.locator('.data-source-row').count()==2
+ page.locator('.data-sources-section').get_by_role('button',name='Следующая страница').click();assert page.locator('.data-source-row').count()==2
  page.get_by_label('Поиск по источникам').fill('source-8');assert page.locator('.data-source-row').count()==1
  page.get_by_role('button',name='Удалить источник source-8').click()
  assert page.get_by_text('Источники не найдены',exact=True).is_visible()
@@ -121,7 +121,7 @@ with sync_playwright() as pw:
  assert not errors,errors;ctx.close()
  ctx=browser.new_context(viewport={'width':390,'height':844},is_mobile=True,has_touch=True,color_scheme='light',locale='en-US')
  page=ctx.new_page();page.on('pageerror',lambda e: errors.append(str(e)));page.goto(url)
- page.locator('.data-source-row').first.wait_for();assert all(layout(page).values()),layout(page)
+ page.locator('.store-explorer').wait_for();assert not page.locator('.data-advanced-workflow').evaluate('e=>e.open');page.locator('.data-advanced-workflow>summary').click();page.locator('.data-source-row').first.wait_for();assert all(layout(page).values()),layout(page)
  assert page.get_by_label('Search sources').count()==1
  page.screenshot(path=str(OUT/'data-linear-mobile-en.png'))
  page.locator('.data-files-section').scroll_into_view_if_needed();page.screenshot(path=str(OUT/'data-linear-mobile-files.png'))

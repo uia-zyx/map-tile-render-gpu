@@ -59,7 +59,7 @@ COPY docker/entrypoint.sh /usr/local/bin/map-entrypoint
 RUN sed -i 's/\r$//' /usr/local/bin/map-entrypoint && chmod 0755 /usr/local/bin/map-entrypoint && sh -n /usr/local/bin/map-entrypoint
 # Standalone opt-in has no Compose host cache mount. Provision only the
 # image-owned parent; the entrypoint creates/checks private Tegola children.
-RUN install -d -o renderer -g renderer -m 0755 /app/store /app/store/cache
+RUN install -d -o renderer -g renderer -m 0755 /app/store /app/store/cache /app/store/data
 # Independently linked final layers: a Studio-only change does not recopy
 # the Rust or Go binaries, and a Rust-only change does not recopy Studio.
 # Keep all RUN instructions above these copies to reuse common runtime setup.

@@ -79,6 +79,8 @@ try{
  await send('Page.enable');
  await viewport(1280,800);
  await navigate('/studio?project=a&workspace=data&lang=ru');
+ await until('!!document.querySelector(\".data-advanced-workflow>summary\")','advanced source controls available');
+ if(!await evaluate('document.querySelector(\".data-advanced-workflow\").open'))await click('.data-advanced-workflow>summary');
  await until('!!document.querySelector("[data-source-row=source] .structure-node")','saved source row');
  await click('[data-source-row=source] .structure-node');
  const details='[data-source-row=source] details.data-disclosure';
@@ -93,6 +95,8 @@ try{
  assert.equal(assets.length,3,'new library asset');
  await screenshot('cog-complete-ru');
  await navigate('/studio?project=a&workspace=data&lang=en');
+ await until('!!document.querySelector(\".data-advanced-workflow>summary\")','advanced source controls available');
+ if(!await evaluate('document.querySelector(\".data-advanced-workflow\").open'))await click('.data-advanced-workflow>summary');
  await viewport(390,844);
  await until('!!document.querySelector("[data-source-row=source] .structure-node")','mobile saved source');
  await click('[data-source-row=source] .structure-node');

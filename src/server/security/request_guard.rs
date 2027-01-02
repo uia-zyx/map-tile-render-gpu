@@ -270,6 +270,7 @@ impl RequestPolicy {
                 // Catalog and job GETs expose local project download receipts,
                 // not only the public provider list.
                 || (path.starts_with("/api/projects/") && path.contains("/assets/online"))
+                || path == "/api/store/files" || path.starts_with("/api/store/")
                 || path.starts_with("/mvt/")
                 || (!read
                     && (*req.method() != Method::POST || !is_root_composite_preview(path)))
@@ -324,6 +325,7 @@ pub(crate) async fn guard(
     // use private browser caching; builds/static assets retain normal caching.
     let path = req.uri().path();
     let no_store = !matches!(*req.method(), Method::GET | Method::HEAD)
+        || path == "/api/store/files" || path.starts_with("/api/store/")
         || path == "/api/projects"
         || path.starts_with("/api/projects/")
         || path == "/projects"
@@ -407,6 +409,10 @@ mod tests {
             (Method::PUT, "/api/projects/demo", false),
             (Method::POST, "/api/projects/demo/assets/import", false),
             (Method::GET, "/api/projects/demo/assets/online", false),
+            (Method::GET, "/api/store/files",false),
+            (Method::HEAD, "/api/store/files",false),
+            (Method::POST, "/api/store/files",false),
+            (Method::GET, "/api/store/pbf/resolve",false),
             (Method::HEAD, "/api/projects/demo/assets/online", false),
             (Method::GET, "/api/projects/demo/assets/online/online-0000000000000001", false),
             (Method::POST, "/api/projects/demo/assets/online", false),

@@ -16,7 +16,7 @@ fn reserve_bytes()->u64{
         .filter(|v|(128..=65536).contains(v)).unwrap_or(1024)*MIB
 }
 #[cfg(unix)]
-fn available_bytes(path:&Path)->Result<u64>{
+pub(super) fn available_bytes(path:&Path)->Result<u64>{
     use std::{ffi::CString,os::unix::ffi::OsStrExt};
     let p=CString::new(path.as_os_str().as_bytes())?;
     let mut stat=std::mem::MaybeUninit::<libc::statvfs>::uninit();
@@ -25,7 +25,7 @@ fn available_bytes(path:&Path)->Result<u64>{
     (stat.f_bavail as u64).checked_mul(stat.f_frsize as u64).context("disk reserve limit overflow")
 }
 #[cfg(windows)]
-fn available_bytes(path:&Path)->Result<u64>{
+pub(super) fn available_bytes(path:&Path)->Result<u64>{
     use std::os::windows::ffi::OsStrExt;
     #[link(name="kernel32")]
     unsafe extern "system" {
@@ -37,7 +37,7 @@ fn available_bytes(path:&Path)->Result<u64>{
     Ok(available)
 }
 #[cfg(not(any(unix,windows)))]
-fn available_bytes(_path:&Path)->Result<u64>{anyhow::bail!("cannot assess disk reserve limit")}
+pub(super) fn available_bytes(_path:&Path)->Result<u64>{anyhow::bail!("cannot assess disk reserve limit")}
 fn free_budget(path:&Path)->Result<u64>{
     available_bytes(path)?.checked_sub(reserve_bytes()).context("disk reserve limit reached")
 }

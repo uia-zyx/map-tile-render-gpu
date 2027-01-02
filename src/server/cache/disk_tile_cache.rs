@@ -234,6 +234,7 @@ impl DiskCache {
         // layer order. Revisions survive restarts, while saves/rollbacks rotate.
         let bytes=serde_json::to_vec(&serde_json::to_value(draft).ok()?).ok()?;
         part(&mut h,&bytes);
+        for file in &app.shared_store_files{part(&mut h,file.fingerprint.as_bytes());}
         part(&mut h,map_tile_render_gpu::labels::historical_font_fingerprint());
         if app.layers.iter().any(super::source_cache::overview_projection_policy){
             // Old rendered PNGs differ only for affected overview projects.

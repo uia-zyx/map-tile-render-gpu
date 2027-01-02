@@ -81,7 +81,7 @@ try{
  await viewport(1440,900);
  await navigate('/studio?project=ui&workspace=settings');
  await until('!!document.querySelector(".settings-workspace .connections-panel [data-source=alpha-db]")','actual Settings workspace connection list');
- const linearLayout=`(()=>{const main=document.querySelector('.data-workspace-linear');const a=['.data-sources-section','.data-files-section','.data-add-section','.data-terrain-section'].map(s=>document.querySelector(s).getBoundingClientRect());return a.every((r,i)=>r.width>=main.clientWidth*.9&&(i===0||r.top>=a[i-1].bottom-1))&&main.scrollWidth<=main.clientWidth+1&&![...main.querySelectorAll('.data-source-list,.data-connection-tables,.data-file-list')].some(e=>e.scrollHeight>e.clientHeight+1&&['auto','scroll'].includes(getComputedStyle(e).overflowY));})()`;
+ const linearLayout=`(()=>{const main=document.querySelector('.data-workspace-linear');const a=['.data-sources-section','.data-files-section','.data-add-section','.data-terrain-section'].map(s=>document.querySelector(s).getBoundingClientRect());return a.every((r,i)=>r.width>=(i<3?document.querySelector('.data-workflow').clientWidth:document.querySelector('.data-workspace-grid').clientWidth)*.9&&(i===0||r.top>=a[i-1].bottom-1))&&main.scrollWidth<=main.clientWidth+1&&![...main.querySelectorAll('.data-source-list,.data-connection-tables,.data-file-list')].some(e=>e.scrollHeight>e.clientHeight+1&&['auto','scroll'].includes(getComputedStyle(e).overflowY));})()`;
 
  await clickText('.connections-panel button','Проверить все подключения');
  await until('["Есть ошибки таблиц","Подключение работает","Подключение не настроено","База недоступна"].every(t=>document.querySelector(".connections-panel").textContent.includes(t))','independent connection statuses');
@@ -143,7 +143,7 @@ try{
  await until('document.querySelector('+JSON.stringify(alphaRow+' button[aria-label='+JSON.stringify('Удалить источник '+aliases['alpha-db'])+']')+')?.disabled===true','used real database source cannot be removed');
 
  const {root}=await send('DOM.getDocument',{depth:2});
- const fileInput=await send('DOM.querySelector',{nodeId:root.nodeId,selector:'.data-structure input[type=file]'});
+ const fileInput=await send('DOM.querySelector',{nodeId:root.nodeId,selector:'.data-files-section input[type=file]'});
  assert.ok(fileInput.nodeId);
  await send('DOM.setFileInputFiles',{nodeId:fileInput.nodeId,files:[fixture]});
  await until('Array.from(document.querySelectorAll(".data-structure button")).some(b=>b.textContent.includes("Найти векторные слои")&&!b.disabled)','actual GPKG input');
@@ -166,9 +166,9 @@ try{
  },'actual project sources persisted');
  await waitEditorSaved();console.log('Native GeoPackage and source aliases saved; editor pristine');
  if(process.argv[5]){
-  await until('!!document.querySelector(".data-structure input[type=file]")','data workspace remains open');
+  await until('!!document.querySelector(".data-files-section input[type=file]")','data workspace remains open');
   const doc=await send('DOM.getDocument',{depth:2});
-  const input=await send('DOM.querySelector',{nodeId:doc.root.nodeId,selector:'.data-structure input[type=file]'});
+  const input=await send('DOM.querySelector',{nodeId:doc.root.nodeId,selector:'.data-files-section input[type=file]'});
   await send('DOM.setFileInputFiles',{nodeId:input.nodeId,files:[process.argv[5]]});
   await until('Array.from(document.querySelectorAll(".data-structure button")).some(b=>b.textContent.includes("Загрузить в библиотеку")&&!b.disabled)','actual MBTiles input');
   await clickText('.data-structure button','Загрузить в библиотеку');

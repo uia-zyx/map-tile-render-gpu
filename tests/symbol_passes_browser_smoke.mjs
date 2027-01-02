@@ -159,6 +159,8 @@ try{
  await until(`!document.querySelector('.composition-options')?.open`,'native Space closes the actual disclosure');
  await screenshot('workspace-compact-inspector');
  await navigate('/studio?project=browserpasses&workspace=data&lang=en');
+ await until('!!document.querySelector(\".data-advanced-workflow>summary\")','advanced source controls available');
+ if(!await evaluate('document.querySelector(\".data-advanced-workflow\").open'))await click('.data-advanced-workflow>summary');
  const originalProject=await evaluate("fetch('/api/projects/browserpasses').then(r=>r.json()).then(p=>p.active)");
  // Navigation can mount the source tree before its native layer metadata
  // arrives. Wait for the exact visible source, not a folder or placeholder.

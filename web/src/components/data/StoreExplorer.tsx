@@ -1,0 +1,107 @@
+import {useEffect,useRef,useState} from 'react';
+import {Database,File,Folder,FolderOpen,Upload,Search,RefreshCw,ChevronRight,ChevronLeft,Mountain,Plus,Check} from 'lucide-react';
+import {useTranslation} from '../../i18n';
+import {getJson} from '../../api/client';
+import {assetKind,isDemPath,type AssetRef} from '../../domain/project/projectEditDomain';
+import type {SharedDem} from '../../domain/types';
+import './storeExplorer.css';
+
+export type StoreFile={id:string;name:string;path:string;kind:string;size_bytes:number;ready:boolean;import_required:boolean;unsupported_reason?:string};
+export type PreparedPbf={generation:string;match_kind:'snapshot'|'merged_input';tables:{source_id:string;table_id:string;geometry_type:string}[]};
+type Entry=StoreFile&{scope:'shared'|'project'};
+type Props={assets:AssetRef[];selectedPaths:Set<string>;disabled:boolean;uploadDisabled?:boolean;onAdd:(entry:Entry)=>void;onPrepared?:(prepared:PreparedPbf)=>void;terrain?:SharedDem|null;onTerrain?:(value:SharedDem|null)=>void;onAdvancedUpload?:()=>void};
+const validStoreFile=(v:unknown):v is StoreFile=>{
+ const x=v as StoreFile;
+ return !!x&&typeof x.id==='string'&&typeof x.name==='string'&&typeof x.path==='string'&&x.path.startsWith('store:')&&typeof x.kind==='string'&&Number.isFinite(x.size_bytes)&&x.size_bytes>=0&&typeof x.ready==='boolean'&&typeof x.import_required==='boolean';
+};
+const displayPath=(f:Entry)=>f.scope==='shared'?f.path.slice(6):f.path;
+const formatSize=(n:number)=>n>=1024**3?(n/1024**3).toFixed(1)+' GB':n>=1024**2?(n/1024**2).toFixed(1)+' MB':n>=1024?(n/1024).toFixed(1)+' KB':n+' B';
+export function StoreExplorer({assets,selectedPaths,disabled,uploadDisabled,onAdd,onPrepared,terrain,onTerrain,onAdvancedUpload}:Props){
+ const {t}=useTranslation();
+ const [shared,setShared]=useState<StoreFile[]>([]),[scope,setScope]=useState<'shared'|'project'>('shared'),[folder,setFolder]=useState(''),[query,setQuery]=useState(''),[selected,setSelected]=useState(''),[page,setPage]=useState(0),[loading,setLoading]=useState(true),[error,setError]=useState(''),[uploading,setUploading]=useState(false),[uploadStatus,setUploadStatus]=useState(''),[dragging,setDragging]=useState(false),[refresh,setRefresh]=useState(0);
+ const [pbf,setPbf]=useState<{path:string;prepared:PreparedPbf|null;error?:string}|null>(null),[checkingPbf,setCheckingPbf]=useState(false);const pbfAbort=useRef<AbortController|null>(null);
+ const [terrainPanel,setTerrainPanel]=useState(false),[terrainKind,setTerrainKind]=useState<'dtm'|'dsm'|''>(''),[terrainConfirmed,setTerrainConfirmed]=useState(false),[approx,setApprox]=useState(false);
+ const file=useRef<HTMLInputElement>(null),uploadAbort=useRef<AbortController|null>(null),dragDepth=useRef(0);
+ useEffect(()=>{const controller=new AbortController();setLoading(true);setError('');void (async()=>{
+  try{
+   const files=new Map<string,StoreFile>();let after:string|null=null;const seen=new Set<string>();
+   do{
+    const q=new URLSearchParams({limit:'2048'});if(after)q.set('after',after);
+    const result:{files:StoreFile[];total?:number;next_cursor?:string|null}=await getJson('/api/store/files?'+q.toString(),controller.signal);
+    if(!Array.isArray(result.files)||!result.files.every(validStoreFile))throw Error('Invalid store catalog');
+    for(const entry of result.files)files.set(entry.id,entry);
+    after=result.next_cursor??null;if(after){if(seen.has(after))throw Error('Invalid store cursor');seen.add(after);}
+   }while(after&&!controller.signal.aborted);
+   if(!controller.signal.aborted)setShared([...files.values()]);
+  }catch(e){if(!controller.signal.aborted)setError(e instanceof Error?e.message:String(e));}
+  finally{if(!controller.signal.aborted)setLoading(false);}
+ })();return ()=>controller.abort();},[refresh]);
+ useEffect(()=>()=>{uploadAbort.current?.abort();pbfAbort.current?.abort();},[]);
+ const entries:Entry[]=scope==='shared'?shared.map(f=>({...f,scope:'shared'})):assets.filter(a=>assetKind(a)).map(a=>({...a,id:a.path,name:a.path.split('/').pop()??a.path,kind:isDemPath(a.path)?'dem':assetKind(a)==='vector'?'geojson':a.path.endsWith('.mbtiles')?'mbtiles':'geotiff',ready:true,import_required:false,scope:'project'}));
+ const term=query.trim().toLocaleLowerCase();
+ const folders=new Set<string>();
+ const visible=entries.filter(f=>{
+ const path=displayPath(f);
+ if(term)return path.toLocaleLowerCase().includes(term)||f.name.toLocaleLowerCase().includes(term);
+ if(!path.startsWith(folder))return false;
+ const rest=path.slice(folder.length),slash=rest.indexOf('/');
+ if(slash!==-1){folders.add(rest.slice(0,slash));return false;}
+ return true;
+ }).sort((a,b)=>a.name.localeCompare(b.name,undefined,{numeric:true}));
+ const dirs=[...folders].sort((a,b)=>a.localeCompare(b));
+ const rows=[...dirs.map(name=>({folder:name as string,entry:null as Entry|null})),...visible.map(entry=>({folder:'',entry}))];
+ const totalPages=Math.max(1,Math.ceil(rows.length/12)),currentPage=Math.min(page,totalPages-1);
+ const current=entries.find(f=>f.id===selected&&visible.some(v=>v.id===f.id));
+ useEffect(()=>{pbfAbort.current?.abort();setCheckingPbf(false);setPbf(null);setTerrainPanel(false);setTerrainKind('');setTerrainConfirmed(false);setApprox(false);},[current?.path]);
+ async function resolvePbf(){
+  if(!current||current.kind!=='osm_pbf'||checkingPbf)return;
+  pbfAbort.current?.abort();const ctrl=new AbortController();pbfAbort.current=ctrl;const path=current.path;setCheckingPbf(true);setPbf(null);
+  try{const response=await getJson<{prepared:PreparedPbf|null}>('/api/store/pbf/resolve?'+new URLSearchParams({path}),ctrl.signal);
+   if(response.prepared!==null&&(!response.prepared||typeof response.prepared.generation!=='string'||!['snapshot','merged_input'].includes(response.prepared.match_kind)||!Array.isArray(response.prepared.tables)||!response.prepared.tables.length||!response.prepared.tables.every(table=>typeof table.source_id==='string'&&typeof table.table_id==='string'&&typeof table.geometry_type==='string')))throw Error('Invalid PBF resolution');
+   if(!ctrl.signal.aborted)setPbf({path,prepared:response.prepared});
+  }catch(e){if(!ctrl.signal.aborted)setPbf({path,prepared:null,error:e instanceof Error?e.message:String(e)});}
+  finally{if(!ctrl.signal.aborted)setCheckingPbf(false);}
+ }
+ const pbfResult=pbf?.path===current?.path?pbf:null;
+ const changeFolder=(value:string)=>{setFolder(value);setQuery('');setSelected('');setPage(0);};
+ const changeScope=(value:'shared'|'project')=>{setScope(value);changeFolder('');};
+ const reasonLabel=(reason:string)=>t(({empty_file:'Пустой файл',geojson_in_memory_limit:'GeoJSON слишком велик для прямого подключения',not_a_physical_tiff:'Не распознан физический TIFF',regional_osmium_import_required:'Нужен региональный импорт Osmium',validated_dataset_import_required:'Нужен импорт с проверкой формата'} as Record<string,string>)[reason]??'Формат пока не поддерживается');
+ const typeLabel=(f:Entry)=>({geojson:'GeoJSON',geotiff:'GeoTIFF',dem:t('ЦМР'),mbtiles:'MBTiles',osm_pbf:'OSM PBF',other_vector:t('Векторный файл')}[f.kind]??f.kind);
+ async function sendFiles(files:File[]){
+  if(!files.length||uploading||uploadDisabled)return;const ctrl=new AbortController();uploadAbort.current=ctrl;setUploading(true);setUploadStatus('');const failed:string[]=[];let count=0,last:StoreFile|null=null;
+  try{
+   for(const item of files){
+    if(ctrl.signal.aborted)break;
+    if(!/\.(geojson|tiff?|pbf)$/i.test(item.name)||!item.size||/\.geojson$/i.test(item.name)&&item.size>8*1024*1024){failed.push(item.name+': '+t('Неподдерживаемый формат или размер. Для других форматов используйте расширенный импорт.'));continue;}
+    try{const response=await fetch('/api/store/files?name='+encodeURIComponent(item.name),{method:'POST',headers:{'Content-Type':'application/octet-stream'},body:item,signal:ctrl.signal});const result=await response.json().catch(()=>null);
+     if(!response.ok)throw Error(typeof result?.error==='string'?result.error.slice(0,240):'HTTP '+response.status);
+     if(!validStoreFile(result))throw Error('Invalid store response');
+     last=result;count++;setShared(old=>[...old.filter(x=>x.id!==result.id),result]);
+    }catch(e){if(!ctrl.signal.aborted)failed.push(item.name+': '+(e instanceof Error?e.message:String(e)));}
+   }
+   if(!ctrl.signal.aborted){setUploadStatus([count?t('Файлов загружено: {count}',{count}):'',...failed].filter(Boolean).join(' · '));if(count){changeScope('shared');if(last){const path=last.path.slice(6),slash=path.lastIndexOf('/');setFolder(slash>=0?path.slice(0,slash+1):'');setSelected(last.id);}setRefresh(n=>n+1);}}
+  }finally{if(!ctrl.signal.aborted){setUploading(false);uploadAbort.current=null;}if(file.current)file.current.value='';}
+ }
+ return <section className={'data-card store-explorer'+(dragging?' store-drop-active':'')} aria-label={t('Хранилище файлов')}
+  onDragEnter={e=>{if(!e.dataTransfer.types.includes('Files')||uploadDisabled||uploading)return;e.preventDefault();dragDepth.current++;setDragging(true);}} onDragOver={e=>{if(e.dataTransfer.types.includes('Files')&&!uploadDisabled&&!uploading){e.preventDefault();e.dataTransfer.dropEffect='copy';}}} onDragLeave={e=>{if(!e.dataTransfer.types.includes('Files'))return;dragDepth.current=Math.max(0,dragDepth.current-1);if(!dragDepth.current)setDragging(false);}} onDrop={e=>{if(!e.dataTransfer.types.includes('Files'))return;e.preventDefault();dragDepth.current=0;setDragging(false);void sendFiles(Array.from(e.dataTransfer.files));}}>
+  <header className="store-header"><div><h2><FolderOpen size={20}/> {t('Хранилище файлов')}</h2><p>{t('Общие файлы доступны из всех проектов. Подключайте их без копирования.')}</p></div><div className="store-upload-actions">
+   <input ref={file} type="file" multiple accept=".geojson,.tif,.tiff,.osm.pbf,.pbf" hidden disabled={uploadDisabled||uploading} onChange={e=>void sendFiles(Array.from(e.target.files??[]))}/>
+   <button className="primary" type="button" disabled={uploadDisabled||uploading} onClick={()=>file.current?.click()}><Upload size={16}/> {t(uploading?'Загрузка…':'Загрузить')}</button>
+   <button className="icon-btn" type="button" aria-label={t('Обновить файлы')} title={t('Обновить файлы')} disabled={loading||uploading} onClick={()=>setRefresh(n=>n+1)}><RefreshCw size={17}/></button>
+  </div></header>
+  <div className="store-switch" role="group" aria-label={t('Область файлов')}><button type="button" aria-pressed={scope==='shared'} onClick={()=>changeScope('shared')}><Database size={15}/> {t('Общее хранилище')}</button><button type="button" aria-pressed={scope==='project'} onClick={()=>changeScope('project')}><Folder size={15}/> {t('Файлы проекта')}</button></div>
+  <div className="store-toolbar"><nav aria-label={t('Путь к папке')} className="store-path"><button type="button" onClick={()=>changeFolder('')}>{scope==='shared'?'store':t('Проект')}</button>{!term&&folder.split('/').filter(Boolean).map((segment,i,all)=><span key={i}><ChevronRight size={13}/><button type="button" onClick={()=>changeFolder(all.slice(0,i+1).join('/')+'/')}>{segment}</button></span>)}{term&&<span><ChevronRight size={13}/>{t('Результаты поиска')}</span>}</nav>
+  <label className="search"><Search size={16}/><input aria-label={t('Поиск файлов')} placeholder={t('Поиск файлов')} value={query} onChange={e=>{setQuery(e.target.value);setSelected('');setPage(0);}}/></label></div>
+  {folder&&!term&&<button type="button" className="store-up secondary" onClick={()=>changeFolder(folder.split('/').filter(Boolean).slice(0,-1).map(s=>s+'/').join(''))}><ChevronLeft size={15}/> {t('На уровень выше')}</button>}
+  {scope==='shared'&&loading?<p role="status" className="store-empty">{t('Загрузка…')}</p>:scope==='shared'&&error?<p role="alert" className="notice warning">{t('Общее хранилище недоступно')} · {error}</p>:rows.length?<div className="store-list" role="group" aria-label={t('Файлы и папки')}>
+  <div className="store-list-head" aria-hidden="true"><span>{t('Имя')}</span><span>{t('Тип')}</span><span>{t('Размер')}</span></div>
+  {rows.slice(currentPage*12,(currentPage+1)*12).map(row=>row.entry?<button type="button" key={row.entry.id} className={'store-row'+(selected===row.entry.id?' selected':'')} aria-pressed={selected===row.entry.id} onClick={()=>setSelected(row.entry!.id)} title={displayPath(row.entry)}><span className="store-name"><File size={18}/><span><strong>{row.entry.name}</strong>{term&&<small>{displayPath(row.entry)}</small>}{row.entry.import_required&&<small>{t('Требуется импорт')}</small>}</span></span><span className="store-type">{typeLabel(row.entry)}</span><span className="store-size">{formatSize(row.entry.size_bytes)}{selectedPaths.has(row.entry.path)&&<Check size={14} aria-label={t('Подключён к проекту')}/>}</span></button>:<button key={'folder:'+row.folder} type="button" className="store-row store-folder" onClick={()=>changeFolder(folder+row.folder+'/')}><span className="store-name"><Folder size={19}/><strong>{row.folder}</strong></span><span className="store-type">{t('Папка')}</span><span className="store-size"><ChevronRight size={15}/></span></button>)}</div>:<p className="store-empty muted">{t(term?'Файлы не найдены':'В этой папке нет файлов. Загрузите файл или перетащите его сюда.')}</p>}
+  {totalPages>1&&<nav className="data-pagination" aria-label={t('Страницы файлов')}><button className="icon-btn" type="button" disabled={currentPage===0} aria-label={t('Предыдущая страница')} onClick={()=>setPage(currentPage-1)}><ChevronLeft size={17}/></button><span>{currentPage+1} / {totalPages}</span><button className="icon-btn" type="button" disabled={currentPage+1>=totalPages} aria-label={t('Следующая страница')} onClick={()=>setPage(currentPage+1)}><ChevronRight size={17}/></button></nav>}
+  <footer className="store-footer">{current?<><div className="store-selection"><strong>{current.name}</strong><small>{selectedPaths.has(current.path)?t('Подключён к проекту'):current.import_required?t('Требуется импорт'):current.ready?t('Готов к подключению'):t('Формат пока не поддерживается')}{current.unsupported_reason?' · '+reasonLabel(current.unsupported_reason):''}</small></div><div className="store-action-buttons"><button type="button" className="primary" disabled={disabled||!current.ready||current.import_required||selectedPaths.has(current.path)} onClick={()=>onAdd(current)}><Plus size={16}/> {t('Добавить в проект')}</button>{current.kind==='osm_pbf'&&onPrepared&&<button type="button" className="secondary" disabled={checkingPbf||disabled} onClick={()=>void resolvePbf()}>{t(checkingPbf?'Проверяем импорт…':'Проверить импорт')}</button>}{onTerrain&&current.scope==='shared'&&current.kind==='geotiff'&&<button type="button" className="secondary" disabled={disabled} aria-expanded={terrainPanel} onClick={()=>setTerrainPanel(x=>!x)}><Mountain size={16}/> {t('Использовать как рельеф')}</button>}</div></>:<small className="muted">{t('Выберите файл. Для загрузки перетащите данные сюда.')}</small>}</footer>
+  {terrain&&<div className="store-active-dem"><Mountain size={18}/><span><strong>{t('Рельеф 3D')}</strong><small>{terrain.path.replace(/^store:/,'')} · {terrain.surface_kind.toUpperCase()}</small></span><button type="button" className="secondary" disabled={disabled} onClick={()=>onTerrain?.(null)}>{t('Автоматический рельеф')}</button></div>}
+  {terrainPanel&&current&&current.scope==='shared'&&current.kind==='geotiff'&&<div className="store-pbf-result"><strong>{t('Назначить рельеф для 3D PNG и Live 3D')}</strong><p>{t('Нужен GeoTIFF с числовыми высотами, не обычное изображение. Сервер проверит файл перед сохранением.')}</p><label className="field">{t('Тип модели высот')}<select value={terrainKind} onChange={e=>{setTerrainKind(e.target.value as 'dtm'|'dsm'|'');setApprox(false);}}><option value="">{t('Выберите')}</option><option value="dtm">DTM · {t('Земная поверхность без объектов')}</option><option value="dsm">DSM · {t('Поверхность с объектами')}</option></select></label><label className="checkbox-row"><input type="checkbox" checked={terrainConfirmed} onChange={e=>setTerrainConfirmed(e.target.checked)}/>{t('Высоты указаны в метрах')}</label>{terrainKind==='dsm'&&<label className="checkbox-row"><input type="checkbox" checked={approx} onChange={e=>setApprox(e.target.checked)}/>{t('Разрешить приближённую привязку зданий к DSM')}</label>}<button type="button" className="primary" disabled={disabled||!terrainConfirmed||!terrainKind} onClick={()=>{if(terrainKind&&terrainConfirmed)onTerrain?.({path:current.path,units:'metres',surface_kind:terrainKind,allow_approximate_grounding:terrainKind==='dsm'&&approx});}}><Mountain size={16}/> {t('Назначить рельеф')}</button></div>}
+  {pbfResult&&<div className="store-pbf-result" role="status">{pbfResult.error?<p className="warning-text">{t('Не удалось проверить импорт')} · {pbfResult.error}</p>:pbfResult.prepared?<><strong>{t('Совпадает с активным импортом')}</strong><p>{t(pbfResult.prepared.match_kind==='merged_input'?'Файл входит в объединённую базу. Подключены будут таблицы всей активной территории, а не только область файла.':'Файл соответствует текущей базе данных. Повторный импорт не нужен.')}</p><small>{pbfResult.prepared.tables.map(table=>table.table_id+' · '+table.geometry_type).join(', ')}</small><button type="button" className="primary" disabled={disabled} onClick={()=>onPrepared?.(pbfResult.prepared!)}><Plus size={16}/> {t('Добавить импортированные слои')}</button></>:<p>{t('Файл не подтверждён как импортированный. Для нового региона запустите importer; уже импортированный регион проверьте по журналу. Сам PBF не является слоем карты.')}</p>}</div>}
+  {uploadStatus&&<p role="status" className="store-upload-status">{uploadStatus}</p>}
+  {onAdvancedUpload&&<button type="button" className="store-advanced-upload" onClick={onAdvancedUpload}>{t('Импорт GPKG, Shapefile и других форматов')}</button>}
+ </section>;
+}

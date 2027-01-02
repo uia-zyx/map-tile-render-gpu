@@ -468,7 +468,7 @@ fn validate_source(meta: &Value, epsg: u32) -> Result<(usize, usize)> {
 // Large sources are never decoded as one grid. The operator opt-in requires
 // physical tiled GeoTIFF, known numeric units, and internal overviews down to
 // <=1M cells; no external overviews/PAM/URLs or user-provided VRT are opened.
-fn validate_window_source(meta:&Value, epsg:u32, bounds:[f64;4])->Result<()> {
+fn validate_window_metadata(meta:&Value)->Result<()> {
     let (w,h)=(meta["size"][0].as_u64().unwrap_or(0),meta["size"][1].as_u64().unwrap_or(0));
     if w<3||h<3||w>MAX_LOCAL_SOURCE_DIMENSION||h>MAX_LOCAL_SOURCE_DIMENSION
         ||w.checked_mul(h).is_none_or(|n|n>MAX_LOCAL_SOURCE_CELLS)
@@ -510,6 +510,10 @@ fn validate_window_source(meta:&Value, epsg:u32, bounds:[f64;4])->Result<()> {
         }
         if !coarse {return Err(bad("large DEM requires a coarse internal overview within 1000000 cells"));}
     }
+    Ok(())
+}
+fn validate_window_source(meta:&Value,epsg:u32,bounds:[f64;4])->Result<()> {
+    validate_window_metadata(meta)?;
     let [west,south,east,north]=bounds;
     let center=-183.0+(epsg%100)as f64*6.0;
     let northern=epsg<32700;
@@ -572,6 +576,7 @@ pub(super) struct ObliqueDem {
     source: Dem,
     pub identity: [u8;32],
     project_asset: bool,
+    shared_asset:Option<map_tile_render_gpu::project::SharedFileIdentity>,
 }
 #[derive(Clone,Copy,Debug)]
 pub(super) struct ObliqueDemProfile {
@@ -596,7 +601,7 @@ fn dem_identity(dem:&Dem)->anyhow::Result<[u8;32]> {
     Ok(h.finalize().into())
 }
 impl ObliqueDem {
-    pub fn unchanged(&self)->bool {dem_identity(&self.source).ok()==Some(self.identity)}
+    pub fn unchanged(&self)->bool {self.shared_asset.as_ref().is_none_or(|f|f.unchanged())&&dem_identity(&self.source).ok()==Some(self.identity)}
     pub fn surface_kind(&self)->&'static str{self.source.surface_kind.as_str()}
     pub fn grounding_mode(&self)->&'static str{self.source.surface_kind.grounding_mode(self.source.allow_approximate_grounding)}
 }
@@ -616,10 +621,13 @@ fn project_selector(choice:&str)->Option<(&str,SurfaceKind,bool)>{
 }
 /// Auto uses a single project DEM first. Multiple project DEMs or multiple
 /// equally suitable operator DTMs are never guessed.
-pub(super) fn select_oblique_dem(project:Option<&str>,requested:Option<&str>)->anyhow::Result<Option<ObliqueDem>>{
+pub(super) fn select_oblique_dem(project:Option<&str>,shared_dem:Option<&map_tile_render_gpu::project::SharedDem>,requested:Option<&str>)->anyhow::Result<Option<ObliqueDem>>{
     let choice=requested.unwrap_or("auto");
     if choice=="off"{return Ok(None)}
     anyhow::ensure!(choice.len()<=256,"invalid 3D DEM selector");
+    // A project must explicitly save both units and surface semantics.
+    // The operator-managed physical file stays in store with no project copy.
+    if choice=="auto" {if let Some(dem)=shared_dem{return shared_oblique_dem(dem).map(Some)}}
     let explicit_project=project_selector(choice);
     if explicit_project.is_some()||choice=="auto"&&project.is_some(){
         if let Some(key)=project{
@@ -631,7 +639,7 @@ pub(super) fn select_oblique_dem(project:Option<&str>,requested:Option<&str>)->a
             if let Some((asset,surface_kind,allow_approximate_grounding))=selected{
                 let path=store.resolve_dem_asset(key,&asset)?;
                 let source=Dem{id:asset,title:"Project elevation".into(),path,target_epsg:0,units:Some("metres".into()),surface_kind,allow_approximate_grounding,vertical_datum:None};
-                return Ok(Some(ObliqueDem{identity:dem_identity(&source)?,source,project_asset:true}));
+                return Ok(Some(ObliqueDem{identity:dem_identity(&source)?,source,project_asset:true,shared_asset:None}));
             }
             if !candidates.is_empty(){return Ok(None)}
         }else{anyhow::bail!("project DEM requires a project")}
@@ -642,7 +650,18 @@ pub(super) fn select_oblique_dem(project:Option<&str>,requested:Option<&str>)->a
             anyhow::ensure!(safe_id(id),"invalid DEM identifier");
             Some(candidates.into_iter().find(|d|d.id==id).ok_or_else(||anyhow::anyhow!("unknown registered DEM"))?)
         }else{anyhow::bail!("invalid 3D DEM selector")};
-    source.map(|source|Ok(ObliqueDem{identity:dem_identity(&source)?,source,project_asset:false})).transpose()
+    source.map(|source|Ok(ObliqueDem{identity:dem_identity(&source)?,source,project_asset:false,shared_asset:None})).transpose()
+}
+fn shared_oblique_dem(selection:&map_tile_render_gpu::project::SharedDem)->anyhow::Result<ObliqueDem>{
+    let path=selection.resolve()?;
+    anyhow::ensure!(path.metadata()?.len()<=MAX_LOCAL_WINDOW_INPUT_BYTES,"shared DEM exceeds physical window source limit");
+    let file=map_tile_render_gpu::project::SharedFileIdentity::from_token(&selection.path)?;
+    let source=Dem{id:selection.path.clone(),title:"Shared measured elevation".into(),path,target_epsg:0,units:Some("metres".into()),surface_kind:selection.surface_kind,allow_approximate_grounding:selection.allow_approximate_grounding,vertical_datum:None};
+    Ok(ObliqueDem{identity:dem_identity(&source)?,source,project_asset:false,shared_asset:Some(file)})
+}
+pub(super) async fn validate_shared_dem(selection:&map_tile_render_gpu::project::SharedDem)->Result<()> {
+    let dem=shared_oblique_dem(selection).map_err(|_|bad("shared DEM unavailable or missing explicit metres/DTM/DSM declaration"))?;
+    oblique_dem_profile(&dem).await.map(|_|())
 }
 /// Conservative coarse-DSM admission guard based on the geographic raster
 /// corner footprint and dimensions, not a claim that the source is ground.
@@ -673,7 +692,7 @@ pub(super) async fn oblique_dem_profile(dem:&ObliqueDem)->Result<ObliqueDemProfi
         if dem.source.allow_approximate_grounding&&!approximate_grounding_spacing(&meta,w,h).is_some_and(|m|m>=10.){
             return Err(bad("approximate DSM grounding requires a coarse source with nominal pixel spacing >=10 m; select DTM or strict DSM"));
         }
-        if dem.project_asset{project_dem_metadata(&meta)?;}else{
+        if dem.shared_asset.is_some(){validate_window_metadata(&meta)?;}else if dem.project_asset{project_dem_metadata(&meta)?;}else{
             // The common source validator also enforces a safe internal
             // overview pyramid for large registered DEMs. 3D itself samples
             // EPSG:3857 and therefore never treats this UTM as the output CRS.

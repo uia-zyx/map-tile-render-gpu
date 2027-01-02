@@ -111,6 +111,12 @@ services:
         read_only: true
         bind:
           create_host_path: false
+      - &shared-data-store
+        type: bind
+        source: "${MAP_SHARED_DATA_HOST_DIR:-./store/data}"
+        target: /app/store/data
+        bind:
+          create_host_path: false
       - &symbol-store
         type: bind
         source: "${MAP_SYMBOLS_HOST_DIR:-./store/symbols}"
@@ -189,6 +195,7 @@ services:
       - *vector-store
       - *raster-store
       - *symbol-store
+      - *shared-data-store
       - *example-entrypoint
       - type: bind
         source: /usr/lib/wsl

@@ -4,6 +4,12 @@
 pub(crate) mod project_upload;
 mod cog_jobs;
 mod online_data;
+mod shared_store;
+mod shared_store_upload;
+pub use shared_store::SharedFileIdentity;
+pub fn resolve_shared_store_file(token:&str)->Result<PathBuf>{shared_store::resolve(token)}
+pub fn resolve_shared_store_layer(token:&str)->Result<PathBuf>{shared_store::resolve_ready(token)}
+pub(crate) fn shared_store_physical_tiff(path:&Path)->bool{shared_store::physical_input(path)}
 
 use crate::{blend::BlendMode, catalog::FilterExpr, geometry::Style, hillshade::HillshadeSettings};
 use anyhow::{anyhow, ensure, Context, Result};
@@ -132,6 +138,9 @@ pub struct ProjectDraft {
     pub direct_sql: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub view: Option<ProjectView>,
+    /// Explicit shared physical elevation; never inferred from raster type/name.
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub shared_dem:Option<SharedDem>,
     #[serde(default)]
     pub sources: Vec<ProjectSource>,
     #[serde(default)]
@@ -140,6 +149,25 @@ pub struct ProjectDraft {
     pub style_library: Vec<LinkedStyle>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub palettes: Vec<ProjectPalette>,
+}
+#[derive(Clone,Debug,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SharedDem{
+    pub path:String,
+    pub units:String,
+    pub surface_kind:crate::engine::oblique_terrain::SurfaceKind,
+    #[serde(default,skip_serializing_if="is_false")]
+    pub allow_approximate_grounding:bool,
+}
+impl SharedDem{
+    pub fn validate(&self)->Result<()>{
+        use crate::engine::oblique_terrain::SurfaceKind;
+        shared_store::validate(&self.path)?;
+        let ext=self.path.to_ascii_lowercase();
+        ensure!((ext.ends_with(".tif")||ext.ends_with(".tiff"))&&self.units=="metres"&&self.surface_kind!=SurfaceKind::Unknown&&(!self.allow_approximate_grounding||self.surface_kind==SurfaceKind::Dsm),"shared DEM requires explicit metres and DTM/DSM semantics");
+        Ok(())
+    }
+    pub fn resolve(&self)->Result<PathBuf>{self.validate()?;shared_store::resolve_ready(&self.path)}
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -306,6 +334,9 @@ fn is_false(value: &bool) -> bool { !*value }
 impl ProjectDraft {
     pub fn validate(&self) -> Result<()> {
         title(&self.title)?;
+        let uses_shared=self.shared_dem.is_some()||self.sources.iter().any(|s|matches!(s,ProjectSource::Asset{path,..} if path.starts_with("store:")));
+        ensure!(!uses_shared||std::env::var("MAP_PUBLIC_VIEWER").as_deref()!=Ok("1"),"shared datasets are operator-only");
+        if let Some(dem)=&self.shared_dem{dem.validate()?;}
         ensure!(self.sources.len() <= MAX_NODES, "too many sources");
         ensure!(self.style_library.len() <= MAX_LINKED_STYLES, "too many linked style definitions");
         ensure!(self.palettes.len() <= MAX_PALETTES, "too many project palettes");
@@ -343,6 +374,7 @@ impl ProjectDraft {
             match src {
                 ProjectSource::Drawing { id, revision, host_layer_id, .. } => { ensure!(valid_drawing_id(id) && *revision<=500,"invalid drawing source"); if let Some(host)=host_layer_id { ensure!(!host.is_empty() && host.len()<=80 && host.bytes().all(|c|c.is_ascii_alphanumeric()||matches!(c,b'-'|b'_')), "invalid drawing host layer"); } }
                 ProjectSource::Asset { path, .. } => {
+                    if path.starts_with("store:"){shared_store::validate(path)?;continue;}
                     asset_ref(path)?;
                     ensure!(
                         path.starts_with("data/") || path.starts_with("images/"),
@@ -628,6 +660,7 @@ impl ProjectStore {
     /// Resolve only a regular asset within this project (installed or imported).
     /// No client-provided absolute paths or symlinks are accepted.
     pub fn resolve_asset(&self, key: &str, path: &str) -> Result<PathBuf> {
+        if path.starts_with("store:"){return shared_store::resolve_ready(path);}
         asset_ref(path)?;
         let project = self.project(key, false)?.context("missing project")?;
         let root = self.root()?;
@@ -855,7 +888,7 @@ impl ProjectStore {
     pub fn write_active_versioned(&self,key:&str,draft:&ProjectDraft,expected:Option<&str>,rollback:Option<&str>)->Result<Option<String>>{
         draft.validate()?;
         let _lock=self.inner.writer.lock().map_err(|_|anyhow!("storage lock poisoned"))?;
-        let assets=draft.sources.iter().any(|s|matches!(s,ProjectSource::Asset{..}));
+        let assets=draft.sources.iter().any(|s|matches!(s,ProjectSource::Asset{path,..} if !path.starts_with("store:")));
         let p=self.project(key,!assets)?.context("missing project assets")?;
         self.validate_assets(&p,draft)?;
         // Reject an oversized active draft before preparing a journal entry.
@@ -906,8 +939,10 @@ impl ProjectStore {
         self.history_read(key,|h|h.draft(id)).map(|v|v.flatten())
     }
     fn validate_assets(&self, project: &Path, draft: &ProjectDraft) -> Result<()> {
+        if let Some(dem)=&draft.shared_dem{dem.resolve()?;}
         for src in &draft.sources {
             if let ProjectSource::Asset { path, .. } = src {
+                if path.starts_with("store:"){shared_store::resolve_ready(path)?;continue;}
                 let mut p = project.join("assets");
                 checked_dir(self.root()?, &p)?;
                 let parts: Vec<&str> = path.split('/').collect();
@@ -1155,7 +1190,7 @@ async fn save_draft(
         let requires_assets = draft
             .sources
             .iter()
-            .any(|src| matches!(src, ProjectSource::Asset { .. })) || draft.library_has_assets();
+            .any(|src| matches!(src, ProjectSource::Asset { path,.. } if !path.starts_with("store:"))) || draft.library_has_assets();
         let project = s
             .project(&key, !requires_assets)
             .map_err(failed)?
@@ -1472,6 +1507,7 @@ async fn scoped_save_draft(
 }
 pub fn active_storage_router(store: ProjectStore) -> Router {
     Router::new()
+        .route("/api/store/files",get(shared_store::list).post(shared_store_upload::upload))
         .route("/api/projects/{id}/assets", get(scoped_list_assets))
         .route("/api/projects/{id}/assets/import", post(upload_dataset))
         .route("/api/projects/{id}/assets/inspect", post(inspect_dataset))

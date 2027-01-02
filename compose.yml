@@ -46,6 +46,12 @@ x-renderer-common: &renderer-common
       read_only: true
       bind:
         create_host_path: false
+    - &shared-data-store
+      type: bind
+      source: "${MAP_SHARED_DATA_HOST_DIR:-./store/data}"
+      target: /app/store/data
+      bind:
+        create_host_path: false
     - &symbol-store
       type: bind
       source: "${MAP_SYMBOLS_HOST_DIR:-./store/symbols}"
@@ -58,6 +64,8 @@ x-renderer-common: &renderer-common
       required: false
   environment: &renderer-environment
     HOME: /tmp
+    MAP_SHARED_STORE_ROOT: /app/store
+    MAP_SHARED_STORE_RESERVE_MIB: "${MAP_SHARED_STORE_RESERVE_MIB:-512}"
     MAP_ALLOWED_HOSTS: "${MAP_ALLOWED_HOSTS:-}"
     MAP_ALLOWED_ORIGINS: "${MAP_ALLOWED_ORIGINS:-}"
     MAP_TILEJSON_ORIGIN: "${MAP_TILEJSON_ORIGIN:-}"
@@ -254,6 +262,7 @@ services:
       - *vector-store
       - *raster-store
       - *symbol-store
+      - *shared-data-store
       - type: bind
         source: /usr/lib/wsl
         target: /usr/lib/wsl

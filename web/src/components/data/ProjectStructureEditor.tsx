@@ -3,6 +3,7 @@ import {useTranslation,translateIssue} from "../../i18n";
 import {useEffect,useLayoutEffect,useRef,useState} from 'react';
 import {Database,Layers3,Trash2,X,ChevronUp,ChevronDown,Upload,FolderOpen,Plus,File,Search,ChevronLeft,ChevronRight,ChevronDown as Expand} from 'lucide-react';
 import {CogPreparation} from './CogPreparation';
+import {StoreExplorer,type StoreFile,type PreparedPbf} from './StoreExplorer';
 import {CatalogFieldBrowser} from './CatalogFieldBrowser';
 import {groupProjectSources,sourceGroupMatches,type SourceGroup} from '../../domain/project/sourceGroups';
 import {CompositionOptions} from '../styles/CompositionOptions';
@@ -22,9 +23,9 @@ import {ProjectVisibilityOptions} from '../styles/ProjectVisibilityOptions';
 import type {VisibilityPatch} from '../../domain/style/visibilityDomain';
 import {moveProjectSibling} from '../../domain/project/projectDomain';
 import {addNode,defaultStyle,flatNodes,moveNode,nodeBinding,bindingFor,querySourceForParent,queryGroupTreeError,removeNode,duplicateNode,newNodeId,stripUnscopedAssets,updateNode,validProjectId,validateProjectTree,layerZoomBounds,effectiveZoomRange,effectiveScaleRange,configuredLayer,assetKind,assetTitle,isDemPath,projectLayerIsHillshade,uploadLimit,suggestedSourceId,DATASET_FORMATS,isGeoPackage,requiresVectorLayer,parseGeoPackageCatalog,type GeoPackageCatalog,type UploadedAsset,type ActiveInputs,type AssetRef} from '../../domain/project/projectEditDomain';
-import type {ProjectDraft,ProjectNode,ProjectSource,Style} from '../../domain/types';
+import type {ProjectDraft,ProjectNode,ProjectSource,Style,SharedDem} from '../../domain/types';
 export type StructureIntent={kind:'group'|'layer';parent:string|null}|{kind:'edit';id:string;focus?:'filter'|'properties'};
-type Props={connectionPick?:{kind:'catalog'|'configured'|'asset';choice:string;table?:string;asset?:AssetRef}|null;onPickConsumed?:()=>void;onVectorOptimize?:(sourceId:string)=>void;onOpenLayer?:(layerId:string)=>void;prefix:string;zoom:number;initial:ProjectDraft;mode:'data'|'node';intent?:StructureIntent;onClose:()=>void;onApply:(draft:ProjectDraft)=>Promise<void>;onDirty?:(dirty:boolean)=>void};
+type Props={connectionPick?:{kind:'catalog'|'configured'|'asset';choice:string;table?:string;asset?:AssetRef}|null;onPickConsumed?:()=>void;onVectorOptimize?:(sourceId:string)=>void;onOpenLayer?:(layerId:string)=>void;readOnly?:boolean;prefix:string;zoom:number;initial:ProjectDraft;mode:'data'|'node';intent?:StructureIntent;onClose:()=>void;onApply:(draft:ProjectDraft)=>Promise<void>;onDirty?:(dirty:boolean)=>void};
 type Meta={columns:FilterColumn[];schema?:string;table?:string;geometry_type?:string;srid?:number;geometry_column?:string};
 export function ProjectStructureEditor(p:Props){
  const {t,language,setLanguage}=useTranslation();
@@ -38,6 +39,7 @@ export function ProjectStructureEditor(p:Props){
  const [vectorFieldSearch,setVectorFieldSearch]=useState('');
  const inspectedFields=gpkgCatalog?.layers.find(l=>l.name===gpkgLayer)?.fields??[];
  const validUpload=!!uploadFile&&uploadFile.size>0&&uploadFile.size<=uploadLimit(uploadFile.name);
+ const [advanced,setAdvanced]=useState(()=>{try{return sessionStorage.getItem("rustmap.data.advanced:"+p.prefix)==="1";}catch{return false;}});
  const [sourceSearch,setSourceSearch]=useState(''),[sourcePage,setSourcePage]=useState(0),[filePage,setFilePage]=useState(0);
  const [dataSource,setDataSource]=useState(''),sourceAliasInput=useRef<HTMLInputElement>(null),sourcePicker=useRef<HTMLSelectElement>(null),[sourceNotice,setSourceNotice]=useState('');
  const [queryMode,setQueryMode]=useState<'visual'|'manual'>('visual'),[manualSql,setManualSql]=useState(''),[manualResult,setManualResult]=useState<{filter:unknown;template:{sql:string};executed:false}|null>(null),[manualBusy,setManualBusy]=useState(false),[manualEdited,setManualEdited]=useState(false),[manualError,setManualError]=useState(''),manualRequest=useRef<AbortController|null>(null);
@@ -51,6 +53,7 @@ export function ProjectStructureEditor(p:Props){
  useLayoutEffect(()=>{p.onDirty?.(dirty);return()=>p.onDirty?.(false);},[dirty,p.onDirty]);
  useEffect(()=>{const ctrl=new AbortController();Promise.all([getJson<ActiveInputs>(p.prefix+'/available-sources',ctrl.signal),getJson<{assets:AssetRef[]}>(p.prefix+'/assets',ctrl.signal)]).then(([a,b])=>{if(!ctrl.signal.aborted){setInputs(a);setAssets(b.assets.filter(x=>assetKind(x)!==null));}}).catch(e=>{if(!ctrl.signal.aborted)setLoadError("Источники недоступны: "+e.message)});return()=>ctrl.abort();},[p.prefix]);
  useEffect(()=>{const pick=p.connectionPick;if(p.mode!=='data'||!pick||!inputs)return;
+ setAdvanced(true);
  if(pick.kind==='asset'){if(pick.asset&&pick.asset.path===pick.choice&&assetKind(pick.asset)){const item=pick.asset;setAssets(previous=>[...previous.filter(a=>a.path!==item.path),item].sort((a,b)=>a.path.localeCompare(b.path)));chooseAsset(item.path);}p.onPickConsumed?.();return;}
  const valid=pick.kind==='catalog'?inputs.catalog.sources.some(s=>s.id===pick.choice&&s.tables.some(t=>t.id===pick.table)):inputs.configured.some(l=>l.id===pick.choice);
  if(valid){setSourceKind(pick.kind);setChoice(pick.choice);setTable(pick.table??'');setSourceId(suggestedSourceId(pick.table?pick.choice+'-'+pick.table:pick.choice,draft.sources));requestAnimationFrame(()=>sourceAliasInput.current?.focus());}
@@ -151,6 +154,41 @@ export function ProjectStructureEditor(p:Props){
    setDraft(d=>flatNodes(d.nodes).length>=128?d:({...d,nodes:addNode(d.nodes,null,layerNode(source,title.join('')||source.id,newNodeId(d.nodes,'layer')))}));
    setSourceNotice('Слой добавлен в черновик. Сохраните данные.');setError('');
  }
+ function addExplorerLayer(asset:StoreFile){
+  if(!inputs||busy||uploadBusy||p.readOnly||!asset.ready||asset.import_required||flat.length>=128)return;
+  const previous=draft.sources.find(s=>s.kind==='asset'&&s.path===asset.path);
+  if(!previous&&draft.sources.length>=128){setError('Лимит: 128 слоёв/групп, 128 источников, 8 уровней.');return;}
+  if(previous&&flat.some(f=>f.node.kind==='layer'&&f.node.source_id===previous.id))return;
+  const source:ProjectSource=previous??{kind:'asset',id:suggestedSourceId(asset.path,draft.sources),path:asset.path};
+  const name=Array.from(asset.name.replace(/\.[^.]+$/,'')).slice(0,100);while(new TextEncoder().encode(name.join('')).length>256)name.pop();
+  const next={...draft,sources:previous?draft.sources:[...draft.sources,source],nodes:addNode(draft.nodes,null,layerNode(source,name.join('')||source.id,newNodeId(draft.nodes,'layer')))};
+  if(dirty){setDraft(next);setSourceNotice('Слой добавлен в черновик. Сохраните данные.');return;}
+  void apply(next);
+ }
+ function assignSharedTerrain(value:SharedDem|null){
+  if(!inputs||busy||uploadBusy||p.readOnly)return;
+  const next={...draft,shared_dem:value};
+  if(dirty){setDraft(next);setSourceNotice('Рельеф выбран в черновике. Сохраните данные.');return;}
+  void apply(next);
+ }
+ function addPreparedPbf(prepared:PreparedPbf){
+  if(!inputs||busy||uploadBusy||p.readOnly)return;
+  let next={...draft,sources:[...draft.sources],nodes:[...draft.nodes]};let added=0;
+  for(const table of prepared.tables){
+   const actual=inputs.catalog.sources.find(s=>s.id===table.source_id)?.tables.find(t=>t.id===table.table_id);
+   if(!actual){setError('Импортированные таблицы отсутствуют в каталоге проекта. Обновите источники.');return;}
+   const previous=next.sources.find(s=>s.kind==='catalog'&&s.source_id===table.source_id&&s.table_id===table.table_id);
+   if(previous&&flatNodes(next.nodes).some(f=>f.node.kind==='layer'&&f.node.source_id===previous.id))continue;
+   if(flatNodes(next.nodes).length>=128||!previous&&next.sources.length>=128){setError('Лимит: 128 слоёв/групп, 128 источников, 8 уровней.');return;}
+   const source:ProjectSource=previous??{kind:'catalog',id:suggestedSourceId(table.source_id+'-'+table.table_id,next.sources),source_id:table.source_id,table_id:table.table_id};
+   if(!previous)next.sources.push(source);
+   const name=table.table_id==='areas'?t('Полигоны'):table.table_id==='lines'?t('Линии'):table.table_id==='points'?t('Точки'):actual.table;
+   next.nodes=addNode(next.nodes,null,layerNode(source,name,newNodeId(next.nodes,'layer')));added++;
+  }
+  if(!added){setSourceNotice('Импортированные слои уже подключены.');return;}
+  if(dirty){setDraft(next);setSourceNotice('Слой добавлен в черновик. Сохраните данные.');return;}
+  void apply(next);
+ }
  function addLayer(){
   if(!nodeTitle.trim()||parent&&!groups.some(g=>g.node.id===parent))return;let node:ProjectNode;
   if(nodeKind==='group')node={kind:'group',id:nodeId,title:nodeTitle.trim(),children:[],...(!inheritedSource&&nodeSource?{query_source_id:nodeSource}:{})};
@@ -213,11 +251,13 @@ export function ProjectStructureEditor(p:Props){
   {p.mode!=="data"&&<header className="structure-header"><div>{<div className="eyebrow"><Layers3 size={15}/> {creating?t("НОВЫЙ УЗЕЛ"):filterOnly?t("ФИЛЬТР ОБЪЕКТОВ"):current?.node.kind==="group"?t("ГРУППА"):t("СЛОЙ")}</div>}<h2>{creating?(nodeKind==="group"?t("Создать группу"):t("Добавить слой")):current?.node.title??t("Свойства")}</h2></div>{p.mode==="node"&&<StudioButton className="icon-btn" aria-label={t("Закрыть редактор структуры")} disabled={busy||uploadBusy||manualBusy} onClick={cancel}><X size={18}/></StudioButton>}</header>}
   <div className="structure-content">
    {p.mode==="data"&&<>
-    <div className="data-draft-toolbar"><strong>{t("Источники проекта")}</strong>
+    <div className="data-draft-toolbar"><strong>{t("Данные проекта")}</strong>
      <div className="data-draft-actions structure-footer"><StudioButton className="secondary" disabled={busy||uploadBusy||!dirty} onClick={cancel}>{t("Отменить изменения")}</StudioButton><StudioButton className="primary" disabled={busy||uploadBusy||manualBusy||!inputs||!dirty||filterEdited||manualEdited} onClick={()=>void apply()}>{busy?t("Сохраняем…"):t("Сохранить данные")}</StudioButton></div>
     </div>
     {error&&<div className="notice warning" role="alert">{translateIssue(t,error)}</div>}
-    <div className="data-workflow">
+    <StoreExplorer assets={assets} selectedPaths={new Set(draft.sources.filter(s=>s.kind==='asset'&&flat.some(f=>f.node.kind==='layer'&&f.node.source_id===s.id)).map(s=>s.kind==='asset'?s.path:''))} disabled={busy||uploadBusy||!!p.readOnly||!inputs} uploadDisabled={busy||uploadBusy||!!p.readOnly} onAdd={addExplorerLayer} onPrepared={addPreparedPbf} terrain={draft.shared_dem} onTerrain={assignSharedTerrain} onAdvancedUpload={()=>{setAdvanced(true);requestAnimationFrame(()=>fileInput.current?.focus());}}/>
+    {sourceNotice&&!advanced&&<p className="small muted" role="status">{t(sourceNotice)}</p>}
+    <details className="data-card data-advanced-workflow" open={advanced} onToggle={e=>{const open=e.currentTarget.open;setAdvanced(open);try{sessionStorage.setItem("rustmap.data.advanced:"+p.prefix,open?"1":"0");}catch{}}}><summary><Database size={16}/> {t("Расширенные настройки источников")}</summary><div className="data-workflow">
      <section className="data-card data-sources-section source-tree-panel" aria-label={t("Источники проекта")}>
       <div className="data-section-heading"><h2><Database size={18}/> {t("Источники проекта")} <span className="tag" data-testid="physical-source-count">{inputs?physicalGroups.length:"…"}</span></h2><StudioButton type="button" className="secondary" aria-label={t("Добавить данные")} onClick={()=>sourcePicker.current?.focus()}><Plus size={16}/> {t("Добавить данные")}</StudioButton></div>
       {loadError&&<div className="notice warning">{translateIssue(t,loadError)}</div>}
@@ -259,7 +299,7 @@ export function ProjectStructureEditor(p:Props){
       <label className="field">{t("Имя источника")}<input ref={sourceAliasInput} aria-label={t("Алиас источника")} value={sourceId} onChange={e=>setSourceId(e.target.value)} maxLength={80}/></label>
       <StudioButton className="secondary wide" disabled={uploadBusy||!inputs||!choice||sourceTaken||!validProjectId(sourceId)||sourceKind==='catalog'&&!table||draft.sources.length>=128} onClick={addSource}>{t("Добавить источник")}</StudioButton></div>
      </section>
-    </div>
+    </div></details>
    </>}
 
    {p.mode==="node"&&!inputs&&(loadError?<p role="alert" className="notice warning">{translateIssue(t,loadError)}</p>:<p role="status" className="small muted">{t("Проверяем источники проекта…")}</p>)}

@@ -70,6 +70,7 @@ pub(super) fn config_from_base(base: &Shared, title: String) -> ProjectDraft {
     ProjectDraft {
         title,
         direct_sql: false,
+        shared_dem:None,
         style_library: Vec::new(),
         palettes: Vec::new(),
         view: base.view.map(|v| ProjectView {
@@ -129,7 +130,7 @@ enum Source {
 fn local_scene(store: &ProjectStore, k: &str, path: &str, budget: &mut u64) -> Result<Arc<Scene>> {
     // Limit this first slice to GeoJSON decoded directly (no GDAL / VSI / external drivers).
     anyhow::ensure!(
-        path.starts_with("data/") && path.to_ascii_lowercase().ends_with(".geojson"),
+        (path.starts_with("data/")||path.starts_with("store:")) && path.to_ascii_lowercase().ends_with(".geojson"),
         "active local assets must be data/*.geojson"
     );
     let file = store.resolve_asset(k, path)?;
@@ -164,6 +165,8 @@ fn build(
     let mut local_scenes: HashMap<String, Arc<Scene>> = HashMap::new();
     let mut local_rasters: HashMap<String, PathBuf> = HashMap::new();
     let mut raster_budget = 256 * 1024 * 1024u64;
+    let mut shared_store_files=Vec::new();
+    if let Some(dem)=&draft.shared_dem{shared_store_files.push(map_tile_render_gpu::project::SharedFileIdentity::from_token(&dem.path)?);}
     for x in &draft.sources {
         let (id, source) = match x {
             ProjectSource::Configured { id, layer_id } => {
@@ -203,7 +206,10 @@ fn build(
             }
             ProjectSource::Asset { id, path } => {
                 let ext = path.to_ascii_lowercase();
-                if (path.starts_with("images/") || path.starts_with("data/"))
+                let shared=path.starts_with("store:");
+                let identity=if shared{Some(map_tile_render_gpu::project::SharedFileIdentity::from_token(path)?)}else{None};
+                if let Some(identity)=identity.as_ref(){if !shared_store_files.contains(identity){shared_store_files.push(identity.clone());}}
+                if (path.starts_with("images/") || path.starts_with("data/") || shared)
                     && (ext.ends_with(".tif") || ext.ends_with(".tiff")
                         || (path.starts_with("images/uploads/") && ext.ends_with(".mbtiles")))
                 {
@@ -216,11 +222,12 @@ fn build(
                             store.resolve_asset(k, path)?
                         };
                         let size = std::fs::metadata(&file)?.len();
-                        anyhow::ensure!(
-                            size <= 32 * 1024 * 1024 && size <= raster_budget,
-                            "project raster asset size limit exceeded"
-                        );
-                        raster_budget -= size;
+                        // Shared physical TIFFs are read by the native bounded-window
+                        // renderer, not copied/decoded into project asset memory.
+                        if !shared{
+                            anyhow::ensure!(size <= 32 * 1024 * 1024 && size <= raster_budget,"project raster asset size limit exceeded");
+                            raster_budget -= size;
+                        }
                         local_rasters.insert(path.clone(), file.clone());
                         file
                     };
@@ -537,6 +544,7 @@ fn build(
         .or(base.view);
     // Shared device and global admission budgets are intentional. Each snapshot
     // has its OWN private LRU: equal layer identifiers cannot leak tile bytes.
+    ensure!(shared_store_files.iter().all(|f|f.unchanged()),"shared dataset changed during project activation");
     let source_identities = source_cache::source_identities(&layers)?;
     let source_cache=base.source_cache.fork();
     Ok(Arc::new(App {
@@ -550,6 +558,8 @@ fn build(
         tegola:None,
         tegola_activation_error:false,
         project_slug: Some(k.to_owned()),
+        shared_store_files,
+        shared_dem:draft.shared_dem.clone(),
         project_revision: None,
         direct_sql:draft.direct_sql,
         view,
@@ -592,7 +602,7 @@ impl Projects {
         let cache_key=preview_snapshot_key(key);
         let mut cache=self.snapshots.lock().await;
         if let Some(app)=cache.get(&cache_key){
-            if app.tegola.as_ref().is_some_and(|rt|rt.preview_binding()==Some(binding)&&rt.style_revision()==revision&&rt.verify(app).is_ok()){return Ok(app.clone())}
+            if app.tegola.as_ref().is_some_and(|rt|rt.preview_binding()==Some(binding)&&rt.style_revision()==revision&&rt.verify(app).is_ok())&&app.shared_store_files.iter().all(|f|f.unchanged()){return Ok(app.clone())}
         }
         cache.pop(&cache_key);
         let base=self.base.clone();let store=self.store.clone();let k=key.to_owned();let budget=self.cache_budget.clone();let expected=binding.to_owned();
@@ -615,8 +625,9 @@ impl Projects {
         }
         let mut cache = self.snapshots.lock().await;
         if let Some(app) = cache.get(key) {
-            return Ok(app.clone());
+            if app.shared_store_files.iter().all(|f|f.unchanged()){return Ok(app.clone());}
         }
+        cache.pop(key);
         let base = self.base.clone();
         let store = self.store.clone();
         let k = key.to_owned();
@@ -678,6 +689,7 @@ impl Projects {
          }}Ok::<(),ApiError>(())
         }).await.map_err(|_|ApiError(StatusCode::SERVICE_UNAVAILABLE,"saved SELECT metadata deadline exceeded".into()))??;
         draft.materialize_linked_styles().map_err(bad)?;
+        if let Some(dem)=&draft.shared_dem{terrain::validate_shared_dem(dem).await.map_err(ApiError::from)?;}
         let action=if create{"create"}else if rollback.is_some(){"rollback"}else if preset.is_some(){"preset"}else{"save"};
         let mut cache = self.snapshots.lock().await;
         let base = self.base.clone();
@@ -883,6 +895,7 @@ async fn create(
             title: req.title,
             direct_sql: false,
             view: None,
+            shared_dem:None,
             sources: vec![],
             nodes: vec![],
             style_library: vec![],
@@ -1559,7 +1572,7 @@ fn tegola_example_draft(base:&Shared)->Result<ProjectDraft>{
     }
     ensure!(nodes.len()==IDS.len(),"configured regional catalogue lacks required basic vector leaves");
     let base_view=base.view.context("regional source view required")?;
-    let draft=ProjectDraft{direct_sql:false,title:"Tegola · Базовая векторная карта / Basic vector map".into(),view:Some(ProjectView{lon:base_view.lon,lat:base_view.lat,zoom:base_view.zoom.clamp(14,17)}),sources,nodes,style_library:vec![],palettes:vec![]};
+    let draft=ProjectDraft{direct_sql:false,shared_dem:None,title:"Tegola · Базовая векторная карта / Basic vector map".into(),view:Some(ProjectView{lon:base_view.lon,lat:base_view.lat,zoom:base_view.zoom.clamp(14,17)}),sources,nodes,style_library:vec![],palettes:vec![]};
     draft.validate()?;Ok(draft)
 }
 fn tegola_example_probe(view:&ProjectView)->Result<Tile>{

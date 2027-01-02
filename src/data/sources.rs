@@ -1493,6 +1493,11 @@ fn raster_args(
     } else {
         args.push(arg("-dstalpha"));
     }
+    if crate::project::shared_store_physical_tiff(path){
+        // Shared inputs are physical self-contained TIFF/COG files only;
+        // ignore sibling PAM, external overviews, VRT and world files.
+        args.splice(0..0,[arg("--config"),arg("GDAL_DISABLE_READDIR_ON_OPEN"),arg("EMPTY_DIR"),arg("-if"),arg("GTiff")]);
+    }
     args.push(path.as_os_str().to_owned());
     args.push(output.as_os_str().to_owned());
     args
@@ -1610,7 +1615,7 @@ async fn raster_impl(
     // Fast path is opt-in and limited to cold, ordinary RGB(A) imagery.
     // Keep the existing raw TIFF and derived PNG identities: a later channel
     // or gamma edit reuses exactly the same raw source window.
-    if raw_hit.is_none()&&!dem&&display.is_none(){
+    if raw_hit.is_none()&&!dem&&display.is_none()&&!crate::project::shared_store_physical_tiff(&path){
         if let Some(output)=raster_rgb_worker::render(&path,bounds,size,keys.is_some(),||if let Some(c)=cache{c.warp()},||if let Some(c)=cache{c.derive()}).await?{
             if let Some((c,raw,final_key))=&keys{
                 ensure!(crate::raster_cache::revision(&path)==revision,"raster source changed during cached render");

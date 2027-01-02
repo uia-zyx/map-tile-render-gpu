@@ -60,7 +60,8 @@ export type DrawingSource={kind:'drawing';id:string;geometry:DrawingGeometry;rev
 export type ProjectSource=DrawingSource|{kind:'configured';id:string;layer_id:string}|{kind:'asset';id:string;path:string}|{kind:'catalog';id:string;source_id:string;table_id:string};
 export type ProjectStyleDefinition={id:string;title:string;style:Style};
 export type ProjectPalette={id:string;title:string;colors:Rgba[]};
-export type ProjectDraft={title:string;direct_sql?:boolean;view?:HomeView;sources:ProjectSource[];nodes:ProjectNode[];style_library?:ProjectStyleDefinition[];palettes?:ProjectPalette[]};
+export type SharedDem={path:string;units:'metres';surface_kind:'dtm'|'dsm';allow_approximate_grounding?:boolean};
+export type ProjectDraft={title:string;shared_dem?:SharedDem|null;direct_sql?:boolean;view?:HomeView;sources:ProjectSource[];nodes:ProjectNode[];style_library?:ProjectStyleDefinition[];palettes?:ProjectPalette[]};
 export type ProjectSummary={id:string;title:string};
 export type ActiveProject={id:string;active:ProjectDraft;applied:boolean;revision?:string|null};
 
