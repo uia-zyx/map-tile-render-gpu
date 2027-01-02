@@ -905,14 +905,54 @@ fn write_once(path:&Path,bytes:&[u8])->Result<()>{
  match f.persist_noclobber(path){Ok(_)=>{},Err(e)=>{if !path.symlink_metadata()?.is_file()||std::fs::read(path)?!=bytes{return Err(e.error.into())}}}
  #[cfg(unix)]{std::fs::File::open(dir)?.sync_all()?;}Ok(())
 }
+/// Native and Go consumers admit at most MAX_OUTPUT wire bytes. A compact
+/// JSON manifest can meet that contract even when pretty printing does not.
+/// Preserve the original bytes for small manifests (stable existing cache
+/// generations); repair only the exact, previously invalid, oversized pretty
+/// serialization of this same value. No style, SQL or source identity changes.
+fn write_bounded_json(path:&Path,value:&Value)->Result<()>{
+ let compact=serde_json::to_vec(value)?;
+ ensure!(compact.len()<=MAX_OUTPUT,"compiled JSON exceeds consumer byte profile");
+ let pretty=serde_json::to_vec_pretty(value)?;
+ if pretty.len()<=MAX_OUTPUT{return write_once(path,&pretty)}
+ if path.exists(){
+  let meta=path.symlink_metadata()?;
+  ensure!(meta.is_file(),"immutable compiled JSON is not a regular file");
+  if meta.len()==compact.len() as u64{return write_once(path,&compact)}
+  // Legacy writer admitted compact length and then wrote pretty bytes.
+  // Only an exact serialization of the requested JSON can be repaired;
+  // mismatched content and symlinks remain hard errors.
+  ensure!(meta.len()==pretty.len() as u64&&std::fs::read(path)?==pretty,"immutable compiled JSON differs");
+  return manager::replace_pointer(path,&compact);
+ }
+ write_once(path,&compact)
+}
+#[cfg(test)]
+#[test]
+fn compiled_json_wire_contract_preserves_and_repairs_identical_manifests(){
+ let dir=tempfile::tempdir().unwrap();let path=dir.path().join("export.json");
+ let small=json!({"schema":[{"id":"fixture"}]});
+ write_bounded_json(&path,&small).unwrap();assert_eq!(std::fs::read(&path).unwrap(),serde_json::to_vec_pretty(&small).unwrap());
+ let large=json!({"layers":(0..3000).map(|i|json!({"id":i,"nested":{"fields":["a","b","c"],"mask":true}})).collect::<Vec<_>>()});
+ let compact=serde_json::to_vec(&large).unwrap();let pretty=serde_json::to_vec_pretty(&large).unwrap();
+ assert!(compact.len()<=MAX_OUTPUT&&pretty.len()>MAX_OUTPUT);
+ let legacy=dir.path().join("legacy.json");std::fs::write(&legacy,&pretty).unwrap();
+ write_bounded_json(&legacy,&large).unwrap();assert_eq!(std::fs::read(&legacy).unwrap(),compact);
+ write_bounded_json(&legacy,&large).unwrap();
+ let fresh=dir.path().join("fresh.json");write_bounded_json(&fresh,&large).unwrap();assert_eq!(std::fs::read(&fresh).unwrap(),compact);
+ // Same byte count is not evidence that immutable JSON matches.
+ let mut altered=pretty.clone();altered[0]=b' ';std::fs::write(&fresh,&altered).unwrap();assert!(write_bounded_json(&fresh,&large).is_err());assert_eq!(std::fs::read(&fresh).unwrap(),altered);
+ #[cfg(unix)]{let link=dir.path().join("link.json");std::os::unix::fs::symlink(&legacy,&link).unwrap();assert!(write_bounded_json(&link,&large).is_err());}
+ let too_big=json!({"data":"a".repeat(MAX_OUTPUT)});assert!(write_bounded_json(&path,&too_big).is_err());assert_eq!(std::fs::read(&path).unwrap(),serde_json::to_vec_pretty(&small).unwrap());
+}
 fn publish(project:&str,req:&Request,b:&Bundle)->Result<()>{
  let root=private_root()?;let p=root.join(project);private_dir(&p)?;let g=p.join(&b.map);private_dir(&g)?;
  let bind=g.join("bindings");private_dir(&bind)?;
- write_once(&g.join("export.json"),&serde_json::to_vec_pretty(&b.manifest)?)?;
+ write_bounded_json(&g.join("export.json"),&b.manifest)?;
  write_once(&g.join("tegola.toml"),b.toml.as_bytes())?;
- write_once(&bind.join(format!("{}.json",req.revision)),&serde_json::to_vec_pretty(&b.bindings)?)?;
- write_once(&bind.join(format!("{}.style.json",req.revision)),&serde_json::to_vec_pretty(&b.style)?)?;
- write_once(&bind.join(format!("{}.tilejson.json",req.revision)),&serde_json::to_vec_pretty(&b.tilejson)?)?;
+ write_bounded_json(&bind.join(format!("{}.json",req.revision)),&b.bindings)?;
+ write_bounded_json(&bind.join(format!("{}.style.json",req.revision)),&b.style)?;
+ write_bounded_json(&bind.join(format!("{}.tilejson.json",req.revision)),&b.tilejson)?;
  Ok(())
 }
 /// Publish only immutable native source files and a separately addressed
@@ -922,9 +962,9 @@ fn publish_preview(project:&str,req:&Request,b:&Bundle)->Result<String>{
  let bind=g.join("bindings");private_dir(&bind)?;
  let id=digest(&b.bindings)?;
  ensure!(serde_json::to_vec(&b.bindings)?.len()<=MAX_OUTPUT,"operator preview binding exceeds profile");
- write_once(&g.join("export.json"),&serde_json::to_vec_pretty(&b.manifest)?)?;
+ write_bounded_json(&g.join("export.json"),&b.manifest)?;
  write_once(&g.join("tegola.toml"),b.toml.as_bytes())?;
- write_once(&bind.join(format!("{id}.preview.json")),&serde_json::to_vec_pretty(&b.bindings)?)?;
+ write_bounded_json(&bind.join(format!("{id}.preview.json")),&b.bindings)?;
  Ok(id)
 }
 async fn saved(s:&Service,k:&str,r:&Request)->ApiResult<Shared>{

@@ -70,6 +70,9 @@ def route(r):
  if path==prefix:
   if q.method=='PUT':state=q.post_data_json;calls.append(('PUT',copy.deepcopy(state)))
   r.fulfill(json={'id':'audit','active':state,'applied':True,'revision':'a'*64});return
+ if rest=='/vector-snapshot':r.fulfill(json={'state':'idle'});return
+ if rest=='/vector-snapshot/plan' and q.method=='POST':
+  request=q.post_data_json;calls.append(('SNAPSHOT_PLAN',request));r.fulfill(json={'scope':'all_available_filtered_source_rows','layer_count':len(request['layer_ids']),'available_bytes':16*1024**3,'reserve_bytes':5*1024**3,'operator_max_bytes':8*1024**3,'requested_max_bytes':request['max_bytes'],'unsupported_layers':[],'source_rows_estimate':3,'source_relation_bytes_estimate':1024});return
  if rest=='/healthz':r.fulfill(json=health);return
  if rest=='/layers':
   if fail_layers:r.fulfill(status=503,json={});return
@@ -106,6 +109,17 @@ with sync_playwright() as pw:
   e=p.get_by_role('region',name='Хранилище файлов');e.wait_for();e.get_by_role('button',name='vector',exact=False).wait_for()
   assert not p.locator('.data-advanced-workflow').evaluate('e=>e.open')
   p.screenshot(path=str(out/f'{width}-root.png'))
+  # Native CDP archive smoke must open its parent disclosure before keyboard
+  # input. Reproduce the actual browser interaction using this contract mock.
+  snapshot=p.locator('.offline-vector-snapshot');snapshot.wait_for(state='attached')
+  disclosure=snapshot.locator('xpath=ancestor::details[1]');assert not disclosure.evaluate('e=>e.open')
+  disclosure.locator('summary').first.click();snapshot.wait_for(state='visible')
+  budget=snapshot.locator('input[type=number]');budget.click();budget.press('ControlOrMeta+a');budget.press('1');budget.press('Tab');assert budget.input_value()=='1'
+  snapshot.get_by_role('button',name='Проверить и оценить').click()
+  snapshot.get_by_role('button',name='Создать кэш всей доступной территории').wait_for()
+  assert any(call[0]=='SNAPSHOT_PLAN' and call[1]['max_bytes']==1024**3 and len(call[1]['layer_ids'])==3 for call in calls),calls
+  p.screenshot(path=str(out/f'{width}-snapshot-budget.png'))
+  disclosure.locator('summary').first.click()
   e.get_by_role('button',name='vector',exact=False).click()
   e.get_by_role('button',name='city.geojson',exact=False).click()
   assert e.get_by_role('button',name='Добавить в проект').is_enabled()

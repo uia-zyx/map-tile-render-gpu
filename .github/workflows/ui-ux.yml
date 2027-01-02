@@ -1,9 +1,9 @@
 name: Studio UI and UX regression
 on:
   push:
-    paths: ['web/**', '.github/workflows/ui-ux.yml', 'tests/chromium_webgl.sh']
+    paths: ['web/**', '.github/workflows/ui-ux.yml', 'tests/chromium_webgl.sh', 'tests/store_explorer_browser_smoke.py']
   pull_request:
-    paths: ['web/**', '.github/workflows/ui-ux.yml', 'tests/chromium_webgl.sh']
+    paths: ['web/**', '.github/workflows/ui-ux.yml', 'tests/chromium_webgl.sh', 'tests/store_explorer_browser_smoke.py']
 concurrency:
   group: studio-ui-${{ github.ref }}
   cancel-in-progress: true
@@ -30,3 +30,7 @@ jobs:
           CHROME_BINARY: ${{ github.workspace }}/tests/chromium_webgl.sh
           MAP_TEST_SCREENSHOTS: ${{ runner.temp }}/studio-ui-screenshots
         run: '"$RUNNER_TEMP/studio-ui-venv/bin/python" web/tests/ui_audit_browser.py'
+      - name: Shared store explorer interaction and responsive layout
+        env:
+          CHROME_PATH: ${{ github.workspace }}/tests/chromium_webgl.sh
+        run: '"$RUNNER_TEMP/studio-ui-venv/bin/python" tests/store_explorer_browser_smoke.py web/dist "$RUNNER_TEMP/shared-store-browser"'

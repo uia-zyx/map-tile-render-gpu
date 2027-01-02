@@ -266,6 +266,11 @@ jobs:
       - run: MAP_TEST_GPU=1 MAP_GPU_BACKEND=vulkan cargo test --locked --test civil_symbols -- --nocapture
       - run: EGL_PLATFORM=surfaceless MAP_TEST_GPU=1 MAP_GPU_BACKEND=gl cargo test --locked --test render -- --nocapture
       - run: cargo build --locked
+      - name: Shared datasets native reference and streaming upload regression
+        run: |
+          /usr/bin/python3 tests/shared_store_http_smoke.py target/debug/map-tile-render-gpu "$RUNNER_TEMP/shared-store-http"
+          /usr/bin/python3 tests/shared_store_upload_http_smoke.py target/debug/map-tile-render-gpu --work-dir "$RUNNER_TEMP"
+          /usr/bin/python3 tests/shared_store_pbf_http_smoke.py target/debug/map-tile-render-gpu
       - run: /usr/bin/python3 tests/oblique_http_smoke.py target/debug/map-tile-render-gpu "$RUNNER_TEMP/oblique-http"
       - run: /usr/bin/python3 tests/oblique_flat_source_http_smoke.py target/debug/map-tile-render-gpu "$RUNNER_TEMP/oblique-flat-source-http"
       - run: /usr/bin/python3 tests/oblique_planar_coverage_http_smoke.py target/debug/map-tile-render-gpu

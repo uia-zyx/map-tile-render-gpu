@@ -369,7 +369,7 @@ fn paint_rebind_preserves_immutable_dense_admission_and_authorization(){
  assert_eq!(rebind_decoded_layer_allowance(&limits(16*1024*1024),true),None);
  assert_eq!(rebind_decoded_layer_allowance(&json!({}),true),None);
 }
-fn replace_pointer(path:&Path,bytes:&[u8])->Result<()>{
+pub(super) fn replace_pointer(path:&Path,bytes:&[u8])->Result<()>{
  use std::io::Write;
  let parent=path.parent().context("missing active pointer parent")?;let mut f=tempfile::NamedTempFile::new_in(parent)?;
  f.write_all(bytes)?;f.as_file().sync_all()?;f.persist(path).map_err(|e|e.error)?;
