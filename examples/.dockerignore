@@ -4,6 +4,7 @@
 import/*
 !import/Dockerfile
 !import/import.py
+!import/contour_store.py
 !import/osmium_thematic.py
 !import/regional_data.py
 !import/resource-profile.sh
