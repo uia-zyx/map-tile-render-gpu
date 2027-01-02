@@ -13,7 +13,7 @@ const valid=(v:unknown):v is Catalog=>{
 };
 export function previewTile(view:HomeView|undefined):{z:number;x:number;y:number}|null{
  if(!view||![view.lon,view.lat,view.zoom].every(Number.isFinite)||Math.abs(view.lon)>180||Math.abs(view.lat)>90)return null;
- const z=Math.max(1,Math.min(18,Math.floor(view.zoom))),n=2**z,lat=Math.max(-85.05112878,Math.min(85.05112878,view.lat))*Math.PI/180;
+ const z=Math.max(1,Math.min(22,Math.floor(view.zoom))),n=2**z,lat=Math.max(-85.05112878,Math.min(85.05112878,view.lat))*Math.PI/180;
  const clamp=(v:number)=>Math.max(0,Math.min(n-1,Math.floor(v)));
  return {z,x:clamp((view.lon+180)/360*n),y:clamp((1-Math.asinh(Math.tan(lat))/Math.PI)/2*n)};
 }
@@ -38,19 +38,22 @@ export function SceneGallery(props:Props){
   const validRun=()=>!ctrl.signal.aborted&&run.current===ctrl&&tileKey(latest.current.getView?.())===key&&latest.current.prefix+'|'+(latest.current.revision??'')+'|'+latest.current.layers.join(',')+'|'+latest.current.context.live===scopeKey;
   // A pan within the same tile is harmless; a new tile/region cancels the batch.
   const watcher=window.setInterval(()=>{if(!validRun()&&!ctrl.signal.aborted){ctrl.abort();if(run.current===ctrl){urls.current.forEach(URL.revokeObjectURL);urls.current=[];setPreviews([]);setSelected(null);}}},250);
-  const deadline=window.setTimeout(()=>ctrl.abort(),150_000);
   try{
    const res=await fetch('/scene3d/gallery/presets.json',{signal:ctrl.signal});const data:unknown=await res.json();
    if(!res.ok||!isScenePresets(data))throw new Error('Presets unavailable');
-   for(const preset of primaryScenePresets(data)){
+   const profiles=primaryScenePresets(data);
+   for(const preset of profiles){
     if(!validRun())break;
     const id=preset.id;
     const camera=presetCamera(preset,p.defaults,{...p.context,live:false,zoom:tile.z});
-    if(!camera)continue;
+    if(!camera){failed++;continue;}
+    setStatus(t('Генерируем PNG…')+' '+(produced+failed+1)+'/'+profiles.length+' · '+(language==='ru'?preset.title_ru:preset.title));
     // At most one existing native render is admitted by this gallery at a
     // time. Requests are scoped to the current saved project and real tile.
     const request=new AbortController(),abort=()=>request.abort();
-    ctrl.signal.addEventListener('abort',abort,{once:true});const timer=window.setTimeout(abort,25_000);
+    // Do not impose an independent 25-second gallery deadline. Dense scenes
+    // use the actual render-server limits and the explicit operator cancel.
+    ctrl.signal.addEventListener('abort',abort,{once:true});
     try{
      const query=p.params({...camera,gsdLatitude:Math.max(-85.051129,Math.min(85.051129,view!.lat))},p.layers);const response=await fetch(p.prefix+'/tiles3d/'+tile.z+'/'+tile.x+'/'+tile.y+'.png?'+query,{signal:request.signal});
      if(!response.ok||!response.headers.get('content-type')?.includes('image/png'))throw new Error('Native render unavailable');
@@ -59,26 +62,27 @@ export function SceneGallery(props:Props){
      const item:Preview={id,title:language==='ru'?preset.title_ru:preset.title,url:URL.createObjectURL(blob),terrain:response.headers.get('X-Map-3D-Terrain')??'unknown',backend:response.headers.get('X-Map-3D-Backend')??'unknown',imagery:(response.headers.get('X-Map-Imagery')??'').startsWith('georeferenced-raster-drape'),tile:key,effectiveGsd:response.headers.get('X-Map-3D-GSD-Effective-Ground-M')??''};
      urls.current.push(item.url);produced++;setPreviews(old=>[...old,item]);setSelected(old=>old??item);
     }catch{if(validRun())failed++}
-    finally{window.clearTimeout(timer);ctrl.signal.removeEventListener('abort',abort)}
+    finally{ctrl.signal.removeEventListener('abort',abort)}
    }
    if(validRun())setStatus(t('Готово')+': '+produced+(failed?' · '+t('Недоступно')+': '+failed:''));
   }catch{if(validRun())setStatus(t('Не удалось получить параметры примера.'))}
-  finally{window.clearInterval(watcher);window.clearTimeout(deadline);if(run.current===ctrl){run.current=null;setBusy(false);if(ctrl.signal.aborted)setStatus(t('Генерация остановлена.'));}}
+  finally{window.clearInterval(watcher);if(run.current===ctrl){run.current=null;setBusy(false);if(ctrl.signal.aborted)setStatus(t('Генерация остановлена.'));}}
  };
  const terrainLabel=(item:Preview)=>item.terrain==='dem'?t('Рельеф из выбранного DEM'):item.terrain==='flat-preview'||item.terrain==='flat'?t('Без измеренного рельефа'):t('Рельеф не подтверждён');
  return <section className="scene-gallery"><button className="secondary wide" type="button" aria-expanded={open} onClick={()=>setOpen(!open)}>{t('Галерея примера 3D')}</button>
  {open&&<div className="scene-gallery-body">
  <small>{t('Синтетические рендеры, не спутниковые снимки.')}</small>
- {missing?<><small role="status">{t('Создайте примеры из текущего сохранённого проекта и вида карты. Это не снимки со спутника.')}</small>
+ <small>{t('Создайте примеры из текущего сохранённого проекта и вида карты. Это не снимки со спутника.')}</small>
  <button className="secondary wide" type="button" disabled={busy||props.context.live||!props.getView||!props.layers.length} onClick={()=>void generate()}>{t(busy?'Генерируем PNG…':'Сгенерировать примеры текущего региона')}</button>
  {busy&&<button type="button" className="secondary wide" onClick={()=>run.current?.abort()}>{t('Отменить')}</button>}
  {props.context.live&&<small>{t('Для генерации галереи переключитесь на 3D PNG.')}</small>}
  {status&&<small role="status">{status}</small>}
  {selected&&<figure><img src={selected.url} alt={selected.title}/><figcaption>{selected.title} · z/x/y {selected.tile} · {terrainLabel(selected)}{selected.effectiveGsd?' · '+t('Фактическое разрешение')+' '+selected.effectiveGsd+' '+t('м/пикс.'):''}{selected.backend!=='unknown'?' · '+selected.backend:''}{selected.imagery?' · '+t('Геопривязанная подложка'):''}</figcaption><a href={selected.url} download={selected.id+'.png'}>{t('Скачать PNG')}</a></figure>}
  <div className="scene-gallery-grid">{previews.map(i=><button type="button" key={i.id} className="secondary" aria-pressed={selected?.id===i.id} onClick={()=>setSelected(i)}><img loading="lazy" decoding="async" src={i.url} alt=""/><span>{i.title}</span></button>)}</div>
- </>:!catalog?<small role="status">{t('Загрузка галереи…')}</small>:<>
+ {!catalog&&!missing?<small role="status">{t('Загрузка галереи…')}</small>:catalog?<>
+ <small>{t('Архивные примеры · могут относиться к другому региону')}</small>
  {active&&<figure><img src={'/scene3d/gallery/'+encodeURIComponent(active.file)} alt={active.title}/><figcaption>{active.title} · {active.width} × {active.height}</figcaption><a href={'/scene3d/gallery/'+encodeURIComponent(active.file)} download={active.file}>{t('Скачать PNG')}</a></figure>}
  <div className="scene-gallery-grid">{catalog.items.filter(i=>i.available!==false).map(i=><button type="button" key={i.file} className="secondary" aria-pressed={active?.file===i.file} onClick={()=>setActive(i)}><img loading="lazy" decoding="async" src={'/scene3d/gallery/'+encodeURIComponent(i.file)} alt=""/><span>{i.title}</span></button>)}</div>
- {typeof catalog.attribution==='string'&&<small>{catalog.attribution}</small>}</>}
+ {typeof catalog.attribution==='string'&&<small>{catalog.attribution}</small>}</>:null}
  </div>}</section>;
 }

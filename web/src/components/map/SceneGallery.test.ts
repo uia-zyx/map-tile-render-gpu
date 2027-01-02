@@ -9,7 +9,8 @@ describe('bounded real regional gallery XYZ view',()=>{
   expect(region?.z).toBe(16);
  });
  it('bounds requested work and rejects invalid views',()=>{
-  expect(previewTile({lon:180,lat:-90,zoom:22})).toEqual({z:18,x:262143,y:262143});
+  expect(previewTile({lon:180,lat:-90,zoom:22})).toEqual({z:22,x:4194303,y:4194303});
+  expect(previewTile({lon:0,lat:0,zoom:20.9})).toEqual({z:20,x:524288,y:524288});
   expect(previewTile({lon:181,lat:0,zoom:16})).toBeNull();
   expect(previewTile({lon:0,lat:NaN,zoom:16})).toBeNull();
   expect(previewTile(undefined)).toBeNull();

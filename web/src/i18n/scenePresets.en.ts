@@ -7,6 +7,8 @@ export default {
  'Создайте примеры из текущего сохранённого проекта и вида карты. Это не снимки со спутника.':'Create examples from the current saved project and map view. These are not satellite photographs.',
  'Сгенерировать примеры текущего региона':'Generate examples for the current region',
  'Генерируем PNG…':'Rendering PNG…',
+ 'Архивные примеры · могут относиться к другому региону':'Archived examples · may depict another region',
+ 'Единая реалистичная сцена: четыре сезона, дневная и ночная монохромная съёмка.':'Unified realistic scene: four seasons, daytime and nighttime monochrome imaging.',
  'Для генерации галереи переключитесь на 3D PNG.':'Switch to 3D PNG to generate gallery previews.',
  'Генерация остановлена.':'Generation stopped.',
  'Не удалось получить параметры примера.':'Could not load example settings.',
