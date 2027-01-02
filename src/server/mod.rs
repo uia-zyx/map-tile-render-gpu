@@ -320,8 +320,44 @@ impl ApiErrorData {
         self
     }
 }
+// Only exact, repository-authored messages enter server logs. Arbitrary
+// HTTP/client/driver/DB text can contain paths, credentials or input data.
+fn safe_api_error_reason(message:&str)->&'static str{
+    match message {
+        "3D triangle budget exceeded; zoom in"=>"3D triangle budget exceeded; zoom in",
+        "3D triangle byte budget exceeded"=>"3D triangle byte budget exceeded",
+        "3D triangle byte allocation failed"=>"3D triangle byte allocation failed",
+        "Tegola project generation unavailable; rebuild or activate its saved revision"=>"Tegola project generation unavailable; rebuild or activate its saved revision",
+        "render failed; check server logs"=>"render failed; check server logs",
+        "Blender XYZ: device_unavailable"=>"Blender XYZ: device_unavailable",
+        "Blender XYZ: denoiser_unavailable"=>"Blender XYZ: denoiser_unavailable",
+        "Blender XYZ: device_memory_exhausted"=>"Blender XYZ: device_memory_exhausted",
+        "Blender XYZ: graphics_context_unavailable"=>"Blender XYZ: graphics_context_unavailable",
+        "Blender XYZ: blender_worker_crash"=>"Blender XYZ: blender_worker_crash",
+        "Blender XYZ: render_timeout"=>"Blender XYZ: render_timeout",
+        "Blender XYZ: blender_worker_failed"=>"Blender XYZ: blender_worker_failed",
+        "Blender XYZ: blender_launch_failed"=>"Blender XYZ: blender_launch_failed",
+        "Blender XYZ: cancelled"=>"Blender XYZ: cancelled",
+        "Blender XYZ: invalid_blender_metadata"=>"Blender XYZ: invalid_blender_metadata",
+        "Blender XYZ: invalid_blender_png"=>"Blender XYZ: invalid_blender_png",
+        _=>"additional response detail redacted; use request ID and error class",
+    }
+}
+#[cfg(test)]
+#[test]
+fn api_error_logs_only_owned_error_messages(){
+    assert_eq!(safe_api_error_reason("3D triangle budget exceeded; zoom in"),"3D triangle budget exceeded; zoom in");
+    for private in ["postgres://user:password@localhost", "3D triangle budget exceeded; zoom in SECRET", "invalid source /private/file.tif", "Blender XYZ: device_unavailable
+encoded=private"]{
+        assert_eq!(safe_api_error_reason(private),"additional response detail redacted; use request ID and error class");
+    }
+}
 impl IntoResponse for ApiErrorData {
     fn into_response(self) -> Response {
+        let (default_code,default_retryable)=status_code(self.0);
+        let (code,stage,layer,retryable)=self.2.as_ref().map_or((default_code,"api_response","none",default_retryable),|d|(d.code,d.stage.unwrap_or("api_response"),d.layer_id.as_deref().map(observability::safe_id).unwrap_or("none"),d.retryable));
+        tracing::warn!(target:observability::TARGET,request_id=observability::request_id(),http_status=self.0.as_u16(),error_class=code,stage,layer,retryable,
+            reason=safe_api_error_reason(&self.1),error_fingerprint=observability::opaque_cache_key(&self.1),"api_error");
         let Some(detail)=self.2.as_ref() else {return (self.0,Json(serde_json::json!({"error":self.1}))).into_response();};
         let body=serde_json::json!({"error":self.1,"code":detail.code,"retryable":detail.retryable,
             "stage":detail.stage,"layer_id":detail.layer_id,"omitted_sources":detail.omitted_sources,

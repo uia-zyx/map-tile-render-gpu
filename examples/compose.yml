@@ -159,8 +159,8 @@ services:
     logging:
       driver: json-file
       options:
-        max-size: "10m"
-        max-file: "5"
+        max-size: "${MAP_LOG_MAX_SIZE:-100m}"
+        max-file: "${MAP_LOG_MAX_FILES:-10}"
     security_opt: [no-new-privileges:true]
   renderer-cpu:
     <<: *renderer-common

@@ -1644,6 +1644,25 @@ fn tegola_example_draft(base:&Shared)->Result<ProjectDraft>{
     let draft=ProjectDraft{direct_sql:false,shared_dem:None,title:"Tegola · Базовая векторная карта / Basic vector map".into(),view:Some(ProjectView{lon:base_view.lon,lat:base_view.lat,zoom:base_view.zoom.clamp(14,17)}),sources,nodes,style_library:vec![],palettes:vec![]};
     draft.validate()?;Ok(draft)
 }
+fn stock_example_same_source_and_style(stock:&ProjectDraft,saved:&ProjectDraft)->bool{
+    // The title and camera view are not cache/source identity. Preserve
+    // both as saved, and compare every other field exactly.
+    serde_json::to_value(stock).ok().zip(serde_json::to_value(saved).ok()).is_some_and(|(mut a,mut b)|{
+        for doc in [&mut a,&mut b]{if let Some(obj)=doc.as_object_mut(){obj.remove("view");obj.remove("title");}}
+        a==b
+    })
+}
+#[cfg(test)]
+#[test]
+fn stock_online_cache_recovery_preserves_camera_title_and_rejects_source_edits(){
+    let mut stock=ProjectDraft{title:"stock".into(),direct_sql:false,shared_dem:None,
+        view:Some(ProjectView{lon:1.,lat:2.,zoom:14}),sources:vec![],nodes:vec![],style_library:vec![],palettes:vec![]};
+    let mut saved=stock.clone();saved.title="renamed".into();saved.view=Some(ProjectView{lon:3.,lat:4.,zoom:17});
+    assert!(stock_example_same_source_and_style(&stock,&saved));
+    saved.direct_sql=true;assert!(!stock_example_same_source_and_style(&stock,&saved));
+    saved.direct_sql=false;stock.sources.push(ProjectSource::Configured{id:"a".into(),layer_id:"a".into()});
+    assert!(!stock_example_same_source_and_style(&stock,&saved));
+}
 fn tegola_example_probe(view:&ProjectView)->Result<Tile>{
     let xy=map_tile_render_gpu::tile::project(&[view.lon,view.lat])?;let origin=map_tile_render_gpu::tile::ORIGIN;
     let z=view.zoom.clamp(14,17);let n=(1u32<<z) as f64;
@@ -1658,20 +1677,23 @@ pub(super) async fn seed_tegola_example(store:ProjectStore,base:Shared)->Option<
         let key=TEGOLA_EXAMPLE_PROJECT;
         let service=Arc::new(Projects{store,base,snapshots:AsyncMutex::new(LruCache::new(NonZeroUsize::new(RESIDENT).unwrap())),cache_budget:CacheBudget::new(tile_cache::ALL_PROJECT_BYTES),default_project:None});
         let (draft,revision)=if let Some((existing,revision))=service.store.read_active_revision(key)?{
-            // Saved user data is never rewritten. Repair only the historic
-            // regional namespace collision for the exact generated basic style.
+            // Saved user data is never rewritten. A generated basic style
+            // can revalidate an absent or obsolete online cache generation.
             let app=service.get(key).await.map_err(|e|example_api_failure("saved_binding",e))?;
             let revision=revision.context("saved example revision required")?;
             if !compatible_tegola_ready(&app){
                 let stock=tegola_example_draft(&service.base).ok();
-                let unchanged=stock.as_ref().is_some_and(|d|serde_json::to_value(d).ok().zip(serde_json::to_value(&existing).ok()).is_some_and(|(a,b)|a==b));
-                if !unchanged||!tegola_compile::manager::example_namespace_collision(&app).unwrap_or(false){
-                    let _=example_stage_failure("saved_binding","not_verified_or_not_maplibre_compatible");return Ok(None);
+                let unchanged=stock.as_ref().is_some_and(|d|stock_example_same_source_and_style(d,&existing));
+                if !unchanged{
+                    let _=example_stage_failure("saved_binding","stock_source_or_style_modified");return Ok(None);
                 }
-                let probe=tegola_example_probe(existing.view.as_ref().context("example viewport")?)?;
+                if !tegola_compile::manager::example_online_recovery(&app).unwrap_or(false){
+                    let _=example_stage_failure("saved_binding","online_generation_recovery_not_authorized");return Ok(None);
+                }
+                let probe=tegola_example_probe(stock.as_ref().and_then(|d|d.view.as_ref()).context("example viewport")?)?;
                 let request=tegola_compile::manager::ActivateRequest{revision:revision.clone(),cache_maxzoom:22,probe:Some([u32::from(probe.z),probe.x,probe.y]),allow_quantized_preview:true,offline_only:false,operator_partial_preview:false,automatic:false};
-                let response=tegola_compile::manager::activate(State(service.clone()),AxPath(key.into()),Json(request)).await.map_err(|e|example_api_failure("regional_namespace_recovery",e))?;
-                if !response.status().is_success(){return Err(example_status_failure("regional_namespace_recovery",response.status()));}
+                let response=tegola_compile::manager::activate(State(service.clone()),AxPath(key.into()),Json(request)).await.map_err(|e|example_api_failure("regional_online_generation_recovery",e))?;
+                if !response.status().is_success(){return Err(example_status_failure("regional_online_generation_recovery",response.status()));}
             }
             (existing,revision)
         }else{

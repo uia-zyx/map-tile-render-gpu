@@ -45,6 +45,11 @@ fn normal(v:[Point3;3])->Option<Point3>{let a=minus(v[1],v[0]);let b=minus(v[2],
 fn linear(v:u8)->f32{let s=v as f32/255.;if s<=0.04045{s/12.92}else{((s+0.055)/1.055).powf(2.4)}}
 fn align(b:&mut Vec<u8>,pad:u8){while b.len()%4!=0{b.push(pad)}}
 fn push32(b:&mut Vec<u8>,n:u32){b.extend_from_slice(&n.to_le_bytes())}
+fn append_buffer(buffer:&mut Vec<u8>,data:&[u8],limit:usize)->Result<()>{
+ if buffer.len().checked_add(data.len()).is_none_or(|n|n>limit){bail!("projected GLB output byte budget exceeded; no geometry trimmed")}
+ if limit!=usize::MAX&&buffer.capacity()-buffer.len()<data.len(){buffer.try_reserve_exact(data.len().max(1024*1024).min(limit-buffer.len())).map_err(|_|anyhow::anyhow!("projected GLB allocation failed"))?;}
+ buffer.extend_from_slice(data);Ok(())
+}
 /// A conservative integral mask for shared normal/opaque roof textures.
 /// With partial alpha, roof colors need the regular per-color baked texture;
 /// never silently paint a NoData cell black. Include a small filter halo.
@@ -135,14 +140,30 @@ pub fn export_with_reference(mesh:&Mesh,bounds:[f64;4],content_uri:&str,referenc
 }
 /// Local projected mesh for a ground-registered Blender tile, with source halo.
 /// Not an ECEF/3D Tiles resource; XYZ camera is fixed at the actual tile centre.
-pub fn export_mercator(mesh:&Mesh,bounds:[f64;4],source_bounds:[f64;4],reference_m:f64)->Result<Export>{
- export_mode(mesh,bounds,"model.glb",reference_m,Some(source_bounds))
+#[derive(Clone,Copy,Debug)]
+pub struct ProjectedCapacity {pub mesh_bytes:usize,pub glb_bytes:usize}
+/// Only one admitted Blender scene may use this measured storage allowance.
+/// Leave headroom for source geometry, transient GLB buffers and Blender
+/// importer/BVH/device allocation. Unknown RAM keeps the old conservative
+/// contract; no unbounded growth or automatic detail loss.
+pub fn projected_capacity()->ProjectedCapacity{
+ let(total,available)=crate::sources::detail_memory();
+ match(total,available){
+  (Some(t),Some(a))=>ProjectedCapacity{mesh_bytes:(t/16).min(a/8).saturating_mul(1024*1024),glb_bytes:(t/16).min(a/12).saturating_mul(1024*1024).min((u32::MAX as usize)&!3)},
+  _=>ProjectedCapacity{mesh_bytes:0,glb_bytes:128*1024*1024}
+ }
 }
-fn export_mode(mesh:&Mesh,bounds:[f64;4],content_uri:&str,reference_m:f64,projected:Option<[f64;4]>)->Result<Export>{
- mesh.validate_standard_triangle_budget()?;
+pub fn export_mercator(mesh:&Mesh,bounds:[f64;4],source_bounds:[f64;4],reference_m:f64,capacity:ProjectedCapacity)->Result<Export>{
+ export_mode(mesh,bounds,"model.glb",reference_m,Some((source_bounds,capacity.glb_bytes)))
+}
+fn export_mode(mesh:&Mesh,bounds:[f64;4],content_uri:&str,reference_m:f64,projected:Option<([f64;4],usize)>)->Result<Export>{
+ if projected.is_none(){mesh.validate_standard_triangle_budget()?;}
+ let max_bytes=projected.map(|(_,n)|n).unwrap_or(usize::MAX);
+ let max_vertices=if projected.is_some(){max_bytes/44}else{MAX_VERTICES};
+ if projected.is_some()&&max_bytes<1024*1024{bail!("projected GLB memory capacity unavailable; retry after freeing memory")}
  if bounds.iter().any(|v|!v.is_finite())||bounds[0]>=bounds[2]||bounds[1]>=bounds[3]||(bounds[2]-bounds[0])>50_000.||(bounds[3]-bounds[1])>50_000.{bail!("invalid or oversized live 3D region")}
  let frame=Frame::new(bounds);
- let clip_bounds=projected.unwrap_or(bounds);
+ let clip_bounds=projected.map(|(b,_)|b).unwrap_or(bounds);
  if clip_bounds.iter().any(|v|!v.is_finite())||clip_bounds[0]>bounds[0]||clip_bounds[1]>bounds[1]||clip_bounds[2]<bounds[2]||clip_bounds[3]<bounds[3]{bail!("invalid 3D source halo")}
  let point=|p:Point3|if projected.is_some(){[p[0]-(bounds[0]+bounds[2])*0.5,p[2],-(p[1]-(bounds[1]+bounds[3])*0.5)]}else{frame.point(p)};
  if !reference_m.is_finite(){bail!("invalid scene reference elevation")}
@@ -201,14 +222,21 @@ fn export_mode(mesh:&Mesh,bounds:[f64;4],content_uri:&str,reference_m:f64,projec
    let mut v=[point(p[0]),point(p[i]),point(p[i+1])];
    if bias!=0.{for q in &mut v{q[1]+=bias;}}
    let Some(n)=normal(v)else{continue};
-   if count+3>MAX_VERTICES{bail!("live 3D vertex budget exceeded; zoom in")};count+=3;
+   if count+3>max_vertices{if projected.is_some(){bail!("projected GLB geometry byte budget exceeded: {} vertices, capacity {} bytes; no geometry trimmed",count+3,max_bytes)}else{bail!("live 3D vertex budget exceeded; zoom in")}};count+=3;
+   if projected.is_some(){
+    // Reserve explicitly before extending, without geometric overgrowth of
+    // each attribute vector. The aggregate 44-byte/vertex envelope includes UV.
+    for (data,extra) in [(&mut pos,36),(&mut norms,36),(&mut colors,36),(&mut uv,24)]{
+     if data.capacity()-data.len()<extra{let chunk=(1024*1024).min(max_bytes-data.len()).max(extra);data.try_reserve_exact(chunk).map_err(|_|anyhow::anyhow!("projected GLB allocation failed"))?;}
+    }
+   }
    for (vertex,xyz) in v.into_iter().enumerate(){if foliage{let q=[p[0],p[i],p[i+1]][vertex];for u in clipped_uv(q,t.vertices,mesh.foliage_uv(index).expect("leaf card group")){uv.extend(u.to_le_bytes());} }else if canopy{let q=[p[0],p[i],p[i+1]][vertex];for u in canopy_uv(clip_bounds,q){uv.extend(u.to_le_bytes());}}else if photo.is_some(){let q=[p[0],p[i],p[i+1]][vertex];for u in clipped_uv(q,t.vertices,mesh.material_surface(index).expect("PBR group").uv){uv.extend(u.to_le_bytes());}}else if image_color.is_some(){let q=[p[0],p[i],p[i+1]][vertex];for u in mesh.imagery().expect("group texture").uv(q[0],q[1]){uv.extend(u.to_le_bytes());}}for j in 0..3{let f=xyz[j] as f32;group_lo[j]=group_lo[j].min(f as f64);group_hi[j]=group_hi[j].max(f as f64);pos.extend(f.to_le_bytes());norms.extend((n[j]as f32).to_le_bytes());colors.extend(if image_color.is_some(){1f32}else{(linear(t.color[j])*(if canopy{CANOPY_TEX_GAIN.powf(2.2) as f32}else{1.+photo.map_or(0.,|(_,l)|0.315*f32::from(l)/4.)})).min(1.)}.to_le_bytes());}}
   }}
   let n=pos.len()/12;if n==0{continue}
   for j in 0..3{lo[j]=lo[j].min(group_lo[j]);hi[j]=hi[j].max(group_hi[j]);}
   let first=accessors.len();
   for (i,data) in [pos,norms,colors].into_iter().enumerate(){
-   let view=views.len();views.push(json!({"buffer":0,"byteOffset":buffer.len(),"byteLength":data.len(),"target":34962}));buffer.extend(data);
+   let view=views.len();views.push(json!({"buffer":0,"byteOffset":buffer.len(),"byteLength":data.len(),"target":34962}));append_buffer(&mut buffer,&data,max_bytes)?;
    let mut accessor=json!({"bufferView":view,"componentType":5126,"count":n,"type":"VEC3"});
    if i==0{accessor["min"]=json!(group_lo);accessor["max"]=json!(group_hi)}accessors.push(accessor);
   }
@@ -216,12 +244,12 @@ fn export_mode(mesh:&Mesh,bounds:[f64;4],content_uri:&str,reference_m:f64,projec
   if let Some(o)=order{material["extras"]=json!({"rustmapDrapeOrder":o,"displayElevationBiasMetres":bias});}
   let mut attrs=json!({"POSITION":first,"NORMAL":first+1,"COLOR_0":first+2});
   if foliage||image_color.is_some()||photo.is_some()||canopy{
-   let uv_view=views.len();views.push(json!({"buffer":0,"byteOffset":buffer.len(),"byteLength":uv.len(),"target":34962}));buffer.extend(uv);
+   let uv_view=views.len();views.push(json!({"buffer":0,"byteOffset":buffer.len(),"byteLength":uv.len(),"target":34962}));append_buffer(&mut buffer,&uv,max_bytes)?;
    let uv_accessor=accessors.len();accessors.push(json!({"bufferView":uv_view,"componentType":5126,"count":n,"type":"VEC2"}));attrs["TEXCOORD_0"]=json!(uv_accessor);
   }
   if foliage{
    let tex=if let Some(v)=leaf_texture_index{v}else{
-    let encoded=super::scene_assets::leaf_texture_png();let view=views.len();views.push(json!({"buffer":0,"byteOffset":buffer.len(),"byteLength":encoded.len()}));buffer.extend(encoded);align(&mut buffer,0);
+    let encoded=super::scene_assets::leaf_texture_png();let view=views.len();views.push(json!({"buffer":0,"byteOffset":buffer.len(),"byteLength":encoded.len()}));append_buffer(&mut buffer,&encoded,max_bytes)?;align(&mut buffer,0);
     let tex=textures.len();images.push(json!({"bufferView":view,"mimeType":"image/png","name":"CC0 photo leaf cutout atlas"}));textures.push(json!({"source":tex,"sampler":0}));leaf_texture_index=Some(tex);tex
    };
    material["pbrMetallicRoughness"]["baseColorTexture"]=json!({"index":tex,"texCoord":0});
@@ -229,7 +257,7 @@ fn export_mode(mesh:&Mesh,bounds:[f64;4],content_uri:&str,reference_m:f64,projec
    material["extras"]=json!({"rustmapLeafCutout":true,"source":"Poly Haven CC0 derivative"});
   }else if canopy{
    let tex=if let Some(&v)=ground_texture_indices.get(&ground){v}else{
-    let encoded=ground_texture(clip_bounds,ground)?;let view=views.len();views.push(json!({"buffer":0,"byteOffset":buffer.len(),"byteLength":encoded.len()}));buffer.extend(encoded);align(&mut buffer,0);
+    let encoded=ground_texture(clip_bounds,ground)?;let view=views.len();views.push(json!({"buffer":0,"byteOffset":buffer.len(),"byteLength":encoded.len()}));append_buffer(&mut buffer,&encoded,max_bytes)?;align(&mut buffer,0);
     let tex=textures.len();let name=if ground==GroundProfile::Forest{"Synthetic continuous forest canopy reflectance".to_owned()}else{format!("Synthetic mapped {} surface reflectance",ground.label())};
     images.push(json!({"bufferView":view,"mimeType":"image/png","name":name}));textures.push(json!({"source":tex,"sampler":0}));ground_texture_indices.insert(ground,tex);tex
    };
@@ -245,7 +273,7 @@ fn export_mode(mesh:&Mesh,bounds:[f64;4],content_uri:&str,reference_m:f64,projec
     let rgb=if size>512{image::imageops::resize(&rgb,512,512,image::imageops::FilterType::Triangle)}else{rgb};
     let mut encoded=Vec::new();use image::ImageEncoder;image::codecs::png::PngEncoder::new(&mut encoded).write_image(rgb.as_raw(),rgb.width(),rgb.height(),image::ExtendedColorType::Rgb8)?;
     image_bytes+=encoded.len();if image_bytes>24*1024*1024{bail!("live imagery byte budget exceeded")}
-    let view=views.len();views.push(json!({"buffer":0,"byteOffset":buffer.len(),"byteLength":encoded.len()}));buffer.extend(encoded);align(&mut buffer,0);
+    let view=views.len();views.push(json!({"buffer":0,"byteOffset":buffer.len(),"byteLength":encoded.len()}));append_buffer(&mut buffer,&encoded,max_bytes)?;align(&mut buffer,0);
     let tex=textures.len();images.push(json!({"bufferView":view,"mimeType":"image/png"}));textures.push(json!({"source":tex,"sampler":0}));image_by_color.insert(color,tex);tex
    };
    material["pbrMetallicRoughness"]["baseColorTexture"]=json!({"index":tex,"texCoord":0});
@@ -264,7 +292,7 @@ fn export_mode(mesh:&Mesh,bounds:[f64;4],content_uri:&str,reference_m:f64,projec
      let (_,maps)=material_maps(kind,level)?.expect("photo profile");
      let mut ids=[0;3];for (i,encoded) in maps.into_iter().enumerate(){
       image_bytes+=encoded.len();if image_bytes>24*1024*1024{bail!("live imagery/PBR texture byte budget exceeded")}
-      let view=views.len();views.push(json!({"buffer":0,"byteOffset":buffer.len(),"byteLength":encoded.len()}));buffer.extend(encoded);align(&mut buffer,0);
+      let view=views.len();views.push(json!({"buffer":0,"byteOffset":buffer.len(),"byteLength":encoded.len()}));append_buffer(&mut buffer,&encoded,max_bytes)?;align(&mut buffer,0);
       let tex=textures.len();images.push(json!({"bufferView":view,"mimeType":"image/png","name":format!("CC0 {name} {}",["diffuse modulation","normal","occlusion-roughness-metallic"][i])}));
       textures.push(json!({"source":tex,"sampler":1}));ids[i]=tex;
      }
@@ -293,7 +321,9 @@ fn export_mode(mesh:&Mesh,bounds:[f64;4],content_uri:&str,reference_m:f64,projec
  if !material_textures.is_empty(){root["extras"]["buildingMaterials"]=json!({"source":"Poly Haven CC0 256px derivatives; illustrative, not surveyed material observations","textureSets":material_textures.len(),"strengthQuantization":0.25,"unsupported":"analytic shaders, height parallax, transparency, rotated stochastic texture blend"});}
  if mesh.imagery_roofs(){root["extras"]["roofImagery"]=json!({"requested":true,"texturedSourceTriangles":roof_imagery_triangles,"materialBudgetOmittedSourceTriangles":roof_budget_omitted});}
  let mut pos=buffer;
- let mut metadata=serde_json::to_vec(&root)?;align(&mut metadata,b' ');align(&mut pos,0);let total=20+metadata.len()+if count==0{0}else{8+pos.len()};let mut glb=Vec::with_capacity(total);glb.extend(b"glTF");push32(&mut glb,2);push32(&mut glb,total as u32);push32(&mut glb,metadata.len()as u32);glb.extend(b"JSON");glb.extend(metadata);if count!=0{push32(&mut glb,pos.len()as u32);glb.extend(b"BIN\0");glb.extend(pos);}
+ let mut metadata=serde_json::to_vec(&root)?;align(&mut metadata,b' ');align(&mut pos,0);let total=20+metadata.len()+if count==0{0}else{8+pos.len()};if total>max_bytes||total>u32::MAX as usize{bail!("projected GLB output byte budget exceeded: {total} bytes, capacity {max_bytes}; no geometry trimmed")}
+ let mut glb=Vec::with_capacity(20+metadata.len()+if count==0{0}else{8});glb.extend(b"glTF");push32(&mut glb,2);push32(&mut glb,total as u32);push32(&mut glb,metadata.len()as u32);glb.extend(b"JSON");glb.extend(metadata);
+ if count!=0{push32(&mut glb,pos.len()as u32);glb.extend(b"BIN\0");if projected.is_some(){let n=pos.len();let prefix=glb.len();pos.try_reserve_exact(prefix).map_err(|_|anyhow::anyhow!("projected GLB allocation failed"))?;pos.resize(total,0);pos.copy_within(0..n,prefix);pos[..prefix].copy_from_slice(&glb);glb=pos;}else{glb.extend(pos);}}
  // glTF Y-up -> 3D Tiles Z-up rotates local South into negative North.
  let center=[(hi[0]+lo[0])*0.5,-(hi[2]+lo[2])*0.5,(hi[1]+lo[1])*0.5];let half=[(hi[0]-lo[0])*0.5,(hi[2]-lo[2])*0.5,(hi[1]-lo[1])*0.5].map(|v|v.max(0.01));
  let tileset=json!({"asset":{"version":"1.1"},"geometricError":0,"root":{"boundingVolume":{"box":[center[0],center[1],center[2],half[0],0,0,0,half[1],0,0,0,half[2]]},"transform":transform,"geometricError":0,"refine":"REPLACE","content":{"uri":content_uri}}});

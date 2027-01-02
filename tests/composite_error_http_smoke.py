@@ -98,3 +98,12 @@ with tempfile.TemporaryDirectory() as work:
     except subprocess.CalledProcessError:pass
     lock.wait(timeout=10)
    proc.terminate();proc.wait(timeout=10)
+ # Default DEBUG JSON includes safe error detail for every API failure, even
+ # an invalid request where the payload contains a private canary string.
+ logs=(root/"server.log").read_text();assert all(v not in logs for v in ("NEVER_SEND_PASSWORD","never_send_database","never_send_user","password=","SELECT ",str(root)))
+ records=[json.loads(line).get("fields",{}) for line in logs.splitlines() if line.startswith("{")]
+ errors=[record for record in records if record.get("message")=="api_error"]
+ assert any(r.get("http_status")==422 and r.get("error_class")=="overlay_budget" and r.get("layer")=="dense" for r in errors),errors
+ assert any(r.get("http_status")==503 and r.get("error_class")=="connection_unavailable" and r.get("layer")=="offline" for r in errors),errors
+ assert all(r.get("request_id",0)>0 and r.get("reason") and "error_fingerprint" in r for r in errors),errors
+ print("API ERROR LOG PASS: all typed failures logged, private payload and DSN excluded",flush=True)

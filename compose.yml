@@ -98,8 +98,8 @@ x-renderer-common: &renderer-common
     MAP_DISK_TILE_CACHE_MAX_MIB: "${MAP_DISK_TILE_CACHE_MAX_MIB:-unlimited}"
     MAP_DISK_TILE_CACHE_RESERVE_MIB: "${MAP_DISK_TILE_CACHE_RESERVE_MIB:-5120}"
     MAP_DISK_TILE_CACHE_TTL_SECS: "${MAP_DISK_TILE_CACHE_TTL_SECS:-30}"
-    MAP_LOG_LEVEL: "${MAP_LOG_LEVEL:-info}"
-    MAP_LOG_FORMAT: "${MAP_LOG_FORMAT:-text}"
+    MAP_LOG_LEVEL: "${MAP_LOG_LEVEL:-debug}"
+    MAP_LOG_FORMAT: "${MAP_LOG_FORMAT:-json}"
     MAP_MANUAL_SQL: "${MAP_MANUAL_SQL:-0}"
     MAP_PROJECT_EDITABLE_SOURCE_ZOOM: "${MAP_PROJECT_EDITABLE_SOURCE_ZOOM:-1}"
     MAP_SOURCE_REVISION: "${MAP_SOURCE_REVISION:-}"
@@ -160,8 +160,8 @@ x-renderer-common: &renderer-common
   logging:
     driver: json-file
     options:
-      max-size: "10m"
-      max-file: "5"
+      max-size: "${MAP_LOG_MAX_SIZE:-100m}"
+      max-file: "${MAP_LOG_MAX_FILES:-10}"
   security_opt:
     - no-new-privileges:true
 

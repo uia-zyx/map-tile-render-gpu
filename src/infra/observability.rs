@@ -1,6 +1,7 @@
 //! Bounded operational telemetry. Never record request URIs, headers, bodies,
 //! driver error text, SQL, file paths or data values. Detailed stages are
-//! opt-in DEBUG. Request IDs are assigned by this process, not clients.
+//! DEBUG by default. Numeric XYZ tile coordinates are recorded only for validated tile routes.
+//! Request IDs are assigned by this process, not clients.
 use std::{
     fmt,
     future::Future,
@@ -99,6 +100,23 @@ fn operation(path: Option<&str>, method: &Method) -> &'static str {
         _ => "other",
     }
 }
+// Recognize only the fixed tile URL grammar; never log raw paths, project IDs,
+// query values or malformed coordinates. Explicit engine names are enums.
+fn tile_request_fields(path:&str,query:Option<&str>)->Option<(u8,u32,u32,&'static str)>{
+    let mut parts=path.trim_start_matches('/').split('/');
+    let mut route=parts.next()?;
+    if route=="api"{if parts.next()? != "projects" {return None};parts.next()?;route=parts.next()?;}
+    if !matches!(route,"tiles3d"|"tiles"|"composite"){return None};
+    let z=parts.next()?.parse::<u8>().ok()?;
+    let x=parts.next()?.parse::<u32>().ok()?;
+    let y=parts.next()?.strip_suffix(".png")?.parse::<u32>().ok()?;
+    if parts.next().is_some()||z>22||x>=1u32<<z||y>=1u32<<z{return None};
+    let engine=match query.unwrap_or("").split('&').find_map(|s|s.strip_prefix("renderer=")){
+        Some("cycles")=>"cycles",Some("eevee")=>"eevee",Some("raster")=>"raster",Some("raytrace")=>"raytrace",
+        Some("cpu")=>"cpu",Some("gpu")=>"gpu",Some("cuda")=>"cuda",Some("auto")|None=>"auto",Some(_)=>"invalid",
+    };
+    Some((z,x,y,engine))
+}
 fn status_class(status: StatusCode, partial: bool) -> &'static str {
     if partial { return "partial"; }
     match status.as_u16() {
@@ -137,6 +155,9 @@ pub async fn request(req: Request, next: Next) -> Response {
     let mut lifetime = RequestLifetime { id, operation, start: Instant::now(), completed: false };
     STARTED.fetch_add(1, Relaxed);
     ACTIVE.fetch_add(1, Relaxed);
+    if let Some((z,x,y,engine))=tile_request_fields(req.uri().path(),req.uri().query()){
+        tracing::debug!(target:TARGET,request_id=id,operation,tile_z=z,tile_x=x,tile_y=y,renderer_requested=engine,"tile_request");
+    }
     let mut res = REQUEST_ID.scope(id, next.run(req)).await;
     let status = res.status();
     let partial = res.headers().get("x-map-partial").and_then(|v|v.to_str().ok())==Some("true");
@@ -153,7 +174,7 @@ pub async fn request(req: Request, next: Next) -> Response {
     if status.is_server_error() { SERVER_ERRORS.fetch_add(1, Relaxed); }
     if partial { PARTIAL.fetch_add(1, Relaxed); }
     lifetime.completed = true;
-    if status.is_server_error() || partial {
+    if status.is_client_error() || status.is_server_error() || partial {
         tracing::warn!(target: TARGET, request_id=id, operation, method, status=status.as_u16(),
             duration_ms=milliseconds(elapsed), outcome, cache, "request_complete");
     } else {
@@ -229,7 +250,7 @@ where S: Subscriber + for<'a> LookupSpan<'a>, N: for<'a> FormatFields<'a> + 'sta
     }
 }
 pub fn init() -> anyhow::Result<()> {
-    let level=std::env::var("MAP_LOG_LEVEL").unwrap_or_else(|_|"info".into());
+    let level=std::env::var("MAP_LOG_LEVEL").unwrap_or_else(|_|"debug".into());
     anyhow::ensure!(matches!(level.as_str(),"off"|"error"|"warn"|"info"|"debug"|"trace"),
         "MAP_LOG_LEVEL must be off, error, warn, info, debug or trace");
     // Restrict detailed third-party logging by default, since driver/AI
@@ -245,7 +266,7 @@ pub fn init() -> anyhow::Result<()> {
         // dependency filter; use the bounded application log level instead.
         EnvFilter::try_new(format!("off,map_tile_render_gpu={level},map_observability={level}"))?
     } else {filter};
-    match std::env::var("MAP_LOG_FORMAT").unwrap_or_else(|_|"text".into()).as_str(){
+    match std::env::var("MAP_LOG_FORMAT").unwrap_or_else(|_|"json".into()).as_str(){
         "text"=>tracing_subscriber::fmt().with_env_filter(filter).with_writer(std::io::stderr).with_ansi(false).try_init().map_err(|_|anyhow::anyhow!("initialize logging"))?,
         "json"=>tracing_subscriber::fmt().with_env_filter(filter).with_writer(std::io::stderr).event_format(JsonEvent).try_init().map_err(|_|anyhow::anyhow!("initialize logging"))?,
         _=>anyhow::bail!("MAP_LOG_FORMAT must be text or json"),
@@ -263,6 +284,14 @@ mod tests {
         assert_eq!(safe_id("password=secret"),"<redacted>");
         assert_eq!(status_class(StatusCode::GATEWAY_TIMEOUT,false),"timeout");
         assert_eq!(status_class(StatusCode::OK,true),"partial");
+    }
+    #[test] fn numeric_xyz_log_fields_never_expose_query_values_or_project_paths(){
+        assert_eq!(tile_request_fields("/api/projects/secret-name/tiles3d/13/5136/3002.png",Some("renderer=cycles&private=SECRET")),Some((13,5136,3002,"cycles")));
+        assert_eq!(tile_request_fields("/tiles3d/13/5136/3002.png",Some("renderer=SECRET")),Some((13,5136,3002,"invalid")));
+        assert!(tile_request_fields("/tiles3d/13/5136/SECRET.png",None).is_none());
+        assert!(tile_request_fields("/tiles3d/23/1/1.png",None).is_none());
+        assert!(tile_request_fields("/tiles3d/1/3/1.png",None).is_none());
+        assert!(tile_request_fields("/api/projects/SECRET/other/13/5136/3002.png",None).is_none());
     }
     #[test] fn typed_raster_error_classes_do_not_log_paths(){
         use crate::source_failure::{SourceFailure,SourceFailureKind::*};

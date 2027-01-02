@@ -424,7 +424,18 @@ jobs:
           pointer > "$dir/repaired-tegola-pointer.json"
           python3 -c 'import json,sys; a,b=(json.load(open(x)) for x in sys.argv[1:]); assert all(a[k]==b[k] for k in ("project","data_revision","style_revision","map","offline_only"))' "$dir/first-tegola-pointer.json" "$dir/repaired-tegola-pointer.json"
           docker compose exec -T renderer cat "$first_export/.regions/$second/example-tegola-base/active.json" | cmp - "$dir/second-tegola-pointer.json"
-          echo 'COMPOSE PBF SELECT PASS: same database, two verified generations, independent saved projects and legacy pointer recovery' 
+          # Simulate cache cleanup of the active pointer while the imported
+          # source and stock project revision still exist. The next normal
+          # startup must recover online cache, retaining saved project bytes.
+          docker compose exec -T renderer sh -ec 'p="$1/example-tegola-base/active.json"; mv "$p" "$p.ci-disposable"' sh "$first_export"
+          docker compose restart renderer
+          renderer_ready
+          test "$(generation)" = "$direct"
+          /usr/bin/python3 tests/tegola_fresh_example.py http://localhost:18084
+          pointer > "$dir/rebuilt-tegola-pointer.json"
+          python3 -c 'import json,sys; a,b=(json.load(open(x)) for x in sys.argv[1:]); assert all(a[k]==b[k] for k in ("project","data_revision","style_revision","map","offline_only"))' "$dir/first-tegola-pointer.json" "$dir/rebuilt-tegola-pointer.json"
+          docker compose exec -T renderer cat "$first_export/.regions/$second/example-tegola-base/active.json" | cmp - "$dir/second-tegola-pointer.json"
+          echo 'COMPOSE PBF SELECT PASS: same database, independent saved projects, legacy and missing pointer recovery'
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:

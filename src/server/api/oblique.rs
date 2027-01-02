@@ -90,6 +90,8 @@ fn work_limit(e:impl ToString)->ApiError{ApiError(StatusCode::UNPROCESSABLE_ENTI
 fn native_work_class(message:&str)->Option<(&'static str,&'static str,StatusCode,bool)>{
  if message.contains("3D triangle byte allocation failed"){Some(("mesh_memory_unavailable","mesh_build",StatusCode::SERVICE_UNAVAILABLE,true))}
  else if message.contains("3D triangle budget exceeded")||message.contains("3D triangle byte budget exceeded"){Some(("mesh_resource_budget","mesh_build",StatusCode::UNPROCESSABLE_ENTITY,false))}
+ else if message.contains("projected GLB allocation failed")||message.contains("projected GLB memory capacity unavailable"){Some(("mesh_memory_unavailable","glb_export",StatusCode::SERVICE_UNAVAILABLE,true))}
+ else if message.contains("projected GLB")&&message.contains("byte budget exceeded"){Some(("mesh_resource_budget","glb_export",StatusCode::UNPROCESSABLE_ENTITY,false))}
  else if message.contains("DEM overlay clipping budget exceeded"){Some(("dem_clip_work_budget","mesh_build",StatusCode::UNPROCESSABLE_ENTITY,false))}
  else if message.contains("3D AA raster work budget exceeded")||message.contains("3D raster work budget exceeded"){Some(("raster_work_budget","cpu_raster",StatusCode::UNPROCESSABLE_ENTITY,false))}
  else if message.contains("geometry lighting raster work budget exceeded")||message.contains("3D shadow map budget exceeded"){Some(("lighting_work_budget","geometry_lighting",StatusCode::UNPROCESSABLE_ENTITY,false))}
@@ -525,7 +527,11 @@ async fn live_impl(app:Shared,z:u8,x:u32,y:u32,file:String,p:Params,projected:Op
   let b=view.bounds();let max_h=r::mercator_height(r::MAX_HEIGHT_M,b[1].abs().max(b[3].abs())+10_000.);
   (if let Some(profile)=profile{(profile.max_relative_projected_m+profile.max_structure_projected_m)*(f64::from(camera.tilt).to_radians().tan()+light.shadow_slope().max(1.54)*2.)/r::metres_per_pixel(z)+128.}else{camera.query_pad_px_with_light(z,max_h,light)+128.})+f64::from(halo)
  }else{32.};
- if !pad.is_finite()||pad>50_000.{return Err(work_limit("3D source halo exceeds supported capacity"));}
+ // Projected Blender footprints are geographic: a fixed number of pixels
+ // becomes a tiny physical distance at z21–22. Admit the full conservative
+ // footprint and let measured source/mesh/output capacities govern work.
+ // Legacy Live3D retains its existing bound. Reject nonphysical extents.
+ if !pad.is_finite()||pad<0.||(projected.is_none()&&pad>50_000.)||(projected.is_some()&&pad*r::metres_per_pixel(z)>2.*r::WORLD){return Err(work_limit("3D source halo exceeds supported physical extent"));}
  // The same DEM coverage rule as PNG: no measured facets never means
  // inventing relief or suppressing otherwise valid source vectors.
  if !imagery.empty()&&dem.is_none(){return Err(work_limit("3D georeferenced imagery requires a measured DEM"));}
@@ -548,22 +554,38 @@ async fn live_impl(app:Shared,z:u8,x:u32,y:u32,file:String,p:Params,projected:Op
  if let Some(i)=&p.imagery{uri.push_str(&format!("&imagery={}&imagery_opacity={}&imagery_blend={}",percent_encode_layers(i),p.imagery_opacity,percent_encode_layers(&p.imagery_blend)));if roof_imagery{uri.push_str("&imagery_roofs=true");}}
  checkpoint()?;
  let worker_cancel=admission::client_cancellation();
+ let capacity=projected.map(|_|map_tile_render_gpu::engine::live_scene::projected_capacity());
+ let request_id=observability::request_id();
+ let layer_names=ids.iter().map(|&i|app.layers[i].cfg.id.clone()).collect::<Vec<_>>();
  let worker=tokio::task::spawn_blocking(move||->anyhow::Result<_>{
   let _permit=permit;
   native_checkpoint(worker_cancel.as_deref())?;
-  let mut mesh=r::Mesh::default();if let Some(im)=image_grid{mesh.set_imagery(im);mesh.set_imagery_roofs(roof_imagery);}
+  let mut mesh=capacity.map_or_else(r::Mesh::default,|c|r::Mesh::for_full_source_raster(c.mesh_bytes));
+  if let Some(c)=capacity{tracing::debug!(target:"map_tile_render_gpu::blender",request_id,zoom=z,pad,mesh_triangle_limit=mesh.triangle_limit(),mesh_budget_bytes=c.mesh_bytes,glb_budget_bytes=c.glb_bytes,"Blender source preparation capacity");}
+  if let Some(im)=image_grid{mesh.set_imagery(im);mesh.set_imagery_roofs(roof_imagery);}
   let mut stats=SceneStats::default();if let Some(d)=&terrain_grid{d.append(&mut mesh,[166,170,144])?;}
   let protected= scenes.iter().filter_map(|(_,style,_,order)|style.scene3d.as_ref().and_then(|o|o.material).filter(|m|matches!(m.kind,MaterialKind::Water|MaterialKind::Asphalt|MaterialKind::Unlit)).map(|_|*order)).collect::<std::collections::BTreeSet<_>>();
   for(scene,style,hint,order)in scenes{
    native_checkpoint(worker_cancel.as_deref())?;
-   scene.append_oblique_mesh_with_terrain(view,pad,&style,hint,fallback as f64,order,&mut mesh,&mut stats,terrain_grid.as_ref())?;
+   if let Err(e)=scene.append_oblique_mesh_with_terrain(view,pad,&style,hint,fallback as f64,order,&mut mesh,&mut stats,terrain_grid.as_ref()){
+    let layer=layer_names.get(order.saturating_sub(1) as usize).map(String::as_str).unwrap_or("unknown");
+    tracing::warn!(target:"map_tile_render_gpu::blender",request_id,stage="mesh_build",layer,triangles=mesh.triangles().len(),triangle_limit=mesh.triangle_limit(),error=%e,"3D source mesh failed");
+    return Err(anyhow::anyhow!("{e} (layer {layer})"))
+   }
   }
   native_checkpoint(worker_cancel.as_deref())?;
   if let Some((_,_,_,season))=projected{if season!=0{mesh.apply_mapped_season(season,|o|protected.contains(&o));}if geometry_relief!=0{oblique_displacement::apply(&mut mesh,z,geometry_relief)?;}}
-  if projected.is_some(){map_tile_render_gpu::engine::live_scene::export_mercator(&mesh,view.bounds(),view.padded_bounds(pad),reference)}else{map_tile_render_gpu::engine::live_scene::export_with_reference(&mesh,view.bounds(),&uri,reference)}
+  if let Some(c)=capacity{
+   let result=map_tile_render_gpu::engine::live_scene::export_mercator(&mesh,view.bounds(),view.padded_bounds(pad),reference,c);
+   match &result{
+    Ok(out)=>tracing::debug!(target:"map_tile_render_gpu::blender",request_id,stage="glb_export",mesh_triangles=mesh.triangles().len(),exported_faces=out.triangles,glb_bytes=out.glb.len(),buildings=stats.buildings,trees=stats.trees,mesh_reserved_bytes=mesh.reserved_triangle_bytes(),glb_budget_bytes=c.glb_bytes,"Blender source mesh exported"),
+    Err(e)=>tracing::warn!(target:"map_tile_render_gpu::blender",request_id,stage="glb_export",mesh_triangles=mesh.triangles().len(),glb_budget_bytes=c.glb_bytes,error=%e,"Blender source export failed")
+   }
+   result
+  }else{map_tile_render_gpu::engine::live_scene::export_with_reference(&mesh,view.bounds(),&uri,reference)}
  }).await;
  checkpoint()?;
- let mut result=worker.map_err(|_|work_limit("live 3D worker failed"))?.map_err(|e|work_limit(e.to_string()))?;
+ let mut result=worker.map_err(|_|work_limit("live 3D worker failed"))?.map_err(native_worker_error)?;
  if (!imagery.empty()&&imagery.versioned()&&!imagery.current())||dem.as_ref().is_some_and(|d|!d.unchanged()){return Err(ApiError(StatusCode::CONFLICT,"3D DEM revised; reload tileset".into()))}
  if sql_halo_fallbacks>0{tegola_live::active(&app)?.verify_stamp(&app).map_err(fail)?;}
  // No GLB cache is written until a revision-aware cache is introduced; bind
@@ -576,9 +598,11 @@ async fn live_impl(app:Shared,z:u8,x:u32,y:u32,file:String,p:Params,projected:Op
  let grounding=if flat_preview{"no-measured-facets"}else{dem.as_ref().map(terrain::ObliqueDem::grounding_mode).unwrap_or("flat")};
  result.tileset["asset"]["extras"]["rustmap_terrain"]=serde_json::json!({"surface_kind":surface,"grounding_mode":grounding});
  result.tileset["asset"]["extras"]["rustmap_source"]=serde_json::json!({"requested_xyz_zoom":z,"tegola_maxzoom":source_maxzoom,"flat_clipped_layers":flat_clipped,"managed_sql_halo_layers":sql_halo_fallbacks});
+ let glb_size=result.glb.len();
  let (mime,bytes)=if file=="model.glb"{("model/gltf-binary",result.glb)}else{("application/json",serde_json::to_vec(&result.tileset).map_err(|e|fail(e.into()))?)};
  let mut response=([(header::CONTENT_TYPE,mime),(header::CACHE_CONTROL,"no-store")],bytes).into_response();
  response.headers_mut().insert("x-map-3d-source-faces",result.triangles.to_string().parse().unwrap());
+ if projected.is_some(){response.headers_mut().insert("x-map-3d-projected-glb-bytes",glb_size.to_string().parse().unwrap());}
  if !imagery.empty(){response.headers_mut().insert("x-map-imagery","georeferenced-raster-drape".parse().unwrap());}
  response.headers_mut().insert("x-map-3d-terrain-surface",surface.parse().unwrap());
  response.headers_mut().insert("x-map-3d-terrain-grounding",grounding.parse().unwrap());

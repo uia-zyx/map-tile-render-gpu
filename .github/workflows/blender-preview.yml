@@ -13,6 +13,7 @@ on:
       - 'src/server/project_services/live_projects.rs'
       - 'src/server/security/request_guard.rs'
       - 'tests/blender_preview_http_smoke.py'
+      - 'tests/blender_dense_xyz_http_smoke.py'
       - 'tests/test_blender_device_entrypoint.py'
       - 'src/server/api/oblique.rs'
       - '.github/workflows/blender-preview.yml'
@@ -59,3 +60,7 @@ jobs:
           for i in {1..60}; do curl -fsS "http://$address/healthz" >/dev/null && break; sleep 1; done
           docker exec "$container" /opt/blender/blender --version
           python3 tests/blender_preview_http_smoke.py "http://$address"
+          # Reproduce the actual former fixed geometry-cap failure using a
+          # generated local dense scene, the packaged Blender and GDAL.
+          docker cp tests/blender_dense_xyz_http_smoke.py "$container:/tmp/blender_dense_xyz_http_smoke.py"
+          docker exec "$container" python3 /tmp/blender_dense_xyz_http_smoke.py /usr/local/bin/map-tile-render-gpu /tmp/blender-dense-proof /opt/blender/blender

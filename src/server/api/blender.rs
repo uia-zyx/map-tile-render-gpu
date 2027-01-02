@@ -1,11 +1,11 @@
 //! Opt-in local operator Blender preview job. Native authorized GLB first;
 //! fixed embedded Blender script, no request-controlled executable/URL/path.
-use super::{admission, bad, oblique, request_guard, ApiError, ApiResult, Shared};
+use super::{admission, bad, oblique, observability, request_guard, ApiError, ApiResult, Shared};
 use axum::{body::to_bytes, extract::{Path as AxPath, Query, State}, http::{header, HeaderMap, StatusCode}, response::{IntoResponse, Response}, Json};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest,Sha256};
-use std::{net::{Ipv4Addr,SocketAddr},path::PathBuf,process::Stdio,sync::{Arc,Mutex,atomic::{AtomicBool,Ordering}},time::Duration};
+use std::{net::{Ipv4Addr,SocketAddr},path::PathBuf,process::Stdio,sync::{Arc,Mutex,atomic::{AtomicBool,Ordering}},time::{Duration,Instant}};
 use tokio::{io::{AsyncRead,AsyncReadExt},process::Command,sync::Notify};
 use map_tile_render_gpu::engine::{oblique_raster::TileRect,oblique_sensor::{self,Sensor},oblique_weather::{self,WeatherOptions,CloudType},oblique_lighting::LightingOptions};
 
@@ -133,7 +133,20 @@ pub(super) async fn start(scope:&str,headers:&HeaderMap,peer:SocketAddr,app:Shar
 }
 
 async fn drain(mut input:impl AsyncRead+Unpin)->Vec<u8>{let mut tail=Vec::new();let mut buf=[0u8;4096];while let Ok(n)=input.read(&mut buf).await{if n==0{break}let extra=tail.len().saturating_add(n).saturating_sub(LOG_TAIL);if extra>0{tail.drain(..extra.min(tail.len()));}tail.extend_from_slice(&buf[..n]);}tail}
-fn worker_failure(log:&str)->&'static str{if log.contains("Failed to denoise")||log.contains("OpenImageDenoise support"){"denoiser_unavailable"}else if log.contains("no matching device")||log.contains("unsupported device backend"){"device_unavailable"}else{"blender_worker_failed"}}
+fn worker_failure(log:&str)->&'static str{
+ let lower=log.to_ascii_lowercase();
+ if lower.contains("failed to denoise")||lower.contains("openimagedenoise support"){"denoiser_unavailable"}
+ else if lower.contains("out of memory")||lower.contains("cuda_error_out_of_memory")||lower.contains("gl_out_of_memory"){"device_memory_exhausted"}
+ else if lower.contains("no matching device")||lower.contains("unsupported device backend")||lower.contains("no compatible gpus"){"device_unavailable"}
+ else if lower.contains("egl_bad")||lower.contains("failed to create opengl context")||lower.contains("could not create gl context")||lower.contains("failed to initialize egl")||lower.contains("unable to open a display"){"graphics_context_unavailable"}
+ else if lower.contains("segmentation fault")||lower.contains("segfault"){"blender_worker_crash"}
+ else{"blender_worker_failed"}
+}
+#[cfg(test)]
+#[test]
+fn blender_worker_error_classifies_safe_signatures(){
+ for (text,code) in [("CUDA_ERROR_OUT_OF_MEMORY: private filename","device_memory_exhausted"),("EGL_BAD_ALLOC: private path","graphics_context_unavailable"),("No matching device (driver details)","device_unavailable"),("Failed to denoise","denoiser_unavailable"),("Segmentation fault","blender_worker_crash"),("unknown password=SECRET","blender_worker_failed")]{assert_eq!(worker_failure(text),code);}
+}
 async fn run_blender(job:&Job,cfg:&Config,xyz:Option<&XyzSettings>)->Result<Value,&'static str>{
  if job.cancelled(){return Err("cancelled")}
  let dir=job.dir.path();let source=dir.join("scene.glb");let script=dir.join("render.py");let output=dir.join("preview.png");let req=&job.req;
@@ -155,7 +168,9 @@ async fn run_blender(job:&Job,cfg:&Config,xyz:Option<&XyzSettings>)->Result<Valu
    .arg("--xyz-sun-angle").arg((0.005+f32::from(xyz.lighting.softness)*0.02).to_string());
   if xyz.empty{cmd.arg("--xyz-empty");}
  }
- let mut child=cmd.spawn().map_err(|_|"blender_launch_failed")?;
+ let request_id=observability::request_id();let started=Instant::now();
+ tracing::debug!(target:observability::TARGET,request_id,stage="blender_worker",engine=req.engine.name(),device=req.device.name(),tile_z=req.z,tile_x=req.x,tile_y=req.y,samples=req.samples,size=req.size,mode=if xyz.is_some(){"xyz"}else{"preview"},"blender_worker_start");
+ let mut child=cmd.spawn().map_err(|e|{tracing::warn!(target:observability::TARGET,request_id,stage="blender_launch",engine=req.engine.name(),device=req.device.name(),error_class="blender_launch_failed",io_kind=?e.kind(),"blender_worker_failure");"blender_launch_failed"})?;
  let stdout=tokio::spawn(drain(child.stdout.take().ok_or("blender_output_pipe_failed")?));let stderr=tokio::spawn(drain(child.stderr.take().ok_or("blender_output_pipe_failed")?));
  let client_wait=async{if xyz.is_some(){let _=admission::client_wait(std::future::pending::<()>()).await;}else{std::future::pending::<()>().await}};
  let outcome=tokio::select!{biased;_=client_wait=>Err("cancelled"),_=job.wait_cancelled()=>Err("cancelled"),_=tokio::time::sleep(cfg.timeout)=>Err("render_timeout"),status=child.wait()=>status.map_err(|_|"blender_wait_failed")};
@@ -163,12 +178,21 @@ async fn run_blender(job:&Job,cfg:&Config,xyz:Option<&XyzSettings>)->Result<Valu
  // The fixed script never spawns external commands. Avoid retaining pipe
  // readers indefinitely if a driver itself keeps a descriptor open.
  async fn joined(mut task:tokio::task::JoinHandle<Vec<u8>>)->Vec<u8>{match tokio::time::timeout(Duration::from_secs(2),&mut task).await{Ok(Ok(v))=>v,_=>{task.abort();Vec::new()}}}
- let out=joined(stdout).await;let err=joined(stderr).await;let status=outcome?;
- if !status.success(){let log=format!("{}\n{}",String::from_utf8_lossy(&out),String::from_utf8_lossy(&err));return Err(worker_failure(&log))}
+ let out=joined(stdout).await;let err=joined(stderr).await;
+ // Never print the raw Blender/Python/driver output: it may contain local
+ // paths and model/source names. Log the verified signature, exit status,
+ // signal, bounds, and the request/tile instead.
+ let status=outcome.map_err(|reason|{tracing::warn!(target:observability::TARGET,request_id,stage="blender_worker",engine=req.engine.name(),device=req.device.name(),tile_z=req.z,tile_x=req.x,tile_y=req.y,error_class=reason,elapsed_ms=started.elapsed().as_secs_f64()*1000.,stdout_tail_bytes=out.len(),stderr_tail_bytes=err.len(),"blender_worker_failure");reason})?;
+ if !status.success(){let log=format!("{}\n{}",String::from_utf8_lossy(&out),String::from_utf8_lossy(&err));let reason=worker_failure(&log);
+  #[cfg(unix)] let signal={use std::os::unix::process::ExitStatusExt;status.signal().unwrap_or(0)};
+  #[cfg(not(unix))] let signal=0;
+  tracing::warn!(target:observability::TARGET,request_id,stage="blender_worker",engine=req.engine.name(),device=req.device.name(),tile_z=req.z,tile_x=req.x,tile_y=req.y,error_class=reason,exit_code=status.code().unwrap_or(-1),signal,elapsed_ms=started.elapsed().as_secs_f64()*1000.,stdout_tail_bytes=out.len(),stderr_tail_bytes=err.len(),"blender_worker_failure");return Err(reason)
+ }
  let meta_path=dir.join("preview.png.json");if tokio::fs::metadata(&meta_path).await.map_err(|_|"missing_blender_metadata")?.len()>MAX_META{return Err("invalid_blender_metadata")}
  let meta:Value=serde_json::from_slice(&tokio::fs::read(meta_path).await.map_err(|_|"missing_blender_metadata")?).map_err(|_|"invalid_blender_metadata")?;
  if meta.get("engine").and_then(Value::as_str)!=Some(req.engine.name())||meta.get("size").and_then(Value::as_u64)!=Some(req.size as u64)||meta.get("samples").and_then(Value::as_u64)!=Some(req.samples as u64)||meta.get("source_faces").and_then(Value::as_u64).is_none(){return Err("invalid_blender_metadata")}
- check_png(&output,req.size).await?;Ok(meta)
+ check_png(&output,req.size).await?;
+ tracing::debug!(target:observability::TARGET,request_id,stage="blender_worker",engine=req.engine.name(),device=req.device.name(),tile_z=req.z,tile_x=req.x,tile_y=req.y,samples=req.samples,source_faces=meta["source_faces"].as_u64().unwrap_or(0),elapsed_ms=started.elapsed().as_secs_f64()*1000.,"blender_worker_complete");Ok(meta)
 }
 async fn check_png(path:&std::path::Path,size:u16)->Result<(),&'static str>{
  let mut f=tokio::fs::File::open(path).await.map_err(|_|"missing_blender_png")?;let len=f.metadata().await.map_err(|_|"invalid_blender_png")?.len();if !(24..=MAX_PNG).contains(&len){return Err("invalid_blender_png")}
@@ -204,7 +228,12 @@ pub(super) async fn xyz_render(app:&Shared,t:map_tile_render_gpu::tile::Tile,ids
  let faces=response.headers().get("x-map-3d-source-faces").cloned();
  let imagery=response.headers().get("x-map-imagery").cloned();
  let empty=faces.as_ref().and_then(|v|v.to_str().ok())==Some("0");
- let bytes=to_bytes(response.into_body(),MAX_GLB).await.map_err(|_|ApiError(StatusCode::PAYLOAD_TOO_LARGE,"Blender source exceeds transfer capacity; no geometry trimmed".into()))?;
+ // Only the internal projected native exporter can produce this Response.
+ // It has already admitted and serialized exact GLB bytes under its RAM
+ // budget, so a second stale fixed 128MiB cap must not reject valid geometry.
+ let expected=response.headers().get("x-map-3d-projected-glb-bytes").and_then(|v|v.to_str().ok()).and_then(|v|v.parse::<usize>().ok()).filter(|n|(20..=u32::MAX as usize).contains(n)).ok_or_else(||ApiError(StatusCode::INTERNAL_SERVER_ERROR,"missing projected GLB size".into()))?;
+ let bytes=to_bytes(response.into_body(),expected).await.map_err(|_|ApiError(StatusCode::PAYLOAD_TOO_LARGE,"Blender projected GLB exceeds admitted byte length; no geometry trimmed".into()))?;
+ if bytes.len()!=expected{return Err(ApiError(StatusCode::INTERNAL_SERVER_ERROR,"projected GLB length mismatch".into()))}
  if bytes.len()<20||&bytes[..4]!=b"glTF"||u32::from_le_bytes(bytes[8..12].try_into().unwrap())as usize!=bytes.len(){return Err(ApiError(StatusCode::INTERNAL_SERVER_ERROR,"invalid projected native GLB".into()))}
  let b=t.bounds();
  let s=XyzSettings{cfg:s.cfg.clone(),engine:s.engine,device:s.device,samples:s.samples,denoise:s.denoise,camera:s.camera,light:s.light,span:(b[2]-b[0])*s.rect.size() as f64/256.,rect:s.rect,sensor:s.sensor,weather:s.weather,cloud:s.cloud,lighting:s.lighting,empty};
