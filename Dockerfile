@@ -26,6 +26,7 @@ RUN cargo fetch --locked
 COPY src src
 COPY examples/presets examples/presets
 COPY examples/scene3d/scene_presets.json examples/scene3d/scene_styles.json examples/scene3d/style.json examples/scene3d/
+COPY examples/scene3d/blender/render_glb.py examples/scene3d/blender/render_glb.py
 COPY examples/tests/geometry_preparation_profile.rs examples/tests/geometry_preparation_profile.rs
 # Only these checked-in HTML files are embedded by Rust. Vite compiles the
 # independent Studio source above; UI-only edits no longer rebuild native Rust.
@@ -52,6 +53,19 @@ RUN --mount=type=cache,id=rustmap-duckdb-download-v1,target=/var/cache/rustmap-d
       *) echo "MAP_DUCKDB_SUPPORT must be 0 or 1" >&2; exit 1 ;; \
     esac && rm /tmp/install-duckdb-spatial.sh
 ENV MAP_DUCKDB_PYTHON=/opt/rustmap/duckdb/bin/python MAP_DUCKDB_SPATIAL_EXTENSION=/opt/rustmap/duckdb/spatial.duckdb_extension
+# Explicit operator opt-in; regular renderer image is unchanged.
+# Pin the official binary archive and verify SHA-256 before extraction.
+ARG MAP_BLENDER_SUPPORT=0
+RUN case "$MAP_BLENDER_SUPPORT" in \
+  0) ;; \
+  1) test "$(dpkg --print-architecture)" = amd64 \
+     && apt-get update && apt-get install -y --no-install-recommends xz-utils libx11-6 libx11-xcb1 libxi6 libxrender1 libxfixes3 libxkbcommon0 libxkbcommon-x11-0 libsm6 libice6 libxxf86vm1 libxrandr2 libxcursor1 libxinerama1 libgomp1 libglib2.0-0 libfontconfig1 libdbus-1-3 libasound2 \
+     && curl --fail --location --retry 3 --proto '=https' -o /tmp/blender.tar.xz 'https://download.blender.org/release/Blender4.3/blender-4.3.2-linux-x64.tar.xz' \
+     && echo '4da1c956673c0485e63054e563ee69198cc8f80d8157dd7592dffc8a6a5592e6  /tmp/blender.tar.xz' | sha256sum -c - \
+     && mkdir -p /opt/blender && tar -xJf /tmp/blender.tar.xz -C /opt/blender --strip-components=1 \
+     && /opt/blender/blender --version && rm /tmp/blender.tar.xz && rm -rf /var/lib/apt/lists/* ;; \
+  *) echo "MAP_BLENDER_SUPPORT must be 0 or 1" >&2; exit 1 ;; \
+  esac
 RUN install -d -o renderer -g renderer /app/projects
 ENV MAP_TEGOLA_IPC_BINARY=/usr/local/bin/rms-tegola-ipc
 ENV MAP_BIND=0.0.0.0:8080 MAP_CONFIG=/app/config.json MAP_RENDERER=auto MAP_WEB_DIST=/app/web/dist

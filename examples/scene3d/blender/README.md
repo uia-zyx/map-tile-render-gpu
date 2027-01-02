@@ -43,6 +43,27 @@ A successful job publishes its directory atomically only after the requested eng
 
 `--max-glb-mib` controls transfer capacity (default 512 MiB), `--fetch-timeout` controls GLB transfer, and `--render-timeout` controls each engine subprocess (default 3600 seconds). Exceeding capacity or timing out fails the job without publishing a successful cache entry; geometry is never silently trimmed. Disk and memory usage still depend on the scene. The job runner deliberately does not implement a public endpoint, permission delegation, GPU job queue, or automatic eviction. Existing offline `render.py` remains available for a specific local GLB.
 
+## Blender inside RustMap Studio (opt-in)
+
+The existing **3D Tiles → camera/render editor → Blender** section provides a single-centre-tile Blender preview in the existing map pane, without opening another page. It uses the saved project's native Live3D geometry (selected visible layer IDs, automatic saved/registered DEM and fallback height), not the separate panel, a loopback download, or a Docker socket. Normal 3D PNG and Live 3D remain unchanged. The preview camera is an illustrative orthographic Blender camera; it is not a georeferenced XYZ PNG layer and does not apply the current PNG imagery/weather/sensor effects. Missing geometry is not reconstructed by Blender.
+
+Install Blender 4.3+ in the same execution environment as the RustMap server. Set an unguessable operator token (generate e.g. `python -c "import secrets; print(secrets.token_urlsafe(32))"`). In the server process environment set:
+
+```sh
+export MAP_BLENDER_ENABLE=1
+export MAP_BLENDER_EXECUTABLE=/usr/bin/blender
+export MAP_BLENDER_TOKEN='YOUR_RANDOM_OPERATOR_TOKEN'
+export MAP_BLENDER_MAX_SIZE=2048
+export MAP_BLENDER_TIMEOUT_SECS=3600
+# Start RustMap normally with your existing configuration.
+```
+
+For a native Windows server use its absolute Blender executable path, e.g. `C:\Program Files\Blender Foundation\Blender 4.3\blender.exe`. For Docker, the existing Compose supports an optional pinned official Blender 4.3.2 Linux amd64 build. In your existing project or examples .env (do not commit the operator token), set MAP_BLENDER_SUPPORT=1, MAP_BLENDER_ENABLE=1 and MAP_BLENDER_TOKEN to a generated secret. The executable defaults to /opt/blender/blender in the container. Run the existing renderer service with docker compose up -d --build --no-deps renderer (or your selected renderer profile) after the first successful region import and startup. The archive is checked against the official SHA-256; no new service or page is needed. The regular image remains unchanged when MAP_BLENDER_SUPPORT=0; unsupported architectures fail explicitly. The initial optional download is about 369 MB. GPU access/driver support must also be set up and independently tested for that container; CUDA/OptiX selection is not evidence that a physical GPU works. No extra public port, Docker socket or host-loopback assumption is used.
+
+Open a saved project, zoom z11–22, choose Blender in the existing camera/render editor and enter the operator token (only held in component memory; never URL/local storage). Select Cycles or Eevee, requested Cycles device, denoising, size, samples and Blender camera; press **Render map centre**. Result preview and download appear over the current map. Native GLB preparation uses RustMap bulk render admission; the external Blender process uses a separate single-job slot, not the Rust render permit. Cancellation during preparation waits for native work to finish safely, then does not launch Blender; during rendering it terminates the direct Blender child. Native geometry/transfer/PNG capacities remain explicit failures, not silent geometry trimming. Job timeout and max image size are operator-set. Only the latest job is kept in private temporary storage; a new job replaces a finished preview. The full timestamp-free source SHA-256, native DEM surface/grounding and actual Blender diagnostics accompany the result.
+
+The normal server perimeter is a trusted-operator Host/Origin guard, not authentication. Therefore Blender job/status/cancel/image endpoints additionally require the explicit operator bearer token, scoped project and job ID; the configured server-side executable/embedded fixed script never comes from HTTP. Public viewer mode disables Blender. Use only a trusted local or appropriately protected HTTPS operator deployment. Blender receives a sanitized environment without server API/DB/token credentials. No separate page is required; the older offline and local panel tools below remain available for independent experiments.
+
 ## Experimental operator UI (opt-in)
 
 Start RustMap normally, install Blender 4.3+ on the same host, then run:

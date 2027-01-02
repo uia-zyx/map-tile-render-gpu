@@ -8,6 +8,7 @@ x-renderer-common: &renderer-common
     args: &renderer-build-args
       MAP_DUCKDB_SUPPORT: ${MAP_DUCKDB_SUPPORT:-1}
       MAP_DUCKDB_EXTENSION_SOURCE: ${MAP_DUCKDB_EXTENSION_SOURCE:-auto}
+      MAP_BLENDER_SUPPORT: ${MAP_BLENDER_SUPPORT:-0}
   ports:
     - "${MAP_HOST:-127.0.0.1}:${MAP_PORT:-8080}:8080"
   # Match the owner of the persisted host projects folder if different.
@@ -63,6 +64,11 @@ x-renderer-common: &renderer-common
     - path: .env
       required: false
   environment: &renderer-environment
+    MAP_BLENDER_ENABLE: "${MAP_BLENDER_ENABLE:-0}"
+    MAP_BLENDER_EXECUTABLE: "${MAP_BLENDER_EXECUTABLE:-/opt/blender/blender}"
+    MAP_BLENDER_TOKEN: "${MAP_BLENDER_TOKEN:-}"
+    MAP_BLENDER_MAX_SIZE: "${MAP_BLENDER_MAX_SIZE:-2048}"
+    MAP_BLENDER_TIMEOUT_SECS: "${MAP_BLENDER_TIMEOUT_SECS:-3600}"
     HOME: /tmp
     MAP_SHARED_STORE_ROOT: /app/store
     MAP_SHARED_STORE_RESERVE_MIB: "${MAP_SHARED_STORE_RESERVE_MIB:-512}"

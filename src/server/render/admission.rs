@@ -503,7 +503,7 @@ fn classify(req: &Request) -> Option<Work> {
             if req.headers().get("x-map-prefetch").is_some_and(|v|v=="1") =>
                 Some(Work{class:Class::Prefetch,protocol:Protocol::Json}),
         (&Method::GET | &Method::HEAD | &Method::POST, "composite/{z}/{x}/{y}") => interactive(),
-        (&Method::POST, "exports/sheets" | "exports/xyz" | "exports/xyz/download") => bulk(),
+        (&Method::POST, "exports/sheets" | "exports/xyz" | "exports/xyz/download" | "blender/jobs") => bulk(),
         (&Method::GET | &Method::HEAD, "ogc/{*path}") => {
             let parts = scoped(req.uri().path()).split('/').collect::<Vec<_>>();
             if matches!(parts.as_slice(), ["ogc","collections",_,"map","tiles",_,_,_,_]) { interactive() } else { None }

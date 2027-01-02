@@ -1,0 +1,11 @@
+export default {
+ 'Blender не настроен на сервере':'Blender is not configured on the server',
+ 'Blender включается оператором на сервере':'The operator must enable Blender on the server',
+ 'Blender отключён в публичном просмотре':'Blender is disabled in public viewer mode',
+ 'Подготовка исходной геометрии…':'Preparing source geometry…','Blender выполняет рендер…':'Blender is rendering…','Отмена запрошена…':'Cancellation requested…','Предпросмотр готов':'Preview ready','Blender не завершил рендер':'Blender render failed','Рендер отменён':'Render cancelled',
+ 'Выбранное устройство Blender недоступно':'Requested Blender device is unavailable','Сборка Blender не поддерживает шумоподавление':'This Blender build does not support denoising','Истекло время рендера Blender':'Blender render deadline exceeded','Не удалось запустить установленный Blender':'Installed Blender could not be launched','Не удалось подготовить исходный GLB':'Could not prepare source GLB','Ошибка Blender при рендере':'Blender render error',
+ 'Blender: выберите масштаб z11–22':'Blender: choose zoom z11–22','Выберите видимые слои':'Select visible layers',
+ 'Экспериментальный рендер Blender одного тайла в центре карты. Сохранённая геометрия и рельеф; без подложки и эффектов съёмки/погоды PNG.':'Experimental Blender rendering of one tile at the map centre. Saved geometry and terrain; no imagery or PNG imaging/weather effects.',
+ 'Токен оператора Blender':'Blender operator token','Движок Blender':'Blender engine','Устройство Cycles':'Cycles device','Шумоподавление Cycles':'Cycles denoising','Устройство проверяется во время запуска. Аппаратный GPU заранее не подтверждён.':'Device is checked at launch. Hardware GPU is not preverified.',
+ 'Размер снимка, пикс.':'Image size, pixels','Сэмплы Blender':'Blender samples','Камера Blender':'Blender camera','Сверху':'Nadir','Под углом':'Oblique','Рендерить центр карты':'Render map centre','Отменить рендер Blender':'Cancel Blender render','Показать результат Blender':'Show Blender result','Предпросмотр Blender':'Blender preview','Синтетический рендер тайла Blender':'Synthetic Blender tile render','граней':'faces','Не геопривязанный тайловый слой и не спутниковый снимок.':'Not a georeferenced tile layer or satellite image.'
+};

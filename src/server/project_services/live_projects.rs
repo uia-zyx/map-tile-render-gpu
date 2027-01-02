@@ -1246,6 +1246,14 @@ async fn scoped_oblique(State(s):State<Service>,AxPath((k,z,x,y)):AxPath<(String
 async fn scoped_live3d(State(s):State<Service>,AxPath((k,z,x,y,file)):AxPath<(String,u8,u32,u32,String)>,Query(q):Query<super::oblique::Params>)->ApiResult<Response>{
     Ok(no_store(super::oblique::live(State(s.get(&k).await?),AxPath((z,x,y,file)),Query(q)).await?))
 }
+async fn scoped_blender_caps(AxPath(k):AxPath<String>)->ApiResult<Response>{slug(&k)?;Ok(super::blender::capabilities())}
+async fn scoped_blender_start(State(s):State<Service>,AxPath(k):AxPath<String>,headers:axum::http::HeaderMap,Json(q):Json<super::blender::Request>)->ApiResult<Response>{
+    super::blender::check_operator(&headers,true)?;
+    super::blender::start(&k,&headers,s.get(&k).await?,q).await
+}
+async fn scoped_blender_status(AxPath((k,id)):AxPath<(String,String)>,headers:axum::http::HeaderMap)->ApiResult<Response>{slug(&k)?;super::blender::status(&k,&id,&headers)}
+async fn scoped_blender_cancel(AxPath((k,id)):AxPath<(String,String)>,headers:axum::http::HeaderMap)->ApiResult<Response>{slug(&k)?;super::blender::cancel(&k,&id,&headers)}
+async fn scoped_blender_image(AxPath((k,id)):AxPath<(String,String)>,headers:axum::http::HeaderMap)->ApiResult<Response>{slug(&k)?;super::blender::image(&k,&id,&headers).await}
 async fn scoped_metatile_caps(State(s): State<Service>, AxPath(k): AxPath<String>) -> ApiResult<Json<Value>> {
     s.get(&k).await?;
     Ok(super::metatile::capabilities().await)
@@ -1845,6 +1853,11 @@ pub(super) fn router_with_default(store:ProjectStore,base:Shared,default_project
         .route("/api/projects/{slug}/tiles3d/capabilities",get(super::oblique::capabilities))
         .route("/api/projects/{slug}/tiles3d/{z}/{x}/{y}",get(scoped_oblique))
         .route("/api/projects/{slug}/scene3d/{z}/{x}/{y}/{file}",get(scoped_live3d))
+        .route("/api/projects/{slug}/blender/capabilities",get(scoped_blender_caps))
+        .route("/api/projects/{slug}/blender/jobs",post(scoped_blender_start).layer(DefaultBodyLimit::max(32*1024)))
+        .route("/api/projects/{slug}/blender/jobs/{id}",get(scoped_blender_status))
+        .route("/api/projects/{slug}/blender/jobs/{id}/cancel",post(scoped_blender_cancel))
+        .route("/api/projects/{slug}/blender/jobs/{id}/image",get(scoped_blender_image))
         .route("/api/projects/{slug}/metatiles/capabilities", get(scoped_metatile_caps))
         .route("/api/projects/{slug}/metatiles/{z}/{x}/{y}", get(scoped_metatile))
         .route("/api/projects/{slug}/wms", get(scoped_wms))

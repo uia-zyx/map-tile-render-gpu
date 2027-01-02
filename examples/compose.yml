@@ -82,6 +82,7 @@ services:
       args: &renderer-build-args
         MAP_DUCKDB_SUPPORT: ${MAP_DUCKDB_SUPPORT:-1}
         MAP_DUCKDB_EXTENSION_SOURCE: ${MAP_DUCKDB_EXTENSION_SOURCE:-auto}
+        MAP_BLENDER_SUPPORT: ${MAP_BLENDER_SUPPORT:-0}
     user: "${MAP_UID:-1000}:${MAP_GID:-1000}"
     depends_on:
       db:
@@ -91,6 +92,12 @@ services:
         restart: true
     entrypoint: ["/bin/sh","/app/example-entrypoint.sh"]
     env_file: [./config/renderer.env]
+    environment: &blender-environment
+      MAP_BLENDER_ENABLE: "${MAP_BLENDER_ENABLE:-0}"
+      MAP_BLENDER_EXECUTABLE: "${MAP_BLENDER_EXECUTABLE:-/opt/blender/blender}"
+      MAP_BLENDER_TOKEN: "${MAP_BLENDER_TOKEN:-}"
+      MAP_BLENDER_MAX_SIZE: "${MAP_BLENDER_MAX_SIZE:-2048}"
+      MAP_BLENDER_TIMEOUT_SECS: "${MAP_BLENDER_TIMEOUT_SECS:-3600}"
     volumes:
       - &generation-store
         type: bind
@@ -160,6 +167,7 @@ services:
     profiles: [cpu]
     pull_policy: never
     environment:
+      <<: *blender-environment
       MAP_RENDERER: cpu
       MAP_OBLIQUE_BACKEND: cpu
       MAP_GPU_BACKEND: auto
@@ -171,6 +179,7 @@ services:
     profiles: [gpu-nvidia]
     pull_policy: never
     environment:
+      <<: *blender-environment
       MAP_RENDERER: gpu
       MAP_OBLIQUE_BACKEND: wgpu
       MAP_GPU_BACKEND: "${MAP_GPU_BACKEND:-auto}"
@@ -196,6 +205,7 @@ services:
     group_add:
       - "${RENDER_GROUP_ID:-109}"
     environment:
+      <<: *blender-environment
       MAP_RENDERER: gpu
       MAP_OBLIQUE_BACKEND: wgpu
       MAP_GPU_BACKEND: "${MAP_GPU_BACKEND:-auto}"
@@ -231,6 +241,7 @@ services:
         bind:
           create_host_path: false
     environment:
+      <<: *blender-environment
       MAP_RENDERER: gpu
       MAP_OBLIQUE_BACKEND: wgpu
       MAP_GPU_BACKEND: gl
@@ -259,6 +270,7 @@ services:
       args: *renderer-build-args
     pull_policy: never
     environment:
+      <<: *blender-environment
       MAP_RENDERER: cuda
       MAP_OBLIQUE_BACKEND: "${MAP_OBLIQUE_BACKEND:-auto}"
       MAP_CUDA_DEVICE: "${MAP_CUDA_DEVICE:-0}"
