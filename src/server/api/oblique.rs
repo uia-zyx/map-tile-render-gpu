@@ -181,7 +181,7 @@ async fn cached(app:&Shared,key:&tile_cache::Key)->Option<Arc<Vec<u8>>>{
 }
 pub(super) fn building_hint(id:&str)->bool{id=="building"||id=="buildings"||id.starts_with("building-")||id.ends_with("-buildings")}
 type PreparedScenes=Vec<(Arc<map_tile_render_gpu::engine::geometry::Scene>,map_tile_render_gpu::engine::geometry::Style,bool,u32)>;
-async fn prepare_scenes(app:&Shared,view:Tile,pad:f64,ids:&[usize],has_measured_coverage:bool,flat_preview:bool)->ApiResult<(PreparedScenes,usize,usize)>{
+async fn prepare_scenes(app:&Shared,view:Tile,pad:f64,ids:&[usize],has_measured_coverage:bool,flat_preview:bool,terrain:Option<&map_tile_render_gpu::engine::oblique_terrain::TerrainGrid>)->ApiResult<(PreparedScenes,usize,usize)>{
  let z=view.z;
  let bbox=view.lonlat_bounds(pad);
  let mut scenes=Vec::new();let mut flat_clipped=0usize;let mut sql_halo_fallbacks=0usize;
@@ -194,7 +194,7 @@ async fn prepare_scenes(app:&Shared,view:Tile,pad:f64,ids:&[usize],has_measured_
     let clipped=if tegola_live::required(&app,layer){!tegola_live::active(&app)?.oblique_complete_geometry(idx)}else{false};
     // Fetch with ORIGINAL saved style signature (3D-only paint never changes
     // compiler authorization). The enlarged bbox is an explicit requirement.
-    let (raw,used_sql)=source_cache::fetch_oblique_vector(&app,idx,bbox,view,&memo).await.map_err(diagnostics::SourceRenderFailure::strict)?;
+    let (raw,used_sql)=source_cache::fetch_oblique_vector(&app,idx,bbox,view,&memo,terrain).await.map_err(diagnostics::SourceRenderFailure::strict)?;
     checkpoint()?;
     sql_halo_fallbacks+=usize::from(used_sql);
     // A native clipped MVT polygon has artificial tile-edge rings, not real
@@ -303,7 +303,7 @@ pub(super) async fn tile(State(app):State<Shared>,AxPath((z,x,y)):AxPath<(u8,u32
  checkpoint()?;
  let image_grid=imagery.warp(&app,view.padded_bounds(pad),z).await?;
  checkpoint()?;
- let (mut scenes,flat_clipped,sql_halo_fallbacks)=prepare_scenes(&app,view,pad,&ids,true,flat_preview).await?;
+ let (mut scenes,flat_clipped,sql_halo_fallbacks)=prepare_scenes(&app,view,pad,&ids,true,flat_preview,terrain_grid.as_ref()).await?;
  if flat_preview{for (_,style,hint,_) in &mut scenes{flat_preview_style(style,hint);}}
  let (terrain_kind,terrain_surface,terrain_grounding)=if flat_preview{("flat-preview","none","no-measured-facets")}else{(terrain_kind,terrain_surface,terrain_grounding)};
  let fallback=p.fallback_height;let roof_imagery=p.imagery_roofs;let ray_relief=p.ray_relief;let worker_backend=backend.clone();
@@ -457,7 +457,7 @@ pub(super) async fn live(State(app):State<Shared>,AxPath((z,x,y,file)):AxPath<(u
  let reference=if flat_preview{0.}else{profile.map(|p|p.reference_m).unwrap_or(0.)};
  let image_grid=imagery.warp(&app,view.padded_bounds(pad),z).await?;
  checkpoint()?;
- let (mut scenes,flat_clipped,sql_halo_fallbacks)=prepare_scenes(&app,view,pad,&ids,true,flat_preview).await?;
+ let (mut scenes,flat_clipped,sql_halo_fallbacks)=prepare_scenes(&app,view,pad,&ids,true,flat_preview,None).await?;
  if flat_preview{for (_,style,hint,_) in &mut scenes{flat_preview_style(style,hint);}}
  // The selected immutable source remains authoritative. Explicitly authorized
  // SQL halo fallback uses whole features, never artificial tile-edge rings.

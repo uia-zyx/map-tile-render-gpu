@@ -415,7 +415,7 @@ pub(super) fn saved_composite_bbox(style:&map_tile_render_gpu::geometry::Style,t
 /// use the same authorized catalog table/filter and actual-zoom selection.
 /// The caller receives explicit provenance and MUST NOT cache the final
 /// render under the native Tegola cache identity when this path was used.
-pub(super) async fn fetch_oblique_vector(app:&Shared,idx:usize,bbox:[f64;4],view:map_tile_render_gpu::tile::Tile,memo:&FailureMemo)->Result<(FetchedVector,bool),SourceRenderFailure>{
+pub(super) async fn fetch_oblique_vector(app:&Shared,idx:usize,bbox:[f64;4],view:map_tile_render_gpu::tile::Tile,memo:&FailureMemo,terrain:Option<&map_tile_render_gpu::engine::oblique_terrain::TerrainGrid>)->Result<(FetchedVector,bool),SourceRenderFailure>{
     let cancelled=||SourceRenderFailure::Fatal(super::ApiErrorData::typed(axum::http::StatusCode::SERVICE_UNAVAILABLE,"3D request cancelled by disconnected client","render_cancelled",true));
     if super::admission::client_cancelled(){return Err(cancelled());}
     let layer=&app.layers[idx];
@@ -435,7 +435,17 @@ pub(super) async fn fetch_oblique_vector(app:&Shared,idx:usize,bbox:[f64;4],view
             // envelope). The catalog binding preserves its authorized filter.
             let started=Instant::now();let cache=&app.source_cache;
             cache.queries.fetch_add(1,Ordering::Relaxed);
-            let mut data=sources::postgis_oblique_detail_data(dsn,&binding.table,bbox,binding.filter.as_ref()).await.map_err(|e|{
+            // The broad physical DEM halo can contain millions of buildings
+            // which provably cannot reach this camera or cast a relevant
+            // shadow. Discard only those before retaining their decoded scene;
+            // other layers and Live GLB keep the exact full source stream.
+            use map_tile_render_gpu::engine::oblique_scene::Role;
+            let building_only=style.scene3d.as_ref().is_some_and(|s|s.role==Role::Building||
+                (s.role==Role::Auto&&super::oblique::building_hint(&layer.cfg.id)))&&layer.overlay.is_none();
+            let keep=|feature:&geojson::Feature|terrain.is_none_or(|d|map_tile_render_gpu::geometry::oblique_building_may_contribute(feature,d));
+            let retain=if building_only&&terrain.is_some_and(|d|d.has_visibility()){Some(&keep as &(dyn Fn(&geojson::Feature)->bool+Send+Sync))}else{None};
+            let mut data=sources::postgis_oblique_detail_stream(dsn,&binding.table,bbox,binding.filter.as_ref(),retain,Some(&super::admission::client_cancelled)).await.map_err(|e|{
+                if super::admission::client_cancelled(){return cancelled();}
                 cache.failures.fetch_add(1,Ordering::Relaxed);
                 super::observability::layer_stage("postgis_source",&layer.cfg.id,idx,started.elapsed(),"original_detail_error");
                 super::observability::source_failed(&layer.cfg.id,idx,super::observability::source_error(&e));

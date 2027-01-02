@@ -901,6 +901,35 @@ fn positive_building_tag(v:Option<&serde_json::Value>)->bool{match v{
     _=>false,
 }}
 fn is_building_part(props:&geojson::JsonObject)->bool{positive_building_tag(building_tag_value(props,"building:part"))}
+/// Before retaining a streamed original building source, prove that all of
+/// its polygon components cannot contribute to this measured terrain/camera
+/// or light projection. Preserve complete part geometries even when
+/// offscreen: they participate in existing compound-parent coverage proofs.
+/// Unknown bounds, geometry collections and absent terrain are retained.
+pub fn oblique_building_may_contribute(feature:&geojson::Feature,terrain:&super::oblique_terrain::TerrainGrid)->bool{
+    use super::{oblique_raster as r,oblique_terrain::Contribution};
+    if !terrain.has_visibility()||feature.properties.as_ref().is_some_and(is_building_part){return true}
+    let Some(geometry)=&feature.geometry else{return true};
+    let mut bounds=[f64::INFINITY,f64::INFINITY,f64::NEG_INFINITY,f64::NEG_INFINITY];
+    let mut visit=|p:&Vec<f64>|->Result<()>{
+        let p=crate::tile::project(p)?;
+        bounds[0]=bounds[0].min(p[0]);bounds[1]=bounds[1].min(p[1]);bounds[2]=bounds[2].max(p[0]);bounds[3]=bounds[3].max(p[1]);Ok(())
+    };
+    let valid=match &geometry.value{
+        Value::Polygon(rings)=>rings.iter().flatten().try_for_each(&mut visit),
+        Value::MultiPolygon(polygons)=>polygons.iter().flatten().flatten().try_for_each(&mut visit),
+        _=>return true
+    };
+    if valid.is_err()||bounds.iter().any(|p|!p.is_finite()){return true}
+    // Identical DEM visibility envelope to the downstream per-feature test,
+    // with an intentionally larger maximum for every possible building
+    // component (actual source height/fallback is capped at MAX_HEIGHT_M).
+    // No footprint is changed. The whole feature is retained whenever
+    // there is any uncertainty or possible receiver/shadow contribution.
+    let Some(z)=terrain.height_bounds(bounds) else{return true};
+    let h=r::mercator_height(r::MAX_HEIGHT_M,bounds[1].abs().max(bounds[3].abs()));
+    terrain.contribution(bounds,[z[0],z[1]+h])!=Contribution::Outside
+}
 fn numeric_property(value: &serde_json::Value) -> Option<f64> {
     value
         .as_f64()
@@ -1102,6 +1131,7 @@ impl Scene {
     pub fn new_measured(json:GeoJson,measures:Vec<crate::mvt_decode::NativeLineMeasure>)->Result<Self>{Self::new_internal(json,None,Some(measures))}
     fn new_internal(json:GeoJson,reservation:Option<Arc<crate::sources::LargeTileBudget>>,measures:Option<Vec<crate::mvt_decode::NativeLineMeasure>>)->Result<Self>{
         let native_measured=measures.is_some();
+        let vertex_limit=reservation.as_ref().and_then(|b|b.detail_vertex_limit()).unwrap_or(MAX_VERTICES);
         let mut measures=measures.map(Vec::into_iter);
         let feature_count = match &json {
             GeoJson::Geometry(_) => 1,
@@ -1182,8 +1212,8 @@ impl Scene {
                 // promise of old full-geometry hash ordering.
                 stable_key=hash_bytes(hash_bytes(0xcbf29ce484222325u64,id.as_bytes()),&part.to_le_bytes());
             }
-            if count > MAX_VERTICES {
-                return Err(anyhow::Error::new(crate::source_failure::SourceFailure(crate::source_failure::SourceFailureKind::FeatureBudget)).context("source has too many vertices"));
+            if count > vertex_limit {
+                return Err(anyhow::Error::new(crate::source_failure::SourceFailure(crate::source_failure::SourceFailureKind::FeatureBudget)).context("source vertices exceed admitted scene memory"));
             }
             if lo[0].is_finite() {
                 if !auto_volume{auto_volume=match &shape{
