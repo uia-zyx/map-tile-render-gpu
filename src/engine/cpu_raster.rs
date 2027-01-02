@@ -240,6 +240,35 @@ pub fn cpu_viewport(vertices: &[Vertex], size: u32) -> std::io::Result<Vec<u8>> 
     Ok(raster_with_workers_sized(vertices, &[], ticket.count, size))
 }
 
+/// Ordered chunks paint the *same* floating-point multisample image.
+ /// Resolve only once: alpha blending across chunk boundaries is identical
+ /// to a single ordered triangle list, not composited 8-bit intermediate PNGs.
+pub(crate) struct OrderedCpuRaster {
+    size: usize,
+    image: Vec<[f32; 4]>,
+}
+impl OrderedCpuRaster {
+    pub(crate) fn new(size: u32) -> anyhow::Result<Self> {
+        anyhow::ensure!(matches!(size, 256 | 512 | 1024), "unsupported CPU viewport size");
+        let size = size as usize;
+        let mut image = Vec::new();
+        image.try_reserve_exact(size * size * 4).map_err(|_| crate::render_failure::RenderWorkLimit("geometry_budget", "insufficient memory for ordered CPU samples"))?;
+        image.resize(size * size * 4, [0.; 4]);
+        Ok(Self { size, image })
+    }
+    pub(crate) fn paint(&mut self, vertices: &[Vertex]) {
+        // Keep one CPU ticket per chunk. No extra sample buffers or helper
+        // threads are needed for dense sub-pixel geometry.
+        let _ticket = cpu_budget().acquire(1);
+        paint_band::<false>(vertices, &[], &mut self.image, 0, self.size);
+    }
+    pub(crate) fn finish(self) -> Vec<u8> {
+        let mut output = vec![0; self.size * self.size * 4];
+        resolve_band(&self.image, &mut output);
+        output
+    }
+}
+
 fn raster<const TRACK: bool>(vertices: &[Vertex], masks: &[Coverage]) -> (Vec<u8>, RasterWork) {
     raster_sized::<TRACK>(vertices, masks, SIZE as usize)
 }

@@ -180,7 +180,7 @@ struct Prepared {
 }
 // Keep one ordered mesh up to the existing per-render vertex budget. Group
 // opacity and raster/pattern coverage are separate compositing boundaries.
-const BATCH_VERTICES: usize = 4_000_000;
+const BATCH_VERTICES: usize = map_tile_render_gpu::geometry::CPU_ORDERED_BATCH_VERTICES;
 
 // Optional bounded timing diagnostics for the CPU benchmark. Logs only
 // timings/counts, never project/layer names, source paths or coordinates.
@@ -367,8 +367,16 @@ async fn isolated_vector(
             }
             style.fill[3] = 0.;
         }
-        let vertices = if dense_polygons{scene.vertices_masked_dense_polygons(tile,&style,mask_id)?}
-                       else{scene.vertices_masked(tile,&style,mask_id)?};
+        let vertices = if !gpu{
+            match scene.cpu_polygon_output(tile,&style,mask_id)?{
+                CpuPolygonOutput::Mesh(v)=>v,
+                CpuPolygonOutput::Raster(rgba)=>{
+                    if let Some(mut fill)=fill{pattern::overlay(&mut fill,&rgba);return Ok(fill);}
+                    return Ok(rgba);
+                }
+            }
+        }else if dense_polygons{scene.vertices_masked_dense_polygons(tile,&style,mask_id)?}
+        else{scene.vertices_masked(tile,&style,mask_id)?};
         let rgba = if vertices.is_empty() {
             vec![0; tile.size() as usize * tile.size() as usize * 4]
         } else if gpu {
@@ -786,15 +794,23 @@ async fn shared_tile_preview_outcome(s:&Shared,tile:Tile,ids:&[String],opt:&Shar
                     let vertices = tokio::task::spawn_blocking(move || {
                         let _permit = permit;
                         let _meta_guard=guard;
-                        if dense_polygons{scene.vertices_masked_dense_polygons(tile,&base,mask_id)}
-                        else{scene.vertices_masked(tile,&base,mask_id)}
+                        if !gpu{scene.cpu_polygon_output(tile,&base,mask_id)}
+                        else if dense_polygons{scene.vertices_masked_dense_polygons(tile,&base,mask_id).map(CpuPolygonOutput::Mesh)}
+                        else{scene.vertices_masked(tile,&base,mask_id).map(CpuPolygonOutput::Mesh)}
                     })
                     .await
                     .map_err(|e| fail(e.into()).at("geometry",Some(&cfg.id)))?
                     .map_err(|e| fail(e).at("geometry",Some(&cfg.id)))?;
                     stages.geometry += started.elapsed();
-                    append_vertices(s, &mut batch, vertices, &mut rgba, gpu, &atlas.coverage, &mut stages, size)
-                        .await?;
+                    match vertices{
+                        CpuPolygonOutput::Mesh(v)=>append_vertices(s,&mut batch,v,&mut rgba,gpu,&atlas.coverage,&mut stages,size).await?,
+                        CpuPolygonOutput::Raster(r)=>{
+                            // A complete large layer already exceeds BATCH_VERTICES.
+                            // The old path flushed the prior batch at this same boundary.
+                            flush_vertices(s,&mut batch,&mut rgba,gpu,&atlas.coverage,&mut stages,size).await?;
+                            shared_overlay::composite_rgba(&mut rgba,&r,1.);
+                        }
+                    }
                 } else {
                     flush_vertices(s, &mut batch, &mut rgba, gpu, &atlas.coverage, &mut stages, size).await?;
                     let started = Instant::now();

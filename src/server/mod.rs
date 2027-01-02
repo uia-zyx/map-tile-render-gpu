@@ -98,7 +98,7 @@ use axum::{
 use lru::LruCache;
 use map_tile_render_gpu::{
     blend::BlendMode,
-    geometry::{Scene, Style},
+    geometry::{CpuPolygonOutput, Scene, Style},
     gpu::{cpu, cpu_masked, png, Gpu},
     hillshade::HillshadeSettings,
     labels,
@@ -866,12 +866,18 @@ impl App {
                             }
                             geometry_style.fill[3] = 0.;
                         }
-                        let verts = if !gpu||backend=="cuda"{scene.vertices_masked_dense_polygons(tile,&geometry_style,mask_id)?}
-                                  else{scene.vertices_masked(tile,&geometry_style,mask_id)?};
+                        let (verts, ordered_raster)=if !gpu{
+                            match scene.cpu_polygon_output(tile,&geometry_style,mask_id)?{
+                                CpuPolygonOutput::Mesh(v)=>(v,None),
+                                CpuPolygonOutput::Raster(r)=>(Vec::new(),Some(r)),
+                            }
+                        }else if backend=="cuda"{(scene.vertices_masked_dense_polygons(tile,&geometry_style,mask_id)?,None)}
+                        else{(scene.vertices_masked(tile,&geometry_style,mask_id)?,None)};
+                        let no_geometry=verts.is_empty()&&ordered_raster.is_none();
                         observability::blocking_stage(render_id,"geometry",&layer_id,id,&backend,geometry_started.elapsed());
                         let labels_active =
                             s.label.as_ref().is_some_and(|label| label.active(tile.z));
-                        if verts.is_empty()
+                        if no_geometry
                             && !labels_active
                             && base.is_none()
                             && marker_asset.is_none()
@@ -880,7 +886,7 @@ impl App {
                             return Ok(transparent_tile());
                         }
                         let raster_started=std::time::Instant::now();
-                        let mut rgba = if verts.is_empty() {
+                        let mut rgba = if let Some(raster)=ordered_raster { raster } else if verts.is_empty() {
                             vec![0; SIZE as usize * SIZE as usize * 4]
                         } else if gpu {
                             dev.context("GPU unavailable")?
@@ -914,7 +920,7 @@ impl App {
                             &mut rgba,
                         )?;
                         observability::blocking_stage(render_id,"labels_symbols",&layer_id,id,&backend,labels_started.elapsed());
-                        if verts.is_empty() && painted == 0 && marked == 0 && base.is_none() {
+                        if no_geometry && painted == 0 && marked == 0 && base.is_none() {
                             return Ok(transparent_tile());
                         }
                         let encode_started=std::time::Instant::now();

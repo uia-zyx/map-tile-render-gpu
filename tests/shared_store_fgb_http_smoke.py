@@ -154,6 +154,20 @@ def run(binary,work):
         wide=s.get('/api/projects/a'+xyz(['shape'],0,0,0))[0]
         assert rgba(wide).tobytes()==rgba(s.get('/api/projects/filtered'+xyz(['shape'],0,0,0))[0]).tobytes()
         assert s.log.read_text(errors='replace').count('features=1 scanned_features=100002')>before
+        # No aggregate ordered mesh cap on the CPU. The same 100,002
+        # originals now paint one multisample buffer in ordered chunks.
+        # All three public raster routes must return the same untruncated result.
+        import re
+        log_before=s.log.read_text(errors='replace')
+        world=s.get('/api/projects/b'+xyz(['shape'],0,0,0))[0]
+        assert rgba(world).getbbox()
+        assert rgba(world).tobytes()==rgba(single('b',0,0,0)).tobytes()
+        assert rgba(world).tobytes()==rgba(s.get('/api/projects/b'+wms(['shape'],0,0,0))[0]).tobytes()
+        log_new=s.log.read_text(errors='replace')[len(log_before):]
+        assert 'features=100002 scanned_features=100002' in log_new
+        counts=re.findall(r'ordered_cpu_polygon_raster.*?vertices=(\d+)',log_new)
+        assert counts and max(map(int,counts))>8_000_000,log_new[-2000:]
+        (work/'fgb-world-complete.png').write_bytes(world)
         for bad in ['bad.fgb','unindexed.fgb','unsafe.fgb']:
             status,_,body,_=s.call('/api/projects/a',draft('store:vector/'+bad),'PUT');assert status>=400,(bad,status,body[:300])
         assert rgba(tile('a')).tobytes()==rgba(tile('filtered')).tobytes()
@@ -184,7 +198,7 @@ def run(binary,work):
     s=Native(binary,work,work/'restart.log',projects,env)
     try:assert tile('b')==raw
     finally:s.close()
-    metrics={'source_bytes':fgb.stat().st_size,'source_feature_count':100002,'same_original':True,'oracle_pixels_exact':True,'typed_filter_isolated':True,'wms_exact':True,'web_mercator_exact':True,'world_mvt_budget_explicit':True,'dense_2d_exact':True,'dense_2d_z10_exact':True,'dense_2d_single_wms_exact':True,'dense_2d_filter_zoom_exact':True,'wide_100002_filter_exact':True,'3d_pixels_exact':True,'dense_3d_count':dense_count,'dense_3d_oracle_exact':True,'dense_z10_oracle_exact':True,'dense_3d_filter_exact':True,'replacement_both_projects':True,'png_sha256':hashlib.sha256(raw).hexdigest()};print(json.dumps(metrics));(work/'metrics.json').write_text(json.dumps(metrics,indent=2))
+    metrics={'source_bytes':fgb.stat().st_size,'source_feature_count':100002,'same_original':True,'oracle_pixels_exact':True,'typed_filter_isolated':True,'wms_exact':True,'web_mercator_exact':True,'world_mvt_budget_explicit':True,'dense_2d_exact':True,'dense_2d_z10_exact':True,'dense_2d_single_wms_exact':True,'dense_2d_filter_zoom_exact':True,'wide_100002_filter_exact':True,'wide_100002_ordered_cpu_exact_routes':True,'3d_pixels_exact':True,'dense_3d_count':dense_count,'dense_3d_oracle_exact':True,'dense_z10_oracle_exact':True,'dense_3d_filter_exact':True,'replacement_both_projects':True,'png_sha256':hashlib.sha256(raw).hexdigest()};print(json.dumps(metrics));(work/'metrics.json').write_text(json.dumps(metrics,indent=2))
 if __name__=='__main__':
     if len(sys.argv)>1 and sys.argv[1]=='--fixture':
         assert gdal is not None;make(pathlib.Path(sys.argv[2]),**json.loads(sys.argv[3]));sys.exit(0)

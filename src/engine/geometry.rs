@@ -1058,6 +1058,12 @@ const MAX_VERTICES: usize = 4_000_000;
 // raster submissions. Keep each feature's existing tessellation limit and
 // bound the complete tile (8M * 32 bytes). Complex styles retain old limits.
 pub const MAX_DENSE_POLYGON_VERTICES:usize=8_000_000;
+/// Keep smaller CPU meshes available for normal cross-layer batching.
+pub const CPU_ORDERED_BATCH_VERTICES:usize=MAX_VERTICES;
+pub enum CpuPolygonOutput {
+    Mesh(Vec<Vertex>),
+    Raster(Vec<u8>),
+}
 #[cfg(test)]
 mod mvt_geometry_tests {
     use super::*;
@@ -1101,6 +1107,29 @@ mod mvt_geometry_tests {
         assert_eq!(got.len(),count*one.len());
         let expected=bytemuck::cast_slice::<Vertex,u8>(&one);
         assert!(got.chunks_exact(one.len()).all(|v|bytemuck::cast_slice::<Vertex,u8>(v)==expected));
+    }
+    #[test]
+    fn ordered_cpu_chunks_preserve_translucent_overlap_and_metatile_samples(){
+        // Several partially overlapping fills and strokes make per-chunk RGBA
+        // compositing observably wrong: only one final resolve is equivalent.
+        let features=(0..12).map(|i|{
+            let x=-30.+i as f64*2.7;
+            let y=10.+i as f64*1.1;
+            serde_json::json!({"type":"Feature","properties":{},"geometry":{"type":"Polygon","coordinates":[[[x,y],[x+40.,y],[x+40.,y-28.],[x,y-28.],[x,y]]]}})
+        }).collect::<Vec<_>>();
+        let scene=Scene::new(serde_json::from_value(serde_json::json!({"type":"FeatureCollection","features":features})).unwrap()).unwrap();
+        let style=Style{fill:[0.9,0.2,0.1,0.27],stroke:[0.1,0.8,0.4,0.49],width:1.75,generalize:false,..Default::default()};
+        for tile in [Tile::new(0,0,0).unwrap(),Tile::metatile(1,0,0,2).unwrap()]{
+            let complete=scene.vertices_masked(tile,&style,0).unwrap();
+            let expected=crate::gpu::cpu_viewport(&complete,tile.size()).unwrap();
+            assert!(matches!(scene.cpu_polygon_output(tile,&style,0).unwrap(),CpuPolygonOutput::Mesh(_)));
+            for batch in [3,67,257]{
+                let CpuPolygonOutput::Raster(actual)=scene.cpu_polygon_output_with_batch(tile,&style,0,batch).unwrap() else{panic!("expected ordered chunks")};
+                assert_eq!(actual,expected,"batch {batch}, size {}",tile.size());
+            }
+        }
+        let tile=Tile::new(0,0,0).unwrap();
+        assert!(matches!(scene.cpu_polygon_output_with_batch(tile,&style,1,3).unwrap(),CpuPolygonOutput::Mesh(_)));
     }
     #[test]
     fn geometry_only_profile_preserves_visibility_and_strips_source_data() {
@@ -2332,19 +2361,49 @@ impl Scene {
     }
     /// mask_id is a one-based entry in the render's coverage atlas; zero is unmasked.
     pub fn vertices_masked(&self, tile: Tile, style: &Style, mask_id: u32) -> Result<Vec<Vertex>> {
-        self.vertices_masked_impl(tile,style,mask_id,false)
+        self.vertices_masked_impl(tile,style,mask_id,false,None)
     }
     /// Server CPU/CUDA ordinary polygons: bound each feature independently,
     /// preserving one ordered sample raster and the original complete source.
     /// No source simplification, dropped rings or per-feature RGBA compositing.
     pub fn vertices_masked_dense_polygons(&self,tile:Tile,style:&Style,mask_id:u32)->Result<Vec<Vertex>>{
-        let eligible=self.metadata.polygon_parts>0&&self.metadata.point_parts==0&&self.metadata.line_parts==0
+        self.vertices_masked_impl(tile,style,mask_id,self.dense_polygon_eligible(style,mask_id),None)
+    }
+    fn dense_polygon_eligible(&self,style:&Style,mask_id:u32)->bool{
+        self.metadata.polygon_parts>0&&self.metadata.point_parts==0&&self.metadata.line_parts==0
             &&mask_id==0&&style.spatial_mask.is_none()&&style.pattern.is_none()&&style.polygon_fills.is_none()
             &&style.hatch.is_none()&&style.casing.is_none()&&!style.has_dash()&&style.symbol_passes.is_none()
-            &&style.building_aggregation.is_none()&&!style.line_grade&&!style.road_attributes;
-        self.vertices_masked_impl(tile,style,mask_id,eligible)
+            &&style.building_aggregation.is_none()&&!style.line_grade&&!style.road_attributes
     }
-    fn vertices_masked_impl(&self,tile:Tile,style:&Style,mask_id:u32,dense_polygons:bool)->Result<Vec<Vertex>>{
+    /// CPU-only path: preserve the existing mesh for small layers, stream larger
+    /// eligible polygons into one ordered sample raster. GPU, masks, and complex
+    /// styles retain their original bounds. The individual feature bound remains.
+    pub fn cpu_polygon_output(&self,tile:Tile,style:&Style,mask_id:u32)->Result<CpuPolygonOutput>{
+        self.cpu_polygon_output_with_batch(tile,style,mask_id,CPU_ORDERED_BATCH_VERTICES)
+    }
+    fn cpu_polygon_output_with_batch(&self,tile:Tile,style:&Style,mask_id:u32,batch:usize)->Result<CpuPolygonOutput>{
+        if !self.dense_polygon_eligible(style,mask_id){
+            return Ok(CpuPolygonOutput::Mesh(self.vertices_masked(tile,style,mask_id)?));
+        }
+        let mut raster=None;
+        let mut count=0usize;
+        let mut paint=|vertices:&[Vertex]|->Result<()>{
+            if raster.is_none(){raster=Some(crate::cpu_raster::OrderedCpuRaster::new(tile.size())?);}
+            raster.as_mut().unwrap().paint(vertices);
+            count=count.saturating_add(vertices.len());
+            Ok(())
+        };
+        let mesh=self.vertices_masked_impl(tile,style,mask_id,true,Some((batch,&mut paint)))?;
+        if raster.is_some(){
+            let mut raster=raster.unwrap();
+            raster.paint(&mesh);
+            tracing::info!(vertices=count.saturating_add(mesh.len()),"ordered_cpu_polygon_raster");
+            Ok(CpuPolygonOutput::Raster(raster.finish()))
+        }else{
+            Ok(CpuPolygonOutput::Mesh(mesh))
+        }
+    }
+    fn vertices_masked_impl(&self,tile:Tile,style:&Style,mask_id:u32,dense_polygons:bool,mut ordered:Option<(usize,&mut dyn FnMut(&[Vertex])->Result<()>)>)->Result<Vec<Vertex>>{
         self.verify_measured_style(style)?;
         style.validate()?;
         if style.line_grade {
@@ -2653,7 +2712,14 @@ impl Scene {
             }
             }
             if dense_polygons{
-                if mesh.len().saturating_add(feature_mesh.len())>MAX_DENSE_POLYGON_VERTICES{
+                if let Some((batch,paint))=ordered.as_mut(){
+                    // A nonempty next feature would cross the cross-layer batch
+                    // boundary. Flush ordered triangles without resolving samples.
+                    if !mesh.is_empty() && !feature_mesh.is_empty() && mesh.len().saturating_add(feature_mesh.len())>*batch{
+                        paint(&mesh)?;
+                        mesh.clear();
+                    }
+                } else if mesh.len().saturating_add(feature_mesh.len())>MAX_DENSE_POLYGON_VERTICES{
                     return Err(crate::render_failure::RenderWorkLimit("geometry_budget","dense polygon tile exceeds bounded ordered mesh budget").into());
                 }
                 mesh.append(&mut feature_mesh);
