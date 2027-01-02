@@ -148,11 +148,11 @@ pub(crate) fn detail_pool()->(Arc<tokio::sync::Semaphore>,usize){
 pub(crate) fn detail_reserve(pool:&Arc<tokio::sync::Semaphore>,mib:usize)->Result<tokio::sync::OwnedSemaphorePermit>{
     if mib!=0{
         if let Some(available)=detail_memory().1{
-            if mib>available/2{return Err(detail_reject(format!("original 3D source memory admission requires {mib} MiB; available physical/cgroup memory {available} MiB")));}
+            if mib>available/2{return Err(detail_reject(format!("original source memory admission requires {mib} MiB; available physical/cgroup memory {available} MiB")));}
         }
     }
-    let count=u32::try_from(mib).map_err(|_|detail_reject("original 3D source reservation overflow"))?;
-    pool.clone().try_acquire_many_owned(count).map_err(|_|detail_reject(format!("original 3D source retained memory admission requires {mib} MiB; reserved pool has {} MiB available",pool.available_permits())))
+    let count=u32::try_from(mib).map_err(|_|detail_reject("original source reservation overflow"))?;
+    pool.clone().try_acquire_many_owned(count).map_err(|_|detail_reject(format!("original source retained memory admission requires {mib} MiB; reserved pool has {} MiB available",pool.available_permits())))
 }
 type DetailPredicate<'a>=dyn Fn(&geojson::Feature)->bool+Send+Sync+'a;
 type DetailCancelled<'a>=dyn Fn()->bool+Send+Sync+'a;

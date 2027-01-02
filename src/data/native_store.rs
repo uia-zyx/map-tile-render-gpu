@@ -154,7 +154,7 @@ impl FgbWorker{
  /// Retain the complete original geometry under the same process-wide
  /// physical RAM admission as original-detail PostGIS. Python emits one
  /// bounded row at a time; it never materializes the entire window.
- async fn detail(&mut self,path:&Path,bbox:[f64;4],filter:Option<&FilterExpr>,cancelled:&(dyn Fn()->bool+Send+Sync))->Result<(GeoJson,Arc<crate::sources::LargeTileBudget>)>{
+ async fn detail(&mut self,path:&Path,bbox:[f64;4],filter:Option<&FilterExpr>,zoom:Option<(&FeatureZoom,u8)>,cancelled:&(dyn Fn()->bool+Send+Sync))->Result<(GeoJson,Arc<crate::sources::LargeTileBudget>)>{
   use crate::sources::{detail_pool,detail_reserve,LargeTileBudget};
   const MIB:usize=1024*1024;
   let (pool,capacity)=detail_pool();
@@ -187,7 +187,7 @@ impl FgbWorker{
    seen.try_reserve(1).map_err(|_|budget())?;
    ensure!(seen.insert(id.clone()),"duplicate native source feature identity");
    let props:serde_json::Map<String,Value>=serde_json::from_str(&raw_props).map_err(|_|anyhow!("native source properties must be a JSON object"))?;
-   if !filter.is_none_or(|f|matches_filter(f,&props)){continue}
+   if !filter.is_none_or(|f|matches_filter(f,&props))||!matches_zoom(&props,zoom){continue}
    let row_charge=raw.len().checked_mul(16).and_then(|v|v.checked_add(1024)).ok_or_else(budget)?;
    // Protocol line and transient decoded row are covered by scratch.
    let wkb=unhex(&hex)?;
@@ -235,9 +235,10 @@ impl SourceStoreConfig{
  }
  pub fn is_shared_fgb(&self)->bool{matches!(self.runtime.as_deref(),Some(Runtime::SharedFgb{..}))}
 
- /// Whole-feature 3D only. Ordinary 2D and JSON inspection retain their
- /// independent bounded decoder; the original-detail scene owns this lease.
- pub async fn fetch_fgb_detail(&self,bbox:[f64;4],cancelled:&(dyn Fn()->bool+Send+Sync))->Result<(GeoJson,Arc<crate::sources::LargeTileBudget>)>{
+ /// Whole-feature render stream. JSON inspection remains bounded. A 2D
+ /// render supplies its authored feature-zoom predicate; original 3D
+ /// detail deliberately supplies None. The native scene owns the lease.
+ pub async fn fetch_fgb_detail(&self,bbox:[f64;4],zoom:Option<(&FeatureZoom,u8)>,cancelled:&(dyn Fn()->bool+Send+Sync))->Result<(GeoJson,Arc<crate::sources::LargeTileBudget>)>{
   ensure!(valid_bounds(bbox),"invalid source bounding box");
   let Some(Runtime::SharedFgb{path,identity})=self.runtime.as_deref() else{anyhow::bail!("expected shared FlatGeobuf")};
   if !identity.unchanged(){return Err(revision_changed())}
@@ -248,7 +249,7 @@ impl SourceStoreConfig{
    let mut worker=match guard.take(){Some(w)=>w,None=>FgbWorker::spawn()?};
    // Retire streaming workers on success as well as failure. No large
    // window leaves a retained GDAL process or partial packet in the pool.
-   worker.detail(path,bbox,self.filter.as_ref(),cancelled).await
+   worker.detail(path,bbox,self.filter.as_ref(),zoom,cancelled).await
   }).await.map_err(|_|timed_out())??;
   if !identity.unchanged(){return Err(revision_changed())}
   Ok(result)

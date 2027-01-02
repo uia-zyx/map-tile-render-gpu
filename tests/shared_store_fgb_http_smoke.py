@@ -1,4 +1,4 @@
-"""Physical indexed FlatGeobuf: original geometry, bounded windows, no copies."""
+"""Physical indexed FlatGeobuf: original geometry, reserved render windows, no copies."""
 import hashlib,json,os,pathlib,subprocess,sys,tempfile
 from urllib.parse import urlencode
 try:
@@ -46,7 +46,7 @@ def run(binary,work):
     def geo(rings):return {'type':'FeatureCollection','features':[{'type':'Feature','geometry':{'type':'Polygon','coordinates':[r]},'properties':{'kind':k}} for r,k in rings]}
     for name,rings in [('oracle',list(zip(POLYGONS,['keep','other']))),('filtered',[(POLYGONS[0],'keep')]),('other',[(POLYGONS[1],'other')])]:
         (store/'vector'/(name+'.geojson')).write_text(json.dumps(geo(rings)))
-    (work/'config.json').write_text(json.dumps({'renderer':'cpu','layers':[]})); env={'MAP_SHARED_STORE_ROOT':str(store),'MAP_DISK_TILE_CACHE_MODE':'off','MAP_PROJECT_EDITABLE_SOURCE_ZOOM':'1','MAP_OBLIQUE_BACKEND':'cpu'}
+    (work/'config.json').write_text(json.dumps({'renderer':'cpu','layers':[]})); env={'MAP_SHARED_STORE_ROOT':str(store),'MAP_DISK_TILE_CACHE_MODE':'off','MAP_PROJECT_EDITABLE_SOURCE_ZOOM':'1','MAP_OBLIQUE_BACKEND':'cpu','MAP_MVT_ENABLE':'1'}
     if os.environ.get('RUSTMAP_BROWSE_BROWSER_DIST'):env['MAP_WEB_DIST']=os.environ['RUSTMAP_BROWSE_BROWSER_DIST']
     s=Native(binary,work,work/'server.log',projects,env)
     def draft(path,filter=None):
@@ -98,9 +98,24 @@ def run(binary,work):
         assert rgba(dense_png).tobytes()==rgba(dense_reference).tobytes()
         assert 'features=22500 scanned_features=22500' in s.log.read_text(errors='replace')
         (work/'fgb-3d-dense.png').write_bytes(dense_png)
-        # Ordinary 2D keeps its distinct guard; a source-detail request
-        # must not weaken the existing bounded JSON/inspection contract.
-        assert s.call('/api/projects/dense-fgb'+xyz(['shape'],Z,X,Y))[0]==422
+        # PNG render-only now retries the typed bounded-decoder failure
+        # under physical RAM admission. Both composite and single layer
+        # entrypoints are independent of the MVT/JSON inspection contract.
+        def single(name,z=Z,x=X,y=Y):
+            return s.get(f'/api/projects/{name}/tiles/shape/{z}/{x}/{y}.png?renderer=cpu')[0]
+        def mvt(name,z=Z,x=X,y=Y):
+            return s.call(f'/api/projects/{name}/mvt/shape/{z}/{x}/{y}.pbf')
+        for z,x,y in [(Z,X,Y),(10,512,512)]:
+            before=s.log.read_text(errors='replace').count('features=22500 scanned_features=22500')
+            painted=s.get('/api/projects/dense-fgb'+xyz(['shape'],z,x,y))[0]
+            painted_oracle=s.get('/api/projects/dense-oracle'+xyz(['shape'],z,x,y))[0]
+            assert rgba(painted).getbbox() and rgba(painted).tobytes()==rgba(painted_oracle).tobytes(),z
+            assert rgba(single('dense-fgb',z,x,y)).tobytes()==rgba(single('dense-oracle',z,x,y)).tobytes(),z
+            assert rgba(s.get('/api/projects/dense-fgb'+wms(['shape'],z,x,y))[0]).tobytes()==rgba(s.get('/api/projects/dense-oracle'+wms(['shape'],z,x,y))[0]).tobytes(),z
+            assert s.log.read_text(errors='replace').count('features=22500 scanned_features=22500')>before
+            (work/f'fgb-2d-dense-z{z}.png').write_bytes(painted)
+        status,_,body,_=mvt('dense-fgb');assert status==422 and b'feature_budget' in body,(status,body[:300])
+        assert mvt('b')[0]==200
         assert s.get('/api/projects/dense-fgb'+q)[0]==dense_png
         # At z10 the very same originals remain in the source stream;
         # subpixel buildings are not enlarged to fabricate visibility.
@@ -120,15 +135,31 @@ def run(binary,work):
         s.json('/api/projects/dense-fgb',d,'PUT')
         assert rgba(s.get('/api/projects/dense-fgb'+q)[0]).tobytes()==rgba(s.get('/api/projects/dense-special'+q)[0]).tobytes()
         assert 'features=1 scanned_features=22500' in s.log.read_text(errors='replace')
-
+        assert rgba(tile('dense-fgb')).tobytes()==rgba(tile('dense-special')).tobytes()
+        # Author-selected 2D feature zoom must also survive streaming
+        # with all 22,500 physical records scanned but just one retained.
+        zd=draft('store:vector/dense.fgb')
+        zd['nodes'][0]['style']={**STYLE,'feature_zoom':{'field':'kind','default_range':[17,22],'categories':{'special':[0,22]}}}
+        s.json('/api/projects/dense-fgb',zd,'PUT')
+        before=s.log.read_text(errors='replace').count('features=1 scanned_features=22500')
+        for z,x,y in [(Z,X,Y),(10,512,512)]:
+            assert rgba(s.get('/api/projects/dense-fgb'+xyz(['shape'],z,x,y))[0]).tobytes()==rgba(s.get('/api/projects/dense-special'+xyz(['shape'],z,x,y))[0]).tobytes()
+        assert s.log.read_text(errors='replace').count('features=1 scanned_features=22500')>=before+2
 
         assert rgba(s.get('/api/projects/a'+wms(['shape'],Z,X,Y))[0]).tobytes()==rgba(s.get('/api/projects/oracle'+wms(['shape'],Z,X,Y))[0]).tobytes()
         sel={'op':'eq','column':'kind','value':'keep'};s.json('/api/projects/a',draft('store:vector/region.fgb',sel),'PUT');assert rgba(tile('a')).tobytes()==rgba(tile('filtered')).tobytes() and tile('b')==raw
+        # The complete world-index window scans all 100,002 features.
+        # The saved filter keeps one original polygon, not the first 20k.
+        before=s.log.read_text(errors='replace').count('features=1 scanned_features=100002')
+        wide=s.get('/api/projects/a'+xyz(['shape'],0,0,0))[0]
+        assert rgba(wide).tobytes()==rgba(s.get('/api/projects/filtered'+xyz(['shape'],0,0,0))[0]).tobytes()
+        assert s.log.read_text(errors='replace').count('features=1 scanned_features=100002')>before
         for bad in ['bad.fgb','unindexed.fgb','unsafe.fgb']:
             status,_,body,_=s.call('/api/projects/a',draft('store:vector/'+bad),'PUT');assert status>=400,(bad,status,body[:300])
         assert rgba(tile('a')).tobytes()==rgba(tile('filtered')).tobytes()
-        # Whole-world explicit failure, never return a silently truncated map.
-        status,_,body,_=s.call('/api/projects/b'+xyz(['shape'],0,0,0));assert status==422,(status,body[:300])
+        # Whole-world MVT keeps its bounded JSON decoder. Never return
+        # a silently truncated vector packet or affect the later PNG.
+        status,_,body,_=mvt('b',0,0,0);assert status==422 and b'feature_budget' in body,(status,body[:300])
         # Budget failure discards that worker; a later request must be complete.
         assert tile('b')==raw and rgba(tile('mercator')).tobytes()==rgba(reference).tobytes()
         # Upload the small indexed original without conversion or copies.
@@ -153,7 +184,7 @@ def run(binary,work):
     s=Native(binary,work,work/'restart.log',projects,env)
     try:assert tile('b')==raw
     finally:s.close()
-    metrics={'source_bytes':fgb.stat().st_size,'source_feature_count':100002,'same_original':True,'oracle_pixels_exact':True,'typed_filter_isolated':True,'wms_exact':True,'web_mercator_exact':True,'world_budget_explicit':True,'3d_pixels_exact':True,'dense_3d_count':dense_count,'dense_3d_oracle_exact':True,'dense_z10_oracle_exact':True,'dense_3d_filter_exact':True,'replacement_both_projects':True,'png_sha256':hashlib.sha256(raw).hexdigest()};print(json.dumps(metrics));(work/'metrics.json').write_text(json.dumps(metrics,indent=2))
+    metrics={'source_bytes':fgb.stat().st_size,'source_feature_count':100002,'same_original':True,'oracle_pixels_exact':True,'typed_filter_isolated':True,'wms_exact':True,'web_mercator_exact':True,'world_mvt_budget_explicit':True,'dense_2d_exact':True,'dense_2d_z10_exact':True,'dense_2d_single_wms_exact':True,'dense_2d_filter_zoom_exact':True,'wide_100002_filter_exact':True,'3d_pixels_exact':True,'dense_3d_count':dense_count,'dense_3d_oracle_exact':True,'dense_z10_oracle_exact':True,'dense_3d_filter_exact':True,'replacement_both_projects':True,'png_sha256':hashlib.sha256(raw).hexdigest()};print(json.dumps(metrics));(work/'metrics.json').write_text(json.dumps(metrics,indent=2))
 if __name__=='__main__':
     if len(sys.argv)>1 and sys.argv[1]=='--fixture':
         assert gdal is not None;make(pathlib.Path(sys.argv[2]),**json.loads(sys.argv[3]));sys.exit(0)

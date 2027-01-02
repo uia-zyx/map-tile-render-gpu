@@ -383,7 +383,7 @@ pub(super) async fn fetch_diagnostic_with_tile(app:&Shared,idx:usize,bbox:[f64;4
     fetch_group_diagnostic_with_tile(app,idx,bbox,zoom,mask_filter,fresh,memo,tile,None,None).await
 }
 pub(super) async fn fetch_group_diagnostic_with_tile(app:&Shared,idx:usize,bbox:[f64;4],zoom:Option<(&FeatureZoom,u8)>,mask_filter:Option<&MaskFilter>,fresh:bool,memo:Option<&FailureMemo>,tile:Option<map_tile_render_gpu::tile::Tile>,group:Option<&GroupBatch>,style:Option<&map_tile_render_gpu::geometry::Style>)->Result<geojson::GeoJson,SourceRenderFailure>{
-    fetch_vector_diagnostic_with_tile(app,idx,bbox,zoom,mask_filter,fresh,memo,tile,group,style).await?.into_json().map_err(|e|SourceRenderFailure::Fatal(fail(e)))
+    fetch_vector_diagnostic_with_tile(app,idx,bbox,zoom,mask_filter,fresh,memo,tile,group,style,false).await?.into_json().map_err(|e|SourceRenderFailure::Fatal(fail(e)))
 }
 fn query_context(app:&Shared,idx:usize,identity:SourceIdentity,bbox:[f64;4],zoom:Option<(&FeatureZoom,u8)>,mask_filter:Option<&MaskFilter>,tile:Option<map_tile_render_gpu::tile::Tile>,style:Option<&map_tile_render_gpu::geometry::Style>)->(QueryKey,Option<[f64;4]>,Option<sources::OverviewExtent>){
     let l=&app.layers[idx];let cache=&app.source_cache;
@@ -431,7 +431,7 @@ pub(super) async fn fetch_oblique_vector(app:&Shared,idx:usize,bbox:[f64;4],view
     if let Some(store)=layer.cfg.source_store.as_ref().filter(|s|detail&&s.is_shared_fgb()){
         let started=Instant::now();let cache=&app.source_cache;
         cache.queries.fetch_add(1,Ordering::Relaxed);
-        let (data,reservation)=store.fetch_fgb_detail(bbox,&super::admission::client_cancelled).await.map_err(|e|{
+        let (data,reservation)=store.fetch_fgb_detail(bbox,None,&super::admission::client_cancelled).await.map_err(|e|{
             if super::admission::client_cancelled(){return cancelled();}
             cache.failures.fetch_add(1,Ordering::Relaxed);
             super::observability::layer_stage("native_source_store",&layer.cfg.id,idx,started.elapsed(),"original_detail_error");
@@ -475,7 +475,7 @@ pub(super) async fn fetch_oblique_vector(app:&Shared,idx:usize,bbox:[f64;4],view
         }
     }
     if layer.cfg.source_store.is_some()||!super::tegola_live::required(app,layer){
-        return fetch_vector_diagnostic_with_tile(app,idx,bbox,zoom,None,false,Some(memo),Some(view),None,None).await.map(|raw|(raw,false));
+        return fetch_vector_diagnostic_with_tile(app,idx,bbox,zoom,None,false,Some(memo),Some(view),None,None,false).await.map(|raw|(raw,false));
     }
     let started=Instant::now();
     let runtime=super::tegola_live::active(app).map_err(SourceRenderFailure::Fatal)?;
@@ -525,15 +525,26 @@ pub(super) async fn fetch_oblique_vector(app:&Shared,idx:usize,bbox:[f64;4],view
     }
 }
 /// Render-only payload. Managed regional projects require an active Tegola generation; external direct sources remain uncached.
-pub(super) async fn fetch_vector_diagnostic_with_tile(app:&Shared,idx:usize,bbox:[f64;4],zoom:Option<(&FeatureZoom,u8)>,mask_filter:Option<&MaskFilter>,fresh:bool,memo:Option<&FailureMemo>,tile:Option<map_tile_render_gpu::tile::Tile>,group:Option<&GroupBatch>,style:Option<&map_tile_render_gpu::geometry::Style>)->Result<FetchedVector,SourceRenderFailure>{
+pub(super) async fn fetch_vector_diagnostic_with_tile(app:&Shared,idx:usize,bbox:[f64;4],zoom:Option<(&FeatureZoom,u8)>,mask_filter:Option<&MaskFilter>,fresh:bool,memo:Option<&FailureMemo>,tile:Option<map_tile_render_gpu::tile::Tile>,group:Option<&GroupBatch>,style:Option<&map_tile_render_gpu::geometry::Style>,allow_reserved:bool)->Result<FetchedVector,SourceRenderFailure>{
     let l = &app.layers[idx];
     let source_started = std::time::Instant::now();
     if let Some(store)=&l.cfg.source_store{
         let cache=&app.source_cache;
         cache.queries.fetch_add(1,Ordering::Relaxed);
-        let result=store.fetch(bbox,zoom).await;
+        // Preserve the cheap pooled read for ordinary windows. Only a
+        // typed decoder/row budget failure may retry through the complete
+        // physical-memory stream, and only a render-only caller that will
+        // actually retain the reservation in its scene may use that path.
+        // Overlays still need the independent bounded JSON merge contract.
+        let result=match store.fetch(bbox,zoom).await{
+            Ok(data)=>Ok((FetchedVector::plain(data),"direct_uncached")),
+            Err(e) if allow_reserved&&l.overlay.is_none()&&mask_filter.is_none()&&store.is_shared_fgb()&&e.downcast_ref::<SourceFailure>().is_some_and(|v|v.0==SourceFailureKind::FeatureBudget)=>{
+                store.fetch_fgb_detail(bbox,zoom,&super::admission::client_cancelled).await.map(|(data,lease)|(FetchedVector::reserved(data,lease),"render_detail_stream"))
+            },
+            Err(e)=>Err(e),
+        };
         return match result{
-            Ok(data)=>{cache.completed.fetch_add(1,Ordering::Relaxed);super::observability::layer_stage("native_source_store",&l.cfg.id,idx,source_started.elapsed(),"direct_uncached");Ok(FetchedVector::plain(data))},
+            Ok((data,stage))=>{cache.completed.fetch_add(1,Ordering::Relaxed);super::observability::layer_stage("native_source_store",&l.cfg.id,idx,source_started.elapsed(),stage);Ok(data)},
             Err(e)=>{cache.failures.fetch_add(1,Ordering::Relaxed);let kind=e.downcast_ref::<SourceFailure>().map(|v|v.0);let strict=if let Some(detail)=e.downcast_ref::<map_tile_render_gpu::data::native_store::NativeStoreError>(){super::ApiErrorData::typed(if detail.code=="duckdb_spatial_unavailable"{axum::http::StatusCode::SERVICE_UNAVAILABLE}else{axum::http::StatusCode::UNPROCESSABLE_ENTITY},detail.message,detail.code,detail.code=="duckdb_spatial_unavailable")}else{fail(e)}.at("native_source_store",Some(&l.cfg.id));match kind{Some(kind)=>Err(SourceRenderFailure::Recoverable{kind,source_idx:idx,strict}),None=>Err(SourceRenderFailure::Fatal(strict))}}
         };
     }
@@ -576,7 +587,7 @@ pub(super) async fn fetch_vector_diagnostic_with_tile(app:&Shared,idx:usize,bbox
         // On detailed tiles/inspector/mask/hybrid paths retain the historical
         // bounded WKB/JSON contract. A failed group probe uses this same
         // direct-child path; neither parent nor group cap is expanded.
-        if style.is_some() && l.overlay.is_none() && mask_filter.is_none() && tile.is_some_and(|t|t.z<=12) {
+        if allow_reserved && style.is_some() && l.overlay.is_none() && mask_filter.is_none() && tile.is_some_and(|t|t.z<=12) {
             sources::postgis_composite_render_data(dsn,&binding.table,bbox,tight,binding.filter.as_ref(),zoom,simplify,overview_bbox_area).await
         }else{
             sources::postgis_composite_data(dsn,&binding.table,bbox,tight,binding.filter.as_ref(),zoom,simplify,overview_bbox_area).await

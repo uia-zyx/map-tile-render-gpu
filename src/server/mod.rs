@@ -809,7 +809,7 @@ impl App {
                             id,
                             bbox,
                             s.feature_zoom.as_ref().map(|r| (r, tile.z)),
-                            None,fresh,None,Some(tile),None,Some(&s),
+                            None,fresh,None,Some(tile),None,Some(&s),true,
                         )
                         .await?;
                         Some(j)
