@@ -40,7 +40,8 @@ fail_projects=False
 search_fixture=False
 def store_file(path,name,kind,ready=True):
  token='store:'+path;return dict(id=token,path=token,name=name,kind=kind,size_bytes=32768,ready=ready,import_required=not ready)
-original_store=[store_file('vector/city.geojson','city.geojson','geojson'), store_file('vector/parks.geojson','parks.geojson','geojson'),store_file('raster/terrain.tif','terrain.tif','geotiff'),store_file('osm/world.osm.pbf','world.osm.pbf','osm_pbf',False)]
+original_store=[store_file('vector/city.geojson','city.geojson','geojson'), store_file('vector/parks.geojson','parks.geojson','geojson'),store_file('raster/terrain.tif','terrain.tif','geotiff'),store_file('vector/world.osm.pbf','world.osm.pbf','osm_pbf',False)]
+original_store += [store_file(f'data/batch/item-{i:02}.geojson',f'item-{i:02}.geojson','geojson') for i in range(30)]
 store=copy.deepcopy(original_store)
 def route(r):
  global state
@@ -56,11 +57,24 @@ def route(r):
    name=parse_qs(u.query)['name'][0]
    assert q.post_data_buffer==b'{"type":"FeatureCollection","features":[]}'
    item=store_file('data/'+name,name,'geojson');store.append(item);calls.append(('UPLOAD',name));r.fulfill(json=item);return
+  # Explorer must never fetch the legacy full recursive inventory.
+  raise AssertionError('unexpected legacy catalog request')
+ if path=='/api/store/browse':
   from urllib.parse import parse_qs
-  after=parse_qs(u.query).get('after',[None])[0]
-  start=next((i+1 for i,f in enumerate(store) if f['path']==after),0)
-  page=store[start:start+2];calls.append(('LIST',after))
-  r.fulfill(json={'files':page,'total':len(store),'next_cursor':page[-1]['path'] if start+2<len(store) else None});return
+  params=parse_qs(u.query);folder=params.get('folder',[''])[0];term=params.get('q',[''])[0].lower();after=params.get('after',[None])[0];limit=int(params['limit'][0]);assert limit==12
+  entries={}
+  for f in store:
+   relative=f['path'][6:]
+   if term:
+    if term in relative.lower():entries['f:'+f['path']]={'kind':'file','file':f}
+    continue
+   prefix=folder+'/' if folder else ''
+   if not relative.startswith(prefix):continue
+   tail=relative[len(prefix):];first,sep,_=tail.partition('/')
+   if sep:entries['d:'+prefix+first]={'kind':'folder','name':first,'path':prefix+first}
+   else:entries['f:'+f['path']]={'kind':'file','file':f}
+  ordered=sorted(entries);keys=[x for x in ordered if after is None or x>after];page=keys[:limit];calls.append(('LIST',folder,term,after,len(page)))
+  r.fulfill(json={'entries':[entries[x] for x in page],'total':len(ordered),'next_cursor':page[-1] if len(keys)>limit else None});return
  if path=='/api/store/pbf/resolve':
   from urllib.parse import parse_qs
   token=parse_qs(u.query)['path'][0];calls.append(('RESOLVE',token));r.fulfill(json={'prepared':{'generation':'test-generation','match_kind':'merged_input','tables':[{'source_id':'fixture-db','table_id':'roads','geometry_type':'line'}]}});return
@@ -120,6 +134,12 @@ with sync_playwright() as pw:
   assert any(call[0]=='SNAPSHOT_PLAN' and call[1]['max_bytes']==1024**3 and len(call[1]['layer_ids'])==3 for call in calls),calls
   p.screenshot(path=str(out/f'{width}-snapshot-budget.png'))
   disclosure.locator('summary').first.click()
+  # Navigate a large folder without fetching every page, then back.
+  e.get_by_role('button',name='data',exact=False).click();e.get_by_role('button',name='batch',exact=False).click()
+  e.get_by_role('button',name='item-00.geojson',exact=False).wait_for();assert e.locator('.store-row').count()==12
+  e.get_by_role('button',name='Следующая страница').click();e.get_by_role('button',name='item-12.geojson',exact=False).wait_for();assert e.locator('.store-row').count()==12
+  e.get_by_role('button',name='Предыдущая страница').click();e.get_by_role('button',name='item-00.geojson',exact=False).wait_for()
+  e.get_by_role('navigation',name='Путь к папке').get_by_role('button',name='store',exact=True).click()
   e.get_by_role('button',name='vector',exact=False).click()
   e.get_by_role('button',name='city.geojson',exact=False).click()
   assert e.get_by_role('button',name='Добавить в проект').is_enabled()
@@ -150,7 +170,8 @@ with sync_playwright() as pw:
   e.locator('input[type=file]').set_input_files({'name':'uploaded.geojson','mimeType':'application/geo+json','buffer':b'{"type":"FeatureCollection","features":[]}'})
   e.get_by_role('button',name='uploaded.geojson',exact=False).wait_for()
   assert any(x==('UPLOAD','uploaded.geojson') for x in calls),calls
-  assert any(call[0]=='LIST' and call[1] for call in calls),calls
+  assert any(call[0]=='LIST' and call[3] for call in calls),calls
+  assert all(call[4]<=12 for call in calls if call[0]=='LIST'),calls
   e.get_by_role('button',name='uploaded.geojson',exact=False).click()
   assert e.get_by_role('button',name='Добавить в проект').is_enabled()
   p.screenshot(path=str(out/f'{width}-upload.png'))

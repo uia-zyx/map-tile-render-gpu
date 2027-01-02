@@ -1508,6 +1508,7 @@ async fn scoped_save_draft(
 pub fn active_storage_router(store: ProjectStore) -> Router {
     Router::new()
         .route("/api/store/files",get(shared_store::list).post(shared_store_upload::upload))
+        .route("/api/store/browse",get(shared_store::browse))
         .route("/api/projects/{id}/assets", get(scoped_list_assets))
         .route("/api/projects/{id}/assets/import", post(upload_dataset))
         .route("/api/projects/{id}/assets/inspect", post(inspect_dataset))

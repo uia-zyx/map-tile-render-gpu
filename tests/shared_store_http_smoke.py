@@ -22,6 +22,7 @@ write(out/'config.json',{'renderer':'cpu','layers':[{'id':'base','title':'base',
 with socket.socket() as sock:sock.bind(('127.0.0.1',0));port=sock.getsockname()[1]
 base=f'http://127.0.0.1:{port}';env={k:v for k,v in os.environ.items() if not k.startswith('MAP_')}
 env.update(MAP_CONFIG=str(out/'config.json'),MAP_PROJECTS_DIR=str(projects),MAP_SHARED_STORE_ROOT=str(store),MAP_RENDERER='cpu',MAP_OBLIQUE_BACKEND='cpu',MAP_BIND=f'127.0.0.1:{port}',MAP_AI_ENABLE='0',MAP_LOG_LEVEL='debug',MAP_DISK_TILE_CACHE_MODE='off')
+if os.environ.get('RUSTMAP_BROWSE_BROWSER_DIST'):env['MAP_WEB_DIST']=os.environ['RUSTMAP_BROWSE_BROWSER_DIST']
 results={}
 def call(path,method='GET',payload=None,expected=200):
     body=json.dumps(payload).encode() if payload is not None else None
@@ -55,6 +56,17 @@ try:
     assert len(files)==4 and len({f['path'] for f in files})==4,files
     assert all(f['ready'] for f in files if f['kind']!='osm_pbf')
     assert any(not f['ready'] and f['import_required'] for f in files if f['kind']=='osm_pbf')
+    # New folder-first endpoint only returns one page; it never includes
+    # private namespaces and supports a case-insensitive global search.
+    def browse(**query):return json.loads(call('/api/store/browse?'+urlencode(query))[0])
+    root_page=browse();assert [r['name'] for r in root_page['entries']]==['data','raster','vector'],root_page
+    assert root_page['total']==3
+    vector=browse(folder='vector',limit=1);assert vector['total']==2 and vector['entries'][0]['file']['name']=='buildings.geojson',vector
+    tail=browse(folder='vector',limit=1,after=vector['next_cursor']);assert tail['entries'][0]['file']['name']=='region.osm.pbf' and tail['next_cursor'] is None,tail
+    assert browse(q='ORTHO',folder='vector')['entries'][0]['file']['name']=='ortho.tif'
+    call('/api/store/browse?'+urlencode({'folder':'../projects'}),expected=400)
+    call('/api/store/browse?'+urlencode({'folder':'projects'}),expected=400)
+    call('/api/store/browse?'+urlencode({'folder':'vector/missing'}),expected=404)
     results['catalog']=files
     srcs=[{'kind':'asset','id':'buildings','path':'store:vector/buildings.geojson'},{'kind':'asset','id':'ortho','path':'store:raster/ortho.tif'}]
     nodes=[{'kind':'layer','id':'building-layer','source_id':'buildings','title':'Buildings','style':{'fill':[.7,.3,.2,1],'scene3d':{'role':'building','fixed_height_m':8,'source_detail':True}}},{'kind':'layer','id':'photo','source_id':'ortho','title':'Ortho','style':{}}]
@@ -82,8 +94,47 @@ try:
     t1=tile('a');assert t1==tile('b') and t1!=t0
     results['replacement_sha256']=hashlib.sha256(t1).hexdigest()
     assert not list(projects.rglob('*.tif')) and not list(projects.rglob('*.geojson'))
+    # Real >100k on-disk filenames, not a precomputed fake API response.
+    # The temporary directory is owned by this smoke test and removed after
+    # the check. Empty files intentionally test catalog, not parsing geometry.
+    import tempfile
+    with tempfile.TemporaryDirectory(prefix='archive-',dir=store/'data') as directory:
+        folder='data/'+Path(directory).name
+        for i in range(100_005):
+            (Path(directory)/f'item-{i:06}.geojson').touch()
+        started=time.monotonic();first=browse(folder=folder);first_seconds=time.monotonic()-started
+        assert first['total']==100_005 and len(first['entries'])==12 and first['entries'][0]['file']['name']=='item-000000.geojson',first
+        last=browse(folder=folder,after='f:store:'+folder+'/item-099999.geojson')
+        assert last['total']==100_005 and len(last['entries'])==5 and last['next_cursor'] is None,last
+        started=time.monotonic();search=browse(q='ITEM-100004.GEOJSON');search_seconds=time.monotonic()-started
+        assert search['total']==1 and search['entries'][0]['file']['name']=='item-100004.geojson',search
+        raw,_=call('/api/store/files?limit=1');legacy=json.loads(raw);assert legacy['total']==100_009 and len(legacy['files'])==1 and legacy['next_cursor'],legacy
+        assert len(browse()['entries'])==3
+        results['large_catalog']={'files':100_005,'first_page_rows':12,'last_page_rows':5,'global_search_matches':1,'first_page_seconds':first_seconds,'search_seconds':search_seconds,'legacy_response_bytes':len(raw)}
+        if os.environ.get('RUSTMAP_BROWSE_BROWSER_DIST'):
+            # Optional end-to-end browser proof using the actual Rust API,
+            # not the mocked responsive Explorer contract test.
+            from playwright.sync_api import sync_playwright
+            with sync_playwright() as pw:
+                browser=pw.chromium.launch(executable_path=os.environ.get('CHROME_PATH','/usr/bin/chromium'),args=['--no-sandbox','--disable-dev-shm-usage','--disable-webgl','--disable-webgl2'])
+                page=browser.new_page(viewport={'width':390,'height':844},color_scheme='dark')
+                requests=[];errors=[];page.on('request',lambda r:requests.append(r.url));page.on('pageerror',lambda e:errors.append(str(e)))
+                page.goto(base+'/studio?project=a&lang=ru&workspace=data');e=page.get_by_role('region',name='Хранилище файлов')
+                e.get_by_role('button',name='data',exact=False).click();e.get_by_role('button',name=Path(directory).name,exact=False).click()
+                e.get_by_role('button',name='item-000000.geojson',exact=False).wait_for(timeout=30000);assert e.locator('.store-row').count()==12
+                page.screenshot(path=str(out/'browse-real-390-page1.png'))
+                e.get_by_role('button',name='Следующая страница').click();e.get_by_role('button',name='item-000012.geojson',exact=False).wait_for(timeout=30000);assert e.locator('.store-row').count()==12
+                e.get_by_role('textbox',name='Поиск файлов').fill('ITEM-100004.GEOJSON');e.get_by_role('button',name='item-100004.geojson',exact=False).wait_for(timeout=30000);assert e.locator('.store-row').count()==1
+                page.screenshot(path=str(out/'browse-real-390-search.png'))
+                assert not any('/api/store/files?' in r for r in requests),requests
+                assert page.evaluate('document.documentElement.scrollWidth <= innerWidth+1') and not errors,errors
+                results['large_catalog']['actual_browser_browse_requests']=sum('/api/store/browse?' in r for r in requests)
+                browser.close()
+
 finally:stop(p)
 p=start(public=True)
-try:call('/api/store/files',expected=403)
+try:
+    call('/api/store/files',expected=403)
+    call('/api/store/browse',expected=403)
 finally:stop(p)
 write(out/'metrics.json',results);print(json.dumps(results,indent=2))
