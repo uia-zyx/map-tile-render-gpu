@@ -98,7 +98,7 @@ use axum::{
 use lru::LruCache;
 use map_tile_render_gpu::{
     blend::BlendMode,
-    geometry::{CpuPolygonOutput, Scene, Style},
+    geometry::{CpuGeometryOutput, Scene, Style},
     gpu::{cpu, cpu_masked, png, Gpu},
     hillshade::HillshadeSettings,
     labels,
@@ -867,9 +867,9 @@ impl App {
                             geometry_style.fill[3] = 0.;
                         }
                         let (verts, ordered_raster)=if !gpu{
-                            match scene.cpu_polygon_output(tile,&geometry_style,mask_id)?{
-                                CpuPolygonOutput::Mesh(v)=>(v,None),
-                                CpuPolygonOutput::Raster(r)=>(Vec::new(),Some(r)),
+                            match scene.cpu_geometry_output(tile,&geometry_style,mask_id)?{
+                                CpuGeometryOutput::Mesh(v)=>(v,None),
+                                CpuGeometryOutput::Raster(r)=>(Vec::new(),Some(r)),
                             }
                         }else if backend=="cuda"{(scene.vertices_masked_dense_polygons(tile,&geometry_style,mask_id)?,None)}
                         else{(scene.vertices_masked(tile,&geometry_style,mask_id)?,None)};
