@@ -13,9 +13,14 @@ Z,X,Y=15,16384,16384
 POLYGONS=[[[.001,-.002],[.004,-.002],[.004,-.005],[.001,-.005],[.001,-.002]],[[.006,-.002],[.008,-.002],[.008,-.005],[.006,-.005],[.006,-.002]]]
 STYLE={'fill':[.25,.7,.25,1],'stroke':[.05,.2,.05,1],'width':2,'generalize':False}
 
-def make(path, indexed=True, remote=0, epsg=4326, rings=None):
+def dense_rings(count):
+    for i in range(count):
+        x=.0003+(i%150)*.00006;y=-.0003-(i//150)*.00006;d=.00004
+        yield [[x,y],[x+d,y],[x+d,y-d],[x,y-d],[x,y]],('special' if i==0 else 'building')
+
+def make(path, indexed=True, remote=0, epsg=4326, rings=None, dense=0):
     if gdal is None:
-        subprocess.run(["/usr/bin/python3",__file__,"--fixture",str(path),json.dumps(dict(indexed=indexed,remote=remote,epsg=epsg,rings=rings))],check=True);return
+        subprocess.run(["/usr/bin/python3",__file__,"--fixture",str(path),json.dumps(dict(indexed=indexed,remote=remote,epsg=epsg,rings=rings,dense=dense))],check=True);return
     ds=ogr.GetDriverByName('FlatGeobuf').CreateDataSource(str(path));s=osr.SpatialReference();s.ImportFromEPSG(epsg);s.SetAxisMappingStrategy(osr.OAMS_TRADITIONAL_GIS_ORDER)
     layer=ds.CreateLayer('data',s,ogr.wkbPolygon,options=['SPATIAL_INDEX=' + ('YES' if indexed else 'NO')]);layer.CreateField(ogr.FieldDefn('kind',ogr.OFTString))
     source=osr.SpatialReference();source.ImportFromEPSG(4326);source.SetAxisMappingStrategy(osr.OAMS_TRADITIONAL_GIS_ORDER)
@@ -25,6 +30,7 @@ def make(path, indexed=True, remote=0, epsg=4326, rings=None):
         if transform:assert g.Transform(transform)==0
         f.SetGeometry(g);assert layer.CreateFeature(f)==0
     for ring,kind in (list(zip(POLYGONS,['keep','other'])) if rings is None else rings):write(ring,kind)
+    for ring,kind in dense_rings(dense):write(ring,kind)
     for i in range(remote):
         x=60+(i%500)*.0001;y=30+(i//500)*.0001;d=.00004
         write([[x,y],[x+d,y],[x+d,y+d],[x,y+d],[x,y]],'far')
@@ -76,6 +82,46 @@ def run(binary,work):
         q=f'/tiles3d/{Z}/{X}/{Y}.png?dem=off&quality=performance&tilt=45&azimuth=135&layers=shape'
         d1=s.get('/api/projects/three-d-fgb'+q)[0];d2=s.get('/api/projects/three-d-oracle'+q)[0];assert rgba(d1).tobytes()==rgba(d2).tobytes() and len(set(rgba(d1).getdata()))>1
         (work/'fgb-3d.png').write_bytes(d1)
+        # Actual dense source-detail window crosses the old 20k row guard.
+        # Full original geometry must match the independent GeoJSON oracle.
+        dense_count=22500
+        make(store/'vector'/'dense.fgb',rings=[],dense=dense_count)
+        dense_geo=store/'vector'/'dense.geojson'
+        dense_geo.write_text(json.dumps(geo(list(dense_rings(dense_count))),separators=(',',':')))
+        assert dense_geo.stat().st_size < 8*1024*1024
+        for name,path in [('dense-fgb','dense.fgb'),('dense-oracle','dense.geojson')]:
+            add(name,'store:vector/'+path);d=draft('store:vector/'+path)
+            d['nodes'][0]['style']={**STYLE,'scene3d':{'role':'building','fixed_height_m':4,'source_detail':True,'color':[80,110,150]}}
+            s.json('/api/projects/'+name,d,'PUT')
+        dense_png=s.get('/api/projects/dense-fgb'+q)[0]
+        dense_reference=s.get('/api/projects/dense-oracle'+q)[0]
+        assert rgba(dense_png).tobytes()==rgba(dense_reference).tobytes()
+        assert 'features=22500 scanned_features=22500' in s.log.read_text(errors='replace')
+        (work/'fgb-3d-dense.png').write_bytes(dense_png)
+        # Ordinary 2D keeps its distinct guard; a source-detail request
+        # must not weaken the existing bounded JSON/inspection contract.
+        assert s.call('/api/projects/dense-fgb'+xyz(['shape'],Z,X,Y))[0]==422
+        assert s.get('/api/projects/dense-fgb'+q)[0]==dense_png
+        # At z10 the very same originals remain in the source stream;
+        # subpixel buildings are not enlarged to fabricate visibility.
+        q10=q.replace(f'/{Z}/{X}/{Y}.png','/10/512/512.png')
+        low=s.get('/api/projects/dense-fgb'+q10)[0]
+        assert rgba(low).tobytes()==rgba(s.get('/api/projects/dense-oracle'+q10)[0]).tobytes()
+        (work/'fgb-3d-dense-z10.png').write_bytes(low)
+        # Filtering after reading over 20k rows must not silently stop at
+        # the previous limit. Only the single special building is retained.
+        (store/'vector'/'dense-special.geojson').write_text(json.dumps(geo([next(dense_rings(1))]),separators=(',',':')))
+        add('dense-special','store:vector/dense-special.geojson')
+        d=draft('store:vector/dense-special.geojson')
+        d['nodes'][0]['style']={**STYLE,'scene3d':{'role':'building','fixed_height_m':4,'source_detail':True,'color':[80,110,150]}}
+        s.json('/api/projects/dense-special',d,'PUT')
+        d=draft('store:vector/dense.fgb',{'op':'eq','column':'kind','value':'special'})
+        d['nodes'][0]['style']={**STYLE,'scene3d':{'role':'building','fixed_height_m':4,'source_detail':True,'color':[80,110,150]}}
+        s.json('/api/projects/dense-fgb',d,'PUT')
+        assert rgba(s.get('/api/projects/dense-fgb'+q)[0]).tobytes()==rgba(s.get('/api/projects/dense-special'+q)[0]).tobytes()
+        assert 'features=1 scanned_features=22500' in s.log.read_text(errors='replace')
+
+
         assert rgba(s.get('/api/projects/a'+wms(['shape'],Z,X,Y))[0]).tobytes()==rgba(s.get('/api/projects/oracle'+wms(['shape'],Z,X,Y))[0]).tobytes()
         sel={'op':'eq','column':'kind','value':'keep'};s.json('/api/projects/a',draft('store:vector/region.fgb',sel),'PUT');assert rgba(tile('a')).tobytes()==rgba(tile('filtered')).tobytes() and tile('b')==raw
         for bad in ['bad.fgb','unindexed.fgb','unsafe.fgb']:
@@ -107,7 +153,7 @@ def run(binary,work):
     s=Native(binary,work,work/'restart.log',projects,env)
     try:assert tile('b')==raw
     finally:s.close()
-    metrics={'source_bytes':fgb.stat().st_size,'source_feature_count':100002,'same_original':True,'oracle_pixels_exact':True,'typed_filter_isolated':True,'wms_exact':True,'web_mercator_exact':True,'world_budget_explicit':True,'3d_pixels_exact':True,'replacement_both_projects':True,'png_sha256':hashlib.sha256(raw).hexdigest()};print(json.dumps(metrics));(work/'metrics.json').write_text(json.dumps(metrics,indent=2))
+    metrics={'source_bytes':fgb.stat().st_size,'source_feature_count':100002,'same_original':True,'oracle_pixels_exact':True,'typed_filter_isolated':True,'wms_exact':True,'web_mercator_exact':True,'world_budget_explicit':True,'3d_pixels_exact':True,'dense_3d_count':dense_count,'dense_3d_oracle_exact':True,'dense_z10_oracle_exact':True,'dense_3d_filter_exact':True,'replacement_both_projects':True,'png_sha256':hashlib.sha256(raw).hexdigest()};print(json.dumps(metrics));(work/'metrics.json').write_text(json.dumps(metrics,indent=2))
 if __name__=='__main__':
     if len(sys.argv)>1 and sys.argv[1]=='--fixture':
         assert gdal is not None;make(pathlib.Path(sys.argv[2]),**json.loads(sys.argv[3]));sys.exit(0)

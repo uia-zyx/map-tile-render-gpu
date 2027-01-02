@@ -43,6 +43,7 @@ const DETAIL_PAGE_ROWS:i32=256;
 const DETAIL_QUERY_TIMEOUT:Duration=Duration::from_secs(300);
 pub struct LargeTileBudget{_header:tokio::sync::OwnedSemaphorePermit,_extra:Option<tokio::sync::OwnedSemaphorePermit>,original_detail:bool}
 impl LargeTileBudget{
+    pub(crate) fn from_detail(retained:tokio::sync::OwnedSemaphorePermit)->Arc<Self>{Arc::new(Self{_header:retained,_extra:None,original_detail:true})}
     pub(crate) fn detail_vertex_limit(&self)->Option<usize>{
         // Retained source reservation covers exact WKB, decoded coordinates,
         // sorting, triangulation, feature/part metadata and the spatial tree.
@@ -131,7 +132,7 @@ fn detail_memory_matches_capacity_and_usage_at_each_ancestor(){
     assert_eq!(detail_memory_at(p,"0::/",info),(Some(16384),Some(12288)));
 }
 
-fn detail_pool()->(Arc<tokio::sync::Semaphore>,usize){
+pub(crate) fn detail_pool()->(Arc<tokio::sync::Semaphore>,usize){
     static POOL:OnceLock<(Arc<tokio::sync::Semaphore>,usize)>=OnceLock::new();
     POOL.get_or_init(||{
         let (total,available)=detail_memory();
@@ -144,7 +145,7 @@ fn detail_pool()->(Arc<tokio::sync::Semaphore>,usize){
         }else{(large_pool(),LARGE_TOTAL_RESERVATION_MIB)}
     }).clone()
 }
-fn detail_reserve(pool:&Arc<tokio::sync::Semaphore>,mib:usize)->Result<tokio::sync::OwnedSemaphorePermit>{
+pub(crate) fn detail_reserve(pool:&Arc<tokio::sync::Semaphore>,mib:usize)->Result<tokio::sync::OwnedSemaphorePermit>{
     if mib!=0{
         if let Some(available)=detail_memory().1{
             if mib>available/2{return Err(detail_reject(format!("original 3D source memory admission requires {mib} MiB; available physical/cgroup memory {available} MiB")));}

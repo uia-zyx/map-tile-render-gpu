@@ -122,35 +122,101 @@ impl FgbWorker{
   let output=BufReader::new(child.stdout.take().context("missing FlatGeobuf output")?);
   Ok(Self{_child:child,input,output,_temp:temp})
  }
- async fn query(&mut self,path:&Path,bbox:[f64;4])->Result<(Vec<NativeRow>,bool)>{
-  let request=serde_json::to_vec(&json!({"path":path.to_str().context("FlatGeobuf path must be UTF-8")?,"bbox":bbox}))?;
+ async fn request(&mut self,value:Value)->Result<()>{
+  let request=serde_json::to_vec(&value)?;
   if request.len()>=16384{return Err(budget())}
   self.input.write_all(&request).await.map_err(|_|unavailable())?;
   self.input.write_all(b"\n").await.map_err(|_|unavailable())?;
   self.input.flush().await.map_err(|_|unavailable())?;
+  Ok(())
+ }
+ async fn line(&mut self,limit:usize)->Result<Vec<u8>>{
   let mut output=Vec::new();
   loop{
    let buf=self.output.fill_buf().await.map_err(|_|unavailable())?;
    if buf.is_empty(){return Err(native_error("shared_fgb_read","FlatGeobuf window read failed"))}
    let end=buf.iter().position(|v|*v==b'\n');let n=end.unwrap_or(buf.len());
-   if output.len().saturating_add(n)>MAX_WIRE{return Err(budget())}
+   if output.len().saturating_add(n)>limit{return Err(budget())}
    output.extend_from_slice(&buf[..n]);self.output.consume(n+usize::from(end.is_some()));
    if end.is_some(){break}
   }
+  Ok(output)
+ }
+ async fn query(&mut self,path:&Path,bbox:[f64;4])->Result<(Vec<NativeRow>,bool)>{
+  self.request(json!({"path":path.to_str().context("FlatGeobuf path must be UTF-8")?,"bbox":bbox})).await?;
+  let output=self.line(MAX_WIRE).await?;
   #[derive(Deserialize)]struct Response{ok:bool,rows:Option<Vec<[String;3]>>,code:Option<String>,#[serde(default)]retire:bool}
   let r:Response=serde_json::from_slice(&output).map_err(|_|native_error("shared_fgb_read","FlatGeobuf window read failed"))?;
   if !r.ok{return Err(if r.code.as_deref()==Some("budget"){budget()}else{native_error("shared_fgb_read","FlatGeobuf window read failed")})}
   let rows=r.rows.context("missing FlatGeobuf rows")?.into_iter().map(|[id,hex,properties]|Ok(NativeRow{id,wkb:unhex(&hex)?,properties})).collect::<Result<Vec<_>>>()?;
   Ok((rows,r.retire))
  }
+ /// Retain the complete original geometry under the same process-wide
+ /// physical RAM admission as original-detail PostGIS. Python emits one
+ /// bounded row at a time; it never materializes the entire window.
+ async fn detail(&mut self,path:&Path,bbox:[f64;4],filter:Option<&FilterExpr>,cancelled:&(dyn Fn()->bool+Send+Sync))->Result<(GeoJson,Arc<crate::sources::LargeTileBudget>)>{
+  use crate::sources::{detail_pool,detail_reserve,LargeTileBudget};
+  const MIB:usize=1024*1024;
+  let (pool,capacity)=detail_pool();
+  let scratch_mib=(capacity/16).max(1);
+  let scratch=detail_reserve(&pool,scratch_mib)?;
+  let limit=(scratch_mib.saturating_mul(MIB)/32).min(MAX_WIRE);
+  if limit<256{return Err(budget())}
+  let mut retained=detail_reserve(&pool,0)?;
+  self.request(json!({"path":path.to_str().context("FlatGeobuf path must be UTF-8")?,"bbox":bbox,"stream_max":limit})).await?;
+  #[derive(Deserialize)]#[serde(deny_unknown_fields)]
+  struct Packet{row:Option<[String;3]>,ok:Option<bool>,count:Option<usize>,retire:Option<bool>,code:Option<String>}
+  let mut scanned=0usize;let mut points=0usize;let mut charge=0usize;let mut seen=HashSet::new();let mut features=Vec::new();
+  loop{
+   if cancelled(){return Err(timed_out())}
+   let raw=self.line(limit).await?;
+   let p:Packet=serde_json::from_slice(&raw).map_err(|_|native_error("shared_fgb_read","FlatGeobuf window read failed"))?;
+   if p.ok==Some(false){return Err(if p.code.as_deref()==Some("budget"){budget()}else{native_error("shared_fgb_read","FlatGeobuf window read failed")})}
+   let Some([id,hex,raw_props])=p.row else{
+    ensure!(p.ok==Some(true)&&p.count==Some(scanned)&&p.retire==Some(true)&&p.code.is_none(),"incomplete FlatGeobuf window receipt");
+    break
+   };
+   ensure!(p.ok.is_none()&&p.count.is_none()&&p.retire.is_none()&&p.code.is_none(),"invalid FlatGeobuf row packet");
+   scanned=scanned.checked_add(1).ok_or_else(budget)?;
+   ensure!(!id.is_empty()&&id.len()<=256&&!id.chars().any(char::is_control),"invalid native source feature identity");
+   ensure!(raw_props.len()<=64*1024,"native source properties exceed per-feature budget");
+   // IDs are tracked even for filtered-out features. Charge this index
+   // too, rather than allowing unlimited scanned IDs outside admission.
+   charge=charge.checked_add(128+id.len()).ok_or_else(budget)?;
+   retained.merge(detail_reserve(&pool,charge.div_ceil(MIB).saturating_sub(retained.num_permits()))?);
+   seen.try_reserve(1).map_err(|_|budget())?;
+   ensure!(seen.insert(id.clone()),"duplicate native source feature identity");
+   let props:serde_json::Map<String,Value>=serde_json::from_str(&raw_props).map_err(|_|anyhow!("native source properties must be a JSON object"))?;
+   if !filter.is_none_or(|f|matches_filter(f,&props)){continue}
+   let row_charge=raw.len().checked_mul(16).and_then(|v|v.checked_add(1024)).ok_or_else(budget)?;
+   // Protocol line and transient decoded row are covered by scratch.
+   let wkb=unhex(&hex)?;
+   let (geometry,n,_)=crate::postgis_wkb::decode_exact(&wkb).map_err(|_|anyhow!("invalid or unsupported native WGS84 geometry"))?;
+   if !geometry_intersects(&geometry,bbox){continue}
+   points=points.checked_add(n).ok_or_else(budget)?;
+   charge=charge.checked_add(row_charge).ok_or_else(budget)?;
+   retained.merge(detail_reserve(&pool,charge.div_ceil(MIB).saturating_sub(retained.num_permits()))?);
+   features.try_reserve(1).map_err(|_|budget())?;
+   features.push(Feature{id:Some(Id::String(id)),geometry:Some(geometry),properties:Some(props),..Default::default()});
+  }
+  if cancelled(){return Err(timed_out())}
+  features.sort_by(|a,b|match (&a.id,&b.id){(Some(Id::String(a)),Some(Id::String(b)))=>a.cmp(b),_=>std::cmp::Ordering::Equal});
+  tracing::info!(target:"map_tile_render_gpu::native_store",features=features.len(),scanned_features=scanned,vertices=points,retained_mib=retained.num_permits(),"FlatGeobuf original detail stream");
+  drop(seen);drop(scratch);
+  Ok((collection(features),LargeTileBudget::from_detail(retained)))
+ }
+
 }
-async fn fgb_query(path:&Path,bbox:[f64;4])->Result<Vec<NativeRow>>{
+fn fgb_slot()->&'static Mutex<Option<FgbWorker>>{
  static POOL:OnceLock<[Mutex<Option<FgbWorker>>;2]>=OnceLock::new();
  static NEXT:AtomicUsize=AtomicUsize::new(0);
  let pool=POOL.get_or_init(||[Mutex::new(None),Mutex::new(None)]);
- let slot=NEXT.fetch_add(1,Ordering::Relaxed)%pool.len();
+ &pool[NEXT.fetch_add(1,Ordering::Relaxed)%pool.len()]
+}
+async fn fgb_query(path:&Path,bbox:[f64;4])->Result<Vec<NativeRow>>{
+ let slot=fgb_slot();
  timeout(DEADLINE,async{
-  let mut guard=pool[slot].lock().await;
+  let mut guard=slot.lock().await;
   let mut worker=match guard.take(){Some(w)=>w,None=>FgbWorker::spawn()?};
   // Worker is owned by this future, so timeout/cancellation/error kills
   // it; a partial line can never be reused by an unrelated request.
@@ -168,6 +234,25 @@ impl SourceStoreConfig{
   Ok(Self{revision:identity.fingerprint.clone(),filter:None,user_env:None,password_env:None,runtime:Some(Arc::new(Runtime::SharedFgb{path,identity}))})
  }
  pub fn is_shared_fgb(&self)->bool{matches!(self.runtime.as_deref(),Some(Runtime::SharedFgb{..}))}
+
+ /// Whole-feature 3D only. Ordinary 2D and JSON inspection retain their
+ /// independent bounded decoder; the original-detail scene owns this lease.
+ pub async fn fetch_fgb_detail(&self,bbox:[f64;4],cancelled:&(dyn Fn()->bool+Send+Sync))->Result<(GeoJson,Arc<crate::sources::LargeTileBudget>)>{
+  ensure!(valid_bounds(bbox),"invalid source bounding box");
+  let Some(Runtime::SharedFgb{path,identity})=self.runtime.as_deref() else{anyhow::bail!("expected shared FlatGeobuf")};
+  if !identity.unchanged(){return Err(revision_changed())}
+  let slot=fgb_slot();
+  let result=timeout(Duration::from_secs(300),async{
+   let mut guard=slot.lock().await;
+   if cancelled(){return Err(timed_out())}
+   let mut worker=match guard.take(){Some(w)=>w,None=>FgbWorker::spawn()?};
+   // Retire streaming workers on success as well as failure. No large
+   // window leaves a retained GDAL process or partial packet in the pool.
+   worker.detail(path,bbox,self.filter.as_ref(),cancelled).await
+  }).await.map_err(|_|timed_out())??;
+  if !identity.unchanged(){return Err(revision_changed())}
+  Ok(result)
+ }
 
  pub fn prepare(&mut self,kind:StoreKind,path:Option<&Path>,table_name:Option<&str>,dsn_env:Option<&str>)->Result<()>{
   ensure!(!self.revision.is_empty()&&self.revision.len()<=128&&self.revision.bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'-'|b'_'|b'.')),"invalid immutable source revision");

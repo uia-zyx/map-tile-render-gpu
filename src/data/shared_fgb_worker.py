@@ -1,7 +1,7 @@
 """Bounded read-only FlatGeobuf window. No driver autoselection, URL or sidecar."""
 import resource
 resource.setrlimit(resource.RLIMIT_AS, (768 * 1024**2, 768 * 1024**2))
-resource.setrlimit(resource.RLIMIT_CPU, (12, 48))
+resource.setrlimit(resource.RLIMIT_CPU, (12, 180))
 import json, math, os, stat, sys
 from osgeo import gdal, ogr, osr
 gdal.UseExceptions()
@@ -42,7 +42,7 @@ def open_source(path):
 
 class Budget(Exception): pass
 
-def query(layer, code, bounds):
+def iter_rows(layer, code, bounds, row_limit):
     assert len(bounds) == 4 and all(math.isfinite(v) for v in bounds)
     x0,y0,x1,y1=bounds
     assert -180 <= x0 < x1 <= 180 and -90 <= y0 < y1 <= 90
@@ -52,11 +52,9 @@ def query(layer, code, bounds):
         x0,y0,_=forward.TransformPoint(x0,max(-89.999999,y0)); x1,y1,_=forward.TransformPoint(x1,min(89.999999,y1))
         conversion = osr.CoordinateTransformation(reference(3857), reference(4326))
     layer.SetSpatialFilterRect(x0,y0,x1,y1)
-    rows=[]; size=0
     definition=layer.GetLayerDefn()
     bool_fields=[definition.GetFieldDefn(i).GetName() for i in range(definition.GetFieldCount()) if definition.GetFieldDefn(i).GetSubType()==ogr.OFSTBoolean]
     for feature in layer:
-        if len(rows) >= MAX_ROWS: raise Budget()
         g=feature.GetGeometryRef()
         assert g is not None and not g.IsEmpty() and not g.Is3D() and not g.IsMeasured()
         if conversion:
@@ -68,12 +66,31 @@ def query(layer, code, bounds):
         props=json.dumps(values,ensure_ascii=False,allow_nan=False,separators=(',',':'))
         identity=str(feature.GetFID())
         assert feature.GetFID() >= 0
-        if len(props.encode()) > 65536 or len(wkb)>MAX_WIRE: raise Budget()
+        if len(props.encode()) > 65536 or len(wkb) > row_limit: raise Budget()
         row=[identity,wkb.hex(),props]
+        yield row
+
+def query(layer, code, bounds):
+    rows=[]; size=0
+    for row in iter_rows(layer, code, bounds, MAX_WIRE):
+        if len(rows) >= MAX_ROWS: raise Budget()
         size += len(json.dumps(row,ensure_ascii=False,separators=(',',':')).encode())+1
         if size > MAX_WIRE-1024: raise Budget()
         rows.append(row)
     return rows
+
+def stream_window(path, bounds, row_limit):
+    assert isinstance(row_limit, int) and 256 <= row_limit <= MAX_WIRE
+    ds, layer, code = open_source(path)
+    count=0
+    for row in iter_rows(layer, code, bounds, row_limit):
+        line=json.dumps({'row':row},ensure_ascii=False,separators=(',',':'))
+        if len(line.encode()) > row_limit: raise Budget()
+        print(line)
+        count += 1
+    # A complete end receipt is required. EOF or an error after any row
+    # invalidates the entire window; there is never a truncated success.
+    print(json.dumps({'ok':True,'count':count,'retire':True},separators=(',',':')),flush=True)
 
 def run_window(path, bounds):
     # Every request opens a fresh dataset. No mutable layer, transform, or
@@ -88,11 +105,15 @@ def serve():
             return
         assert len(line) <= 16384 and line.endswith(b'\n')
         request = json.loads(line)
-        assert set(request) == {'path', 'bbox'}
+        stream = 'stream_max' in request
+        assert set(request) == ({'path','bbox','stream_max'} if stream else {'path','bbox'})
         used = resource.getrusage(resource.RUSAGE_SELF)
         # Re-arm the per-window CPU allowance. RLIMIT_CPU is cumulative;
         # without this a cheap earlier request would shorten a later one.
-        resource.setrlimit(resource.RLIMIT_CPU, (math.ceil(used.ru_utime + used.ru_stime) + 12, 48))
+        resource.setrlimit(resource.RLIMIT_CPU, (math.ceil(used.ru_utime + used.ru_stime) + (120 if stream else 12), 180))
+        if stream:
+            stream_window(request['path'], request['bbox'], request['stream_max'])
+            return
         rows = run_window(request['path'], request['bbox'])
         usage = resource.getrusage(resource.RUSAGE_SELF)
         # CPU limit applies to the whole process, not individual requests.
