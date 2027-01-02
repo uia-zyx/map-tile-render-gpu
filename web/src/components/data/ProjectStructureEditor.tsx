@@ -1,9 +1,9 @@
 import {StudioButton} from "../layout/StudioGlassControls";
 import {useTranslation,translateIssue} from "../../i18n";
-import {useEffect,useLayoutEffect,useRef,useState} from 'react';
+import {useEffect,useLayoutEffect,useRef,useState,type RefObject} from 'react';
 import {Database,Layers3,Trash2,X,ChevronUp,ChevronDown,Upload,FolderOpen,Plus,File,Search,ChevronLeft,ChevronRight,ChevronDown as Expand} from 'lucide-react';
 import {CogPreparation} from './CogPreparation';
-import {StoreExplorer,type StoreFile,type PreparedPbf} from './StoreExplorer';
+import {StoreExplorer,type StoreFile,type PreparedPbf,type StoreNavigation} from './StoreExplorer';
 import {CatalogFieldBrowser} from './CatalogFieldBrowser';
 import {groupProjectSources,sourceGroupMatches,type SourceGroup} from '../../domain/project/sourceGroups';
 import {CompositionOptions} from '../styles/CompositionOptions';
@@ -25,7 +25,7 @@ import {moveProjectSibling} from '../../domain/project/projectDomain';
 import {addNode,defaultStyle,flatNodes,moveNode,nodeBinding,bindingFor,querySourceForParent,queryGroupTreeError,removeNode,duplicateNode,newNodeId,stripUnscopedAssets,updateNode,validProjectId,validateProjectTree,layerZoomBounds,effectiveZoomRange,effectiveScaleRange,configuredLayer,assetKind,assetTitle,isDemPath,projectLayerIsHillshade,uploadLimit,suggestedSourceId,DATASET_FORMATS,isGeoPackage,requiresVectorLayer,parseGeoPackageCatalog,type GeoPackageCatalog,type UploadedAsset,type ActiveInputs,type AssetRef} from '../../domain/project/projectEditDomain';
 import type {ProjectDraft,ProjectNode,ProjectSource,Style,SharedDem} from '../../domain/types';
 export type StructureIntent={kind:'group'|'layer';parent:string|null}|{kind:'edit';id:string;focus?:'filter'|'properties'};
-type Props={connectionPick?:{kind:'catalog'|'configured'|'asset';choice:string;table?:string;asset?:AssetRef}|null;onPickConsumed?:()=>void;onVectorOptimize?:(sourceId:string)=>void;onOpenLayer?:(layerId:string)=>void;readOnly?:boolean;prefix:string;zoom:number;initial:ProjectDraft;mode:'data'|'node';intent?:StructureIntent;onClose:()=>void;onApply:(draft:ProjectDraft)=>Promise<void>;onDirty?:(dirty:boolean)=>void};
+type Props={storeNavigation?:RefObject<StoreNavigation|null>;connectionPick?:{kind:'catalog'|'configured'|'asset';choice:string;table?:string;asset?:AssetRef}|null;onPickConsumed?:()=>void;onVectorOptimize?:(sourceId:string)=>void;onOpenLayer?:(layerId:string)=>void;readOnly?:boolean;prefix:string;zoom:number;initial:ProjectDraft;mode:'data'|'node';intent?:StructureIntent;onClose:()=>void;onApply:(draft:ProjectDraft)=>Promise<void>;onDirty?:(dirty:boolean)=>void};
 type Meta={columns:FilterColumn[];schema?:string;table?:string;geometry_type?:string;srid?:number;geometry_column?:string};
 export function ProjectStructureEditor(p:Props){
  const {t,language,setLanguage}=useTranslation();
@@ -262,7 +262,7 @@ export function ProjectStructureEditor(p:Props){
      <div className="data-draft-actions structure-footer"><StudioButton className="secondary" disabled={busy||uploadBusy||!dirty} onClick={cancel}>{t("Отменить изменения")}</StudioButton><StudioButton className="primary" disabled={busy||uploadBusy||manualBusy||!inputs||!dirty||filterEdited||manualEdited} onClick={()=>void apply()}>{busy?t("Сохраняем…"):t("Сохранить данные")}</StudioButton></div>
     </div>
     {error&&<div className="notice warning" role="alert">{translateIssue(t,error)}</div>}
-    <StoreExplorer assets={assets} selectedPaths={new Set(draft.sources.filter(s=>s.kind==='asset'&&!s.elevation&&flat.some(f=>f.node.kind==='layer'&&f.node.source_id===s.id)).map(s=>s.kind==='asset'?s.path:''))} hillshadePaths={new Set(draft.sources.filter(s=>s.kind==='asset'&&s.elevation&&flat.some(f=>f.node.kind==='layer'&&f.node.source_id===s.id)).map(s=>s.kind==='asset'?s.path:''))} disabled={busy||uploadBusy||!!p.readOnly||!inputs} uploadDisabled={busy||uploadBusy||!!p.readOnly} onAdd={addExplorerLayer} onPrepared={addPreparedPbf} terrain={draft.shared_dem} onTerrain={assignSharedTerrain} onAdvancedUpload={()=>{setAdvanced(true);requestAnimationFrame(()=>fileInput.current?.focus());}}/>
+    <StoreExplorer navigation={p.storeNavigation} assets={assets} selectedPaths={new Set(draft.sources.filter(s=>s.kind==='asset'&&!s.elevation&&flat.some(f=>f.node.kind==='layer'&&f.node.source_id===s.id)).map(s=>s.kind==='asset'?s.path:''))} hillshadePaths={new Set(draft.sources.filter(s=>s.kind==='asset'&&s.elevation&&flat.some(f=>f.node.kind==='layer'&&f.node.source_id===s.id)).map(s=>s.kind==='asset'?s.path:''))} disabled={busy||uploadBusy||!!p.readOnly||!inputs} uploadDisabled={busy||uploadBusy||!!p.readOnly} onAdd={addExplorerLayer} onPrepared={addPreparedPbf} terrain={draft.shared_dem} onTerrain={assignSharedTerrain} onAdvancedUpload={()=>{setAdvanced(true);requestAnimationFrame(()=>fileInput.current?.focus());}}/>
     {sourceNotice&&!advanced&&<p className="small muted" role="status">{t(sourceNotice)}</p>}
     <details className="data-card data-advanced-workflow" open={advanced} onToggle={e=>{const open=e.currentTarget.open;setAdvanced(open);try{sessionStorage.setItem("rustmap.data.advanced:"+p.prefix,open?"1":"0");}catch{}}}><summary><Database size={16}/> {t("Расширенные настройки источников")}</summary><div className="data-workflow">
      <section className="data-card data-sources-section source-tree-panel" aria-label={t("Источники проекта")}>

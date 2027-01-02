@@ -50,7 +50,7 @@ def run(binary,work):
             assert s.call(f'/api/projects/a/raster-mbtiles/{name}/{Z}/2/2.png')[0]>=400
             metrics[name]={'native_size':size,'sha256':hashlib.sha256(c).hexdigest(),'identical_projects':True}
         if os.environ.get('RUSTMAP_BROWSE_BROWSER_DIST'):
-            from playwright.sync_api import sync_playwright
+            from playwright.sync_api import sync_playwright,expect
             s.json('/api/projects/browser',{'title':'Shared archive UI','clone_configured':False},'POST')
             with sync_playwright() as pw:
                 browser=pw.chromium.launch(executable_path=os.environ.get('CHROME_PATH','/usr/bin/chromium'),args=['--no-sandbox','--disable-dev-shm-usage','--disable-webgl','--disable-webgl2'])
@@ -61,8 +61,16 @@ def run(binary,work):
                 e.get_by_role('button',name='Добавить в проект').click();page.wait_for_function("()=>document.body.textContent.includes('Изменения сохранены.')")
                 active=s.json('/api/projects/browser')['active'];assert len(active['sources'])==1 and active['sources'][0]['path']=='store:raster/flat-png.mbtiles';layer=active['nodes'][0]['id']
                 rendered=s.get('/api/projects/browser'+xyz([layer],Z,X,Y))[0];assert hashlib.sha256(rendered).hexdigest()==metrics['flat-png']['sha256']
-                page.screenshot(path=str(work/'shared-mbtiles-390-linked.png'));assert page.evaluate('document.documentElement.scrollWidth <= innerWidth+1') and not errors,errors
-                metrics['actual_mobile_browser']={'layer':layer,'same_native_sha256':True};browser.close()
+                expect(e.get_by_role('button',name='flat-png.mbtiles',exact=False)).to_have_attribute('aria-pressed','true');expect(e.get_by_role('navigation',name='Путь к папке')).to_contain_text('raster');expect(e.locator('.store-selection')).to_contain_text('Подключён к проекту')
+                page.screenshot(path=str(work/'shared-mbtiles-390-linked.png'))
+                # Choose a second archive on the same Data screen without
+                # returning to the root, and preserve the search after save.
+                e.get_by_role('textbox',name='Поиск файлов').fill('normalized-webp');e.get_by_role('button',name='normalized-webp.mbtiles',exact=False).click()
+                expect(e.get_by_role('button',name='Добавить в проект')).to_be_enabled();e.get_by_role('button',name='Добавить в проект').click();page.wait_for_function("()=>document.body.textContent.includes('Изменения сохранены.')")
+                expect(e.get_by_role('textbox',name='Поиск файлов')).to_have_value('normalized-webp');expect(e.get_by_role('button',name='normalized-webp.mbtiles',exact=False)).to_have_attribute('aria-pressed','true');expect(e.locator('.store-selection')).to_contain_text('Подключён к проекту')
+                active=s.json('/api/projects/browser')['active'];assert len(active['sources'])==2 and active['sources'][1]['path']=='store:raster/normalized-webp.mbtiles';layer2=active['nodes'][1]['id'];rendered2=s.get('/api/projects/browser'+xyz([layer2],Z,X,Y))[0];assert hashlib.sha256(rendered2).hexdigest()==metrics['normalized-webp']['sha256']
+                assert s.json('/api/projects/browser/assets')['assets']==[];page.screenshot(path=str(work/'shared-mbtiles-390-second-linked.png'));assert page.evaluate('document.documentElement.scrollWidth <= innerWidth+1') and not errors,errors
+                metrics['actual_mobile_browser']={'layers':[layer,layer2],'same_native_sha256':True,'folder_and_search_preserved':True};browser.close()
         # Unsafe or vector SQLite archives never fall through to GDAL, and
         # project activation failure leaves the existing good revision active.
         for file in ('bad.mbtiles','vector.mbtiles','view.mbtiles'):

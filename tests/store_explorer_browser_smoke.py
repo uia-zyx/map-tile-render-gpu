@@ -2,7 +2,7 @@
 No actual import, PostGIS, DEM validation or GPU is performed.
 Run: CHROME_PATH=/usr/bin/chromium python tests/store_explorer_browser_smoke.py web/dist /tmp/store-explorer-shots
 """
-from playwright.sync_api import sync_playwright
+from playwright.sync_api import sync_playwright,expect
 from base64 import b64decode
 from pathlib import Path
 from http.server import SimpleHTTPRequestHandler,ThreadingHTTPServer
@@ -30,7 +30,7 @@ tables=[dict(id=id,schema='fixture',table=id,geometry_column='geom') for id,_,_,
 catalog=dict(sources=[dict(id='fixture-db',title='Тестовая база',tables=tables)],trees=[])
 features={k:True for k in ('raster_display','style_expressions','symbol_passes','polygon_fills','linked_styles','project_palettes','labels','curved_labels','dash','casing','symbol','hatch','pattern','point_asset','point_outline','feature_fill','spatial_mask','civil_symbols','shared_overlap','composite_batch','composite_preview','partial_composite','layer_blend','vector_mvt','road_network','line_grade','line_options')}
 features.update(max_composite_layers=32,max_shared_layers=32)
-health=dict(status='ok',backend='cpu',adapter='CPU fixture',gpu_available=False,view=project['view'],style_features=features,attribution='Synthetic UI fixture — not a surveyed map')
+health=dict(status='ok',backend='cpu',adapter='CPU fixture',gpu_available=False,oblique3d=True,view=project['view'],style_features=features,attribution='Synthetic UI fixture — not a surveyed map')
 columns=[dict(name='name',pg_type='text',kind='text',nullable=True,operators=['eq','ne','is_null','is_not_null']),dict(name='category',pg_type='text',kind='text',nullable=False,operators=['eq','ne','is_null','is_not_null']),dict(name='height',pg_type='float8',kind='number',nullable=True,operators=['eq','ne','lt','lte','gt','gte','is_null','is_not_null'])]
 png=b64decode('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZsAAAAASUVORK5CYII=')
 calls=[]
@@ -125,6 +125,9 @@ with sync_playwright() as pw:
   c=browser.new_context(viewport={'width':width,'height':height},color_scheme='dark');c.route('**/*',route);p=c.new_page();errors=[];p.on('pageerror',lambda e:errors.append(str(e)))
   p.goto(f'{base}/studio?project=audit&lang=ru&workspace=data&glass=on');p.locator('#health[data-status=ok]').wait_for(state='attached',timeout=90000)
   e=p.get_by_role('region',name='Хранилище файлов');e.wait_for();e.get_by_role('button',name='vector',exact=False).wait_for()
+  if width<=480:
+   expect(p.locator('.workspace-tab-label')).to_have_count(5)
+   assert p.locator('.workspace-tab-label').evaluate_all("els=>els.every(e=>{const r=e.getBoundingClientRect(),b=e.closest('button').getBoundingClientRect();return r.left>=b.left-.5&&r.right<=b.right+.5&&r.height<=parseFloat(getComputedStyle(e).lineHeight)+1})"),width
   assert not p.locator('.data-advanced-workflow').evaluate('e=>e.open')
   p.screenshot(path=str(out/f'{width}-root.png'))
   # Native CDP archive smoke must open its parent disclosure before keyboard
@@ -142,6 +145,14 @@ with sync_playwright() as pw:
   e.get_by_role('button',name='data',exact=False).click();e.get_by_role('button',name='batch',exact=False).click()
   e.get_by_role('button',name='item-00.geojson',exact=False).wait_for();assert e.locator('.store-row').count()==12
   e.get_by_role('button',name='Следующая страница').click();e.get_by_role('button',name='item-12.geojson',exact=False).wait_for();assert e.locator('.store-row').count()==12
+  # Saving a new layer must NOT throw the operator back to the root folder.
+  item=e.get_by_role('button',name='item-12.geojson',exact=False);item.click()
+  e.get_by_role('button',name='Добавить в проект').click();p.wait_for_function("()=>document.body.textContent.includes('Изменения сохранены.')")
+  expect(item).to_have_attribute('aria-pressed','true');expect(e.get_by_role('navigation',name='Страницы файлов')).to_contain_text('2 / 3')
+  expect(e.get_by_role('navigation',name='Путь к папке')).to_contain_text('batch');expect(e.get_by_role('button',name='Добавить в проект')).to_be_disabled()
+  expect(e.locator('.store-selection')).to_contain_text('Подключён к проекту')
+  assert any(call[0]=='PUT' and any(x.get('path')=='store:data/batch/item-12.geojson' for x in call[1]['sources']) for call in calls),calls
+  p.screenshot(path=str(out/f'{width}-page-preserved.png'))
   e.get_by_role('button',name='Предыдущая страница').click();e.get_by_role('button',name='item-00.geojson',exact=False).wait_for()
   e.get_by_role('navigation',name='Путь к папке').get_by_role('button',name='store',exact=True).click()
   e.get_by_role('button',name='vector',exact=False).click()
@@ -151,12 +162,12 @@ with sync_playwright() as pw:
   e.get_by_role('button',name='Добавить в проект').click()
   p.wait_for_function("()=>document.body.textContent.includes('Изменения сохранены.')")
   assert any(call[0]=='PUT' and any(x.get('path')=='store:vector/city.geojson' for x in call[1]['sources']) and any(x.get('source_id')=='city' for x in call[1]['nodes']) for call in calls),calls
-  e=p.get_by_role('region',name='Хранилище файлов');e.get_by_role('button',name='vector',exact=False).click();e.get_by_role('button',name='city.geojson',exact=False).click()
-  assert e.get_by_role('button',name='Добавить в проект').is_disabled()
+  e=p.get_by_role('region',name='Хранилище файлов');expect(e.get_by_role('button',name='city.geojson',exact=False)).to_have_attribute('aria-pressed','true');expect(e.get_by_role('button',name='Добавить в проект')).to_be_disabled()
+  expect(e.locator('.store-selection')).to_contain_text('Подключён к проекту')
   e.get_by_role('textbox',name='Поиск файлов').fill('ready.mbtiles');e.get_by_role('button',name='ready.mbtiles',exact=False).click()
   assert e.get_by_text('Растровый архив проверяется при подключении',exact=False).is_visible()
   p.screenshot(path=str(out/f'{width}-shared-mbtiles.png'))
-  e.get_by_role('button',name='Добавить в проект').click();p.wait_for_function("()=>document.body.textContent.includes('Изменения сохранены.')");e.get_by_role('button',name='vector',exact=False).wait_for()
+  e.get_by_role('button',name='Добавить в проект').click();p.wait_for_function("()=>document.body.textContent.includes('Изменения сохранены.')");expect(e.get_by_role('button',name='ready.mbtiles',exact=False)).to_have_attribute('aria-pressed','true');expect(e.get_by_role('textbox',name='Поиск файлов')).to_have_value('ready.mbtiles');expect(e.locator('.store-selection')).to_contain_text('Подключён к проекту')
   assert any(call[0]=='PUT' and any(x.get('path')=='store:data/ready.mbtiles' for x in call[1]['sources']) and any(x.get('source_id')=='ready' for x in call[1]['nodes']) for call in calls),calls
   e=p.get_by_role('region',name='Хранилище файлов')
   e.get_by_role('textbox',name='Поиск файлов').fill('новая карта');e.get_by_role('button',name='новая карта & sample.pbf',exact=False).click()
@@ -174,7 +185,7 @@ with sync_playwright() as pw:
   p.screenshot(path=str(out/f'{width}-prepared-pbf.png'))
   e.get_by_role('button',name='Добавить импортированные слои').click();p.wait_for_function("()=>document.body.textContent.includes('Изменения сохранены.')")
   assert any(call[0]=='PUT' and any(x.get('kind')=='catalog' and x.get('table_id')=='roads' for x in call[1]['sources']) for call in calls),calls
-  e=p.get_by_role('region',name='Хранилище файлов');e.get_by_role('button',name='raster',exact=False).click();e.get_by_role('button',name='terrain.tif',exact=False).click();e.get_by_role('button',name='Использовать как рельеф').click()
+  e=p.get_by_role('region',name='Хранилище файлов');expect(e.get_by_role('textbox',name='Поиск файлов')).to_have_value('world.osm.pbf');e.get_by_role('navigation',name='Путь к папке').get_by_role('button',name='store',exact=True).click();e.get_by_role('button',name='raster',exact=False).click();e.get_by_role('button',name='terrain.tif',exact=False).click();e.get_by_role('button',name='Использовать как рельеф').click()
   assert e.get_by_role('button',name='Назначить рельеф',exact=True).is_disabled()
   e.get_by_label('Тип модели высот').select_option('dtm');e.get_by_label('Высоты указаны в метрах').check();assert e.get_by_label('Добавить отмывку рельефа на 2D карту').is_checked()
   p.screenshot(path=str(out/f'{width}-terrain.png'))
@@ -184,7 +195,7 @@ with sync_playwright() as pw:
   e.get_by_role('button',name='Автоматический рельеф').click();e.get_by_text('Рельеф 3D',exact=True).wait_for(state='detached')
   assert any(call[0]=='PUT' and 'shared_dem' in call[1] and call[1]['shared_dem'] is None and any(x.get('elevation',{}).get('path')=='store:raster/terrain.tif' for x in call[1]['sources']) for call in calls),calls
   e.get_by_role('button',name='Файлы проекта').click();e.get_by_role('textbox',name='Поиск файлов').fill('local')
-  e.get_by_role('button',name='local.geojson',exact=False).click();assert e.get_by_role('button',name='Добавить в проект').is_enabled()
+  e.get_by_role('button',name='local.geojson',exact=False).click();expect(e.get_by_role('button',name='Добавить в проект')).to_be_enabled();e.get_by_role('button',name='Добавить в проект').click();p.wait_for_function("()=>document.body.textContent.includes('Изменения сохранены.')");expect(e.get_by_role('button',name='Файлы проекта')).to_have_attribute('aria-pressed','true');expect(e.get_by_role('textbox',name='Поиск файлов')).to_have_value('local');expect(e.locator('.store-selection')).to_contain_text('Подключён к проекту')
   e.locator('input[type=file]').set_input_files({'name':'uploaded.geojson','mimeType':'application/geo+json','buffer':b'{"type":"FeatureCollection","features":[]}'})
   e.get_by_role('button',name='uploaded.geojson',exact=False).wait_for()
   assert any(x==('UPLOAD','uploaded.geojson') for x in calls),calls
