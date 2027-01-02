@@ -38,6 +38,11 @@ try:
   style={'fill':[.65,.77,.55,.72],'stroke':[.42,.54,.32,.48],'width':.65,'generalize':True,'generalization':{'max_zoom':15,'line_tolerance_px':0,'min_polygon_bbox_px2':2,'min_line_extent_px':0,'point_cell_px':0,'polygon_tolerance_px':0,'aggregate_buildings':False}}
   layer={'id':'overview-forest','title':'Dense forest overview','kind':'postgis','style':style,'min_zoom':5,'max_zoom':11,'postgis_simplify_m':60}
   cfg={'renderer':'cpu','layers':[layer],'catalog':{'sources':[{'id':'regional','title':'Dense OSM polygon fixture','dsn_env':'MAP_TILE_TEST_POSTGIS_DSN','tables':[{'id':'areas','schema':schema,'table':'planet_osm_polygon','geometry_column':'way'}]}],'trees':[{'source_id':'regional','table_id':'areas','nodes':[{'kind':'layer','layer_id':'overview-forest','filter':{'op':'eq','column':'category','value':'forest'}}]}]}}
+  # Separate saved full-detail style provides an independent entrypoint
+  # against which the explicit preview can be checked.
+  full={**style,'generalize':False}
+  cfg['layers'].append({**layer,'id':'forest-full','style':full})
+  cfg['catalog']['trees'][0]['nodes'].append({'kind':'layer','layer_id':'forest-full','filter':{'op':'eq','column':'category','value':'forest'}})
   (root/'config.json').write_text(json.dumps(cfg))
   with socket.socket() as sock:sock.bind(('127.0.0.1',0));port=sock.getsockname()[1]
   base=f'http://127.0.0.1:{port}';env={k:v for k,v in os.environ.items() if not k.startswith('MAP_') or k=='MAP_TILE_TEST_POSTGIS_DSN'}
@@ -63,13 +68,29 @@ try:
      assert p.poll() is None
      time.sleep(.15)
     else:raise AssertionError('renderer readiness')
-    # Explicit non-generalized style still uses configured 60m and original
-    # hard geometry limits; it must not be silently reduced or truncated.
-    full={**style,'generalize':False}
+    # Explicit non-generalized style retains configured 60m source
+    # geometry. The former aggregate mesh budget is no longer a CPU cap:
+    # require the complete original input, a real ordered raster above 8M
+    # vertices, and identical preview and saved rendering.
     path=f'/composite/{z}/{x}/{y}.png'
-    status,_,data=request(path,{'layers':[{'id':'overview-forest','style':full}],'renderer':'cpu','recover_sources':True})
-    assert status==422 and b'geometry_budget' in data,(status,data[:500])
-    print('OVERVIEW_LEGACY_BUDGET_REPRODUCED',flush=True)
+    before=(root/'server.log').stat().st_size
+    rid,full_data=ok(path,{'layers':[{'id':'overview-forest','style':full}],'renderer':'cpu','recover_sources':True})
+    full_img=rgba(full_data)
+    assert full_img.size==(256,256) and full_img.getchannel('A').getbbox() and full_img.getchannel('A').histogram()[0]>0
+    ev=telemetry(rid)
+    assert not any(f.get('message')=='overview_screen_simplification' for f in ev),ev
+    assert any(f.get('message')=='postgis_transport' and f.get('features')==int(orig) and f.get('vertices')==int(old) for f in ev),ev
+    with (root/'server.log').open('rb') as f:
+     f.seek(before);records=[json.loads(line)['fields'] for line in f if line.startswith(b'{')]
+    assert any(f.get('message')=='ordered_cpu_polygon_raster' and f.get('vertices',0)>8_000_000 for f in records),records
+    full_query=urllib.parse.urlencode(dict(layers='forest-full',priorities='0',buffer=0,renderer='cpu'))
+    _,saved=ok(f'/composite/{z}/{x}/{y}.png?'+full_query)
+    assert rgba(saved).tobytes()==full_img.tobytes()
+    # The independent ordinary single-layer route must not use a partial
+    # result or change feature order/alpha either.
+    _,single=ok(f'/tiles/forest-full/{z}/{x}/{y}.png?renderer=cpu')
+    assert rgba(single).tobytes()==full_img.tobytes()
+    print('OVERVIEW_FULL_DETAIL_PASS',orig,old,'source vertices; ordered mesh >8M; exact preview/saved/single pixels',flush=True)
     imgs=[]
     for xx in (x,x+1):
      start=time.perf_counter();rid,data=ok(f'/composite/{z}/{xx}/{y}.png?'+query);img=rgba(data)
@@ -92,11 +113,11 @@ try:
     assert any(imgs[0].getpixel((255,yy))[3]>0 and imgs[1].getpixel((0,yy))[3]>0 for yy in range(256)),'fixture must visibly cross seam'
     # Native typed filter must still omit the large nonforest polygon.
     px=round(256*(seam-2500-(-O+x*span))/span);py=round(256*(top-(top-195000))/span)
-    assert imgs[0].getpixel((px,py))[3]==0,'filtered water leaked'
+    assert imgs[0].getpixel((px,py))[3]==0 and full_img.getpixel((px,py))[3]==0,'filtered water leaked'
     # At z10 stock 60m wins: no adaptive tolerance log, no changed rule.
     xx=(x+1)<<3;yy=y<<3;rid,data=ok(f'/composite/10/{xx}/{yy}.png?'+query);assert rgba(data).size==(256,256)
     assert not any(f.get('message')=='overview_screen_simplification' for f in telemetry(rid))
-    print('OVERVIEW_SCREEN_SIMPLIFICATION_PASS: real dense z7 geometry_budget baseline; complete filtered CPU PNGs; z7 adjacent/expanded seam; original z10 tolerance retained',flush=True)
+    print('OVERVIEW_SCREEN_SIMPLIFICATION_PASS: real dense z7 full geometry rendered; complete filtered CPU PNGs; z7 adjacent/expanded seam; original z10 tolerance retained',flush=True)
    finally:
     if p.poll() is None:p.terminate();p.wait(10)
     if sys.exc_info()[0]:print((root/'server.log').read_text()[-24000:],file=sys.stderr)
