@@ -159,12 +159,13 @@ with sync_playwright() as pw:
   assert any(call[0]=='PUT' and any(x.get('kind')=='catalog' and x.get('table_id')=='roads' for x in call[1]['sources']) for call in calls),calls
   e=p.get_by_role('region',name='Хранилище файлов');e.get_by_role('button',name='raster',exact=False).click();e.get_by_role('button',name='terrain.tif',exact=False).click();e.get_by_role('button',name='Использовать как рельеф').click()
   assert e.get_by_role('button',name='Назначить рельеф',exact=True).is_disabled()
-  e.get_by_label('Тип модели высот').select_option('dtm');e.get_by_label('Высоты указаны в метрах').check()
+  e.get_by_label('Тип модели высот').select_option('dtm');e.get_by_label('Высоты указаны в метрах').check();assert e.get_by_label('Добавить отмывку рельефа на 2D карту').is_checked()
   p.screenshot(path=str(out/f'{width}-terrain.png'))
   e.get_by_role('button',name='Назначить рельеф',exact=True).click();e.get_by_text('Рельеф 3D',exact=True).wait_for()
   assert any(call[0]=='PUT' and call[1].get('shared_dem')=={'path':'store:raster/terrain.tif','units':'metres','surface_kind':'dtm','allow_approximate_grounding':False} for call in calls),calls
+  assert any(call[0]=='PUT' and any(x.get('elevation',{}).get('path')=='store:raster/terrain.tif' for x in call[1]['sources']) and any(x.get('hillshade') for x in call[1]['nodes']) for call in calls),calls
   e.get_by_role('button',name='Автоматический рельеф').click();e.get_by_text('Рельеф 3D',exact=True).wait_for(state='detached')
-  assert any(call[0]=='PUT' and 'shared_dem' in call[1] and call[1]['shared_dem'] is None for call in calls),calls
+  assert any(call[0]=='PUT' and 'shared_dem' in call[1] and call[1]['shared_dem'] is None and any(x.get('elevation',{}).get('path')=='store:raster/terrain.tif' for x in call[1]['sources']) for call in calls),calls
   e.get_by_role('button',name='Файлы проекта').click();e.get_by_role('textbox',name='Поиск файлов').fill('local')
   e.get_by_role('button',name='local.geojson',exact=False).click();assert e.get_by_role('button',name='Добавить в проект').is_enabled()
   e.locator('input[type=file]').set_input_files({'name':'uploaded.geojson','mimeType':'application/geo+json','buffer':b'{"type":"FeatureCollection","features":[]}'})

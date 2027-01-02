@@ -93,6 +93,52 @@ try:
     new=store/'vector'/'new.geojson';write(new,dataset(.0002));new.replace(geo)
     t1=tile('a');assert t1==tile('b') and t1!=t0
     results['replacement_sha256']=hashlib.sha256(t1).hexdigest()
+    # A shared numeric source can also be rendered as an editable 2D layer.
+    # Write a non-flat physical DEM rather than compare two blank outputs.
+    import math,io,shutil
+    from PIL import Image
+    dem_path=store/'raster'/'dem.tif'
+    def elevation_file(shift):
+        temp=out/'elevation-replacement.tif'
+        xyz=out/'elevation-grid.xyz'
+        with xyz.open('w') as stream:
+            for y in range(128):
+                for x in range(128):
+                    height=190+100*math.sin((x+shift)/5)+130*math.cos((y-shift)/7)+x*1.6
+                    stream.write(f'{-.05+(x+.5)*.1/128:.12f} {.05-(y+.5)*.1/128:.12f} {height:.8f}\n')
+        subprocess.run(['gdal_translate','-q','-if','XYZ','-of','GTiff','-ot','Float32','-a_srs','EPSG:4326',str(xyz),str(temp)],check=True)
+        temp.replace(dem_path);xyz.unlink()
+    elevation_file(0)
+    shade={'kind':'layer','id':'shade','source_id':'shared-elevation','title':'Shared shade','style':{},'hillshade':{'mode':'regular','azimuth':45,'altitude':35}}
+    shading=json.loads(json.dumps(draft));shading['sources'].append({'kind':'asset','id':'shared-elevation','path':dem['path'],'elevation':dem});shading['nodes'].append(shade)
+    for name in ['a','b']:call('/api/projects/'+name,'PUT',shading)
+    def hill(name):return call(f'/api/projects/{name}/tiles/shade/15/16384/16384.png?renderer=cpu')[0]
+    def pixels(raw):return Image.open(io.BytesIO(raw)).convert('RGBA')
+    h0=hill('a');assert h0==hill('b') and len(set(pixels(h0).getdata()))>20
+    results['shared_hillshade_sha256']=hashlib.sha256(h0).hexdigest()
+    # Identical tile window is delivered by the shared XYZ and WMS routes.
+    world=20037508.342789244; span=2*world/2**15
+    wms='/api/projects/a/wms?'+urlencode(dict(SERVICE='WMS',VERSION='1.1.1',REQUEST='GetMap',SRS='EPSG:3857',BBOX=f'0,{-span},{span},0',WIDTH=256,HEIGHT=256,LAYERS='shade',STYLES='',FORMAT='image/png',TRANSPARENT='TRUE',renderer='cpu'))
+    assert pixels(h0).tobytes()==pixels(call(wms)[0]).tobytes()
+    # A different sun direction changes the actual PNG, not merely a label.
+    changed=json.loads(json.dumps(shading));changed['nodes'][-1]['hillshade']['azimuth']=225
+    call('/api/projects/a','PUT',changed);h1=hill('a');assert h1!=h0 and hill('b')==h0
+    results['hillshade_azimuth_sha256']=hashlib.sha256(h1).hexdigest()
+    # 2D stays independent of 3D terrain selection, with no copied asset.
+    changed['shared_dem']=None;call('/api/projects/a','PUT',changed);assert hill('a')==h1
+    bad=json.loads(json.dumps(shading));bad['sources'][-1]['elevation']['path']='store:raster/ortho.tif';call('/api/projects/a','PUT',bad,expected=400)
+    bad['sources'][-1]['path']='store:raster/ortho.tif';call('/api/projects/a','PUT',bad,expected=422)
+    # Replacing the underlying file must invalidate both independently scoped caches.
+    elevation_file(9);h2=hill('a');assert h2!=h1 and hill('b')!=h0
+    results['hillshade_replacement_sha256']=hashlib.sha256(h2).hexdigest()
+    # Invalid replacement is rejected even when the previous project was cached.
+    tmp=out/'rgb-replacement.tif';shutil.copyfile(store/'raster'/'ortho.tif',tmp);tmp.replace(dem_path)
+    call('/api/projects/a/tiles/shade/15/16384/16384.png?renderer=cpu',expected=422)
+    elevation_file(9);assert hill('a')==h2
+    assert not list(projects.rglob('*.tif')) and not list(projects.rglob('*.geojson'))
+    # Restoring the file and restarting the server keeps 2D source semantics.
+    stop(p);p=start();assert hill('a')==h2
+    (out/'hillshade-before.png').write_bytes(h0);(out/'hillshade-sun.png').write_bytes(h1);(out/'hillshade-replaced.png').write_bytes(h2)
     assert not list(projects.rglob('*.tif')) and not list(projects.rglob('*.geojson'))
     # Real >100k on-disk filenames, not a precomputed fake API response.
     # The temporary directory is owned by this smoke test and removed after
@@ -119,6 +165,22 @@ try:
                 browser=pw.chromium.launch(executable_path=os.environ.get('CHROME_PATH','/usr/bin/chromium'),args=['--no-sandbox','--disable-dev-shm-usage','--disable-webgl','--disable-webgl2'])
                 page=browser.new_page(viewport={'width':390,'height':844},color_scheme='dark')
                 requests=[];errors=[];page.on('request',lambda r:requests.append(r.url));page.on('pageerror',lambda e:errors.append(str(e)))
+                # Actual browser selects measured terrain in an empty third
+                # project. The server persists both references atomically.
+                call('/api/projects/c','POST',{'title':'Browser terrain','clone_configured':False})
+                page.goto(base+'/studio?project=c&lang=ru&workspace=data');e=page.get_by_role('region',name='Хранилище файлов')
+                e.get_by_role('button',name='raster',exact=False).click();e.get_by_role('button',name='dem.tif',exact=False).click()
+                e.get_by_role('button',name='Использовать как рельеф').click();e.get_by_label('Тип модели высот').select_option('dtm');e.get_by_label('Высоты указаны в метрах').check()
+                assert e.get_by_label('Добавить отмывку рельефа на 2D карту').is_checked()
+                page.screenshot(path=str(out/'real-390-terrain-choice.png'))
+                e.get_by_role('button',name='Назначить рельеф',exact=True).click();e.get_by_text('Рельеф 3D',exact=True).wait_for(timeout=30000)
+                active=json.loads(call('/api/projects/c')[0])['active'];assert active['shared_dem']==dem and len(active['sources'])==1 and active['sources'][0]['elevation']==dem,active
+                layer=active['nodes'][0];assert layer['source_id']==active['sources'][0]['id'] and layer['hillshade']['mode']=='multidirectional',layer
+                png=call('/api/projects/c/tiles/'+layer['id']+'/15/16384/16384.png?renderer=cpu')[0];assert len(set(pixels(png).getdata()))>20
+                page.screenshot(path=str(out/'real-390-terrain-attached.png'));(out/'browser-projected-hillshade.png').write_bytes(png)
+                assert not list(projects.rglob('*.tif'))
+                results['actual_browser_shared_dem']={'2d':layer['id'],'3d':active['shared_dem']['path'],'sha256':hashlib.sha256(png).hexdigest()}
+                requests.clear()
                 page.goto(base+'/studio?project=a&lang=ru&workspace=data');e=page.get_by_role('region',name='Хранилище файлов')
                 e.get_by_role('button',name='data',exact=False).click();e.get_by_role('button',name=Path(directory).name,exact=False).click()
                 e.get_by_role('button',name='item-000000.geojson',exact=False).wait_for(timeout=30000);assert e.locator('.store-row').count()==12

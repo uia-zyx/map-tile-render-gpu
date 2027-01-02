@@ -26,10 +26,12 @@ pub(super) async fn start(State(s):State<ProjectStore>,AxPath(key):AxPath<String
     let source_id=req.source_id.clone();let lookup_key=key.clone();
     let Json((path,dem))=blocking(s.clone(),move|s|{
         let project=s.read_active(&lookup_key).map_err(failed)?.ok_or_else(missing)?;
-        let asset=project.sources.iter().find_map(|x|match x{ProjectSource::Asset{id,path} if id==&source_id=>Some(path),_=>None}).ok_or_else(missing)?;
-        let dem=asset.starts_with("images/dem/");
+        let asset=project.sources.iter().find_map(|x|match x{ProjectSource::Asset{id,path,elevation} if id==&source_id=>Some((path,elevation.is_some())),_=>None}).ok_or_else(missing)?;
+        let (asset,shared_elevation)=asset;
+        let local_dem=asset.starts_with("images/dem/");
+        let dem=local_dem||shared_elevation;
         // DEM namespaces retain strict content-addressed/raw elevation semantics.
-        let path=if dem{s.resolve_dem_asset(&lookup_key,asset)}else{s.resolve_asset(&lookup_key,asset)}.map_err(|_|invalid())?;
+        let path=if local_dem{s.resolve_dem_asset(&lookup_key,asset)}else{s.resolve_asset(&lookup_key,asset)}.map_err(|_|invalid())?;
         if !path.extension().and_then(|v|v.to_str()).is_some_and(|v|v.eq_ignore_ascii_case("tif")||v.eq_ignore_ascii_case("tiff")){return Err(invalid())}
         Ok((path,dem))
     }).await?;

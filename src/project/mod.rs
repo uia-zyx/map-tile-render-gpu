@@ -193,6 +193,9 @@ pub enum ProjectSource {
     Asset {
         id: String,
         path: String,
+        /// An explicitly declared shared physical elevation, rendered as hillshade.
+        #[serde(default,skip_serializing_if="Option::is_none")]
+        elevation: Option<SharedDem>,
     },
     Drawing { id:String, geometry:DrawingGeometry, revision:u32, #[serde(default,skip_serializing_if="Option::is_none")] host_layer_id:Option<String> },
     Catalog {
@@ -373,7 +376,8 @@ impl ProjectDraft {
             ensure!(sources.insert(src.id()), "duplicate source");
             match src {
                 ProjectSource::Drawing { id, revision, host_layer_id, .. } => { ensure!(valid_drawing_id(id) && *revision<=500,"invalid drawing source"); if let Some(host)=host_layer_id { ensure!(!host.is_empty() && host.len()<=80 && host.bytes().all(|c|c.is_ascii_alphanumeric()||matches!(c,b'-'|b'_')), "invalid drawing host layer"); } }
-                ProjectSource::Asset { path, .. } => {
+                ProjectSource::Asset { path, elevation, .. } => {
+                    if let Some(dem)=elevation{dem.validate()?;ensure!(dem.path==*path,"shared elevation declaration must match the source file");}
                     if path.starts_with("store:"){shared_store::validate(path)?;continue;}
                     asset_ref(path)?;
                     ensure!(

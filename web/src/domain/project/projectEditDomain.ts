@@ -177,8 +177,8 @@ export function configuredLayer(node:Extract<ProjectNode,{kind:'layer'}>,draft:P
  return source?.kind==='configured'?inputs?.configured.find(l=>l.id===source.layer_id):undefined;
 }
 type LayerNode=Extract<ProjectNode,{kind:'layer'}>;
-export function projectLayerIsHillshade(node:LayerNode,draft:ProjectDraft,inputs:ActiveInputs|null){const source=draft.sources.find(s=>s.id===node.source_id);return source?.kind==='asset'&&isDemPath(source.path)||configuredLayer(node,draft,inputs)?.kind==='hillshade';}
-export function projectLayerIsRaster(node:LayerNode,draft:ProjectDraft,inputs:ActiveInputs|null){const source=draft.sources.find(s=>s.id===node.source_id);return !!source&&(source.kind==='asset'&&!isDemPath(source.path)&&/\.(tiff?|mbtiles)$/i.test(source.path)||configuredLayer(node,draft,inputs)?.kind==='raster');}
+export function projectLayerIsHillshade(node:LayerNode,draft:ProjectDraft,inputs:ActiveInputs|null){const source=draft.sources.find(s=>s.id===node.source_id);return source?.kind==='asset'&&(!!source.elevation||isDemPath(source.path))||configuredLayer(node,draft,inputs)?.kind==='hillshade';}
+export function projectLayerIsRaster(node:LayerNode,draft:ProjectDraft,inputs:ActiveInputs|null){const source=draft.sources.find(s=>s.id===node.source_id);return !!source&&(source.kind==='asset'&&!source.elevation&&!isDemPath(source.path)&&/\.(tiff?|mbtiles)$/i.test(source.path)||configuredLayer(node,draft,inputs)?.kind==='raster');}
 /** A configured alias may narrow, never widen, its operator's zoom bounds. */
 export function layerZoomBounds(node:LayerNode,draft:ProjectDraft,inputs:ActiveInputs|null):[number,number]|null{
  const source=draft.sources.find(s=>s.id===node.source_id);

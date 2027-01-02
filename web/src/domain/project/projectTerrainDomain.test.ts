@@ -1,7 +1,7 @@
 import {describe,it,expect} from 'vitest';
 import {terrainDraft,terrainHome,isDemPath} from './projectTerrainDomain';
 import {defaultHillshadeSettings} from '../style/hillshadeDomain';
-import {assetKind,projectLayerIsHillshade,validateProjectTree,defaultStyle} from './projectEditDomain';
+import {assetKind,projectLayerIsHillshade,projectLayerIsRaster,validateProjectTree,defaultStyle} from './projectEditDomain';
 import type {ProjectDraft} from '../types';
 import type {UploadedAsset} from './projectEditDomain';
 const dem={path:'images/dem/survey-0123456789abcdef.tif',size_bytes:1234};
@@ -21,6 +21,11 @@ describe('persistent project DEM terrain',()=>{
   expect(isDemPath(dem.path)).toBe(true);expect(assetKind(dem)).toBe('dem');expect(assetKind(color)).toBe('raster');expect(isDemPath('images/dem/../../x.tif')).toBe(false);expect(isDemPath(color.path)).toBe(false);
   expect(()=>terrainDraft(existing,{dem:color},options)).toThrow();expect(()=>terrainDraft(existing,{dem},{...options,shade:false})).toThrow();
   const next=terrainDraft(existing,{dem},{...options,under:false});expect(next.nodes[0]).toEqual(existing.nodes[0]);expect(next.sources).toEqual(existing.sources);
+ });
+ it('keeps shared elevation and ordinary imagery distinct without a 3D selection',()=>{
+  const path='store:raster/terrain.tif';const node={kind:'layer' as const,id:'shade',title:'Shade',source_id:'height',style:defaultStyle(),visible:true,opacity:1,min_zoom:0,max_zoom:22};
+  const draft:ProjectDraft={title:'Map',sources:[{kind:'asset',id:'height',path,elevation:{path,units:'metres',surface_kind:'dtm'}},{kind:'asset',id:'photo',path}],nodes:[]};
+  expect(projectLayerIsHillshade(node,draft,null)).toBe(true);expect(projectLayerIsRaster(node,draft,null)).toBe(false);expect(projectLayerIsRaster({...node,source_id:'photo'},draft,null)).toBe(true);
  });
  it('validates geographic extent and returns bounded integer zoom',()=>{
   const view=terrainHome([7.4,43.7,7.41,43.71]);expect(view?.lon).toBeCloseTo(7.405);expect(view?.lat).toBeCloseTo(43.705);expect(Number.isInteger(view?.zoom)).toBe(true);expect(terrainHome([10,0,-10,5])).toBeUndefined();expect(terrainHome([0,40,1,90])).toBeUndefined();

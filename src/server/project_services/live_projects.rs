@@ -204,7 +204,7 @@ fn build(
                 if let Some(host)=host_layer_id{overlays.insert(host,(scene.clone(),*geometry));}
                 (id,Source::Drawing(scene,*geometry))
             }
-            ProjectSource::Asset { id, path } => {
+            ProjectSource::Asset { id, path, elevation } => {
                 let ext = path.to_ascii_lowercase();
                 let shared=path.starts_with("store:");
                 let identity=if shared{Some(map_tile_render_gpu::project::SharedFileIdentity::from_token(path)?)}else{None};
@@ -231,7 +231,7 @@ fn build(
                         local_rasters.insert(path.clone(), file.clone());
                         file
                     };
-                    (id, Source::Raster(file, if path.starts_with("images/dem/") { Kind::Hillshade } else { Kind::Raster }))
+                    (id, Source::Raster(file, if path.starts_with("images/dem/") || elevation.is_some() { Kind::Hillshade } else { Kind::Raster }))
                 } else {
                     let scene = if let Some(scene) = local_scenes.get(path) {
                         scene.clone()
@@ -593,6 +593,25 @@ fn bind_disk_tiles(app:&mut Shared,draft:&ProjectDraft,revision:Option<&str>){
     super::tegola_live::bind(app,revision);
 }
 fn preview_snapshot_key(key:&str)->String{format!("partial-preview:{key}")}
+/// Validate each declared DEM before a new project snapshot is admitted,
+/// including after restart or replacement of a shared file. Do not treat
+/// arbitrary RGB TIFFs as elevations on the strength of a stale declaration.
+async fn validate_shared_elevations(draft:&ProjectDraft)->ApiResult<Vec<map_tile_render_gpu::project::SharedFileIdentity>>{
+    draft.validate().map_err(bad)?;
+    let mut identities=Vec::new();
+    for selection in draft.shared_dem.iter().chain(draft.sources.iter().filter_map(|s|match s{ProjectSource::Asset{elevation:Some(dem),..}=>Some(dem),_=>None})){
+        selection.validate().map_err(bad)?;
+        let identity=map_tile_render_gpu::project::SharedFileIdentity::from_token(&selection.path).map_err(|_|bad("shared elevation unavailable"))?;
+        terrain::validate_shared_dem(selection).await.map_err(ApiError::from)?;
+        if !identity.unchanged(){return Err(bad("shared elevation changed during validation"))}
+        if !identities.contains(&identity){identities.push(identity);}
+    }
+    Ok(identities)
+}
+fn verify_shared_elevations(app:&Shared,identities:&[map_tile_render_gpu::project::SharedFileIdentity])->ApiResult<()>{
+    if identities.iter().all(|i|i.unchanged()&&app.shared_store_files.contains(i)){Ok(())}else{Err(bad("shared elevation changed during project activation"))}
+}
+
 impl Projects {
     async fn get_partial_preview(&self,key:&str,binding:&str)->ApiResult<Shared>{
         slug(key)?;
@@ -606,10 +625,12 @@ impl Projects {
         }
         cache.pop(&cache_key);
         let base=self.base.clone();let store=self.store.clone();let k=key.to_owned();let budget=self.cache_budget.clone();let expected=binding.to_owned();
+        let (draft,current)=store.read_active_revision(&k).map_err(fail)?.ok_or_else(unknown)?;
+        if current.as_deref()!=Some(revision.as_str()){return Err(revision_conflict());}
+        let identities=validate_shared_elevations(&draft).await?;
         let app=tokio::task::spawn_blocking(move||{
-            let(draft,current)=store.read_active_revision(&k).map_err(fail)?.ok_or_else(unknown)?;
-            if current.as_deref()!=Some(revision.as_str()){return Err(revision_conflict());}
             let mut app=build(&base,&store,&k,&draft,budget).map_err(fail)?;
+            verify_shared_elevations(&app,&identities)?;
             // No persistent finished tile cache binding. The same verified
             // Tegola physical generation supplies only this private view.
             super::tegola_live::bind_preview(&mut app,current.as_deref()).map_err(|_|revision_conflict())?;
@@ -632,10 +653,11 @@ impl Projects {
         let store = self.store.clone();
         let k = key.to_owned();
         let cache_budget = self.cache_budget.clone();
+        let (draft,revision) = if base.disk_cache.is_some()||std::env::var_os("MAP_TEGOLA_PROJECT_EXPORT_ROOT").is_some(){
+            store.read_active_revision(&k).map_err(fail)?.ok_or_else(unknown)?
+        }else{(store.read_active(&k).map_err(fail)?.ok_or_else(unknown)?,None)};
+        let identities=validate_shared_elevations(&draft).await?;
         let app = tokio::task::spawn_blocking(move || {
-            let (draft,revision) = if base.disk_cache.is_some()||std::env::var_os("MAP_TEGOLA_PROJECT_EXPORT_ROOT").is_some(){
-                store.read_active_revision(&k).map_err(fail)?.ok_or_else(unknown)?
-            }else{(store.read_active(&k).map_err(fail)?.ok_or_else(unknown)?,None)};
             // A saved configured alias can cease to exist when an operator
             // deliberately changes the imported source set (for example DEM
             // disabled). Preserve the saved project, surface its exact missing
@@ -653,6 +675,7 @@ impl Projects {
                 }
             }
             let mut app=build(&base, &store, &k, &draft, cache_budget).map_err(fail)?;
+            verify_shared_elevations(&app,&identities)?;
             bind_disk_tiles(&mut app,&draft,revision.as_deref());
             Ok::<_,ApiError>(app)
         })
@@ -689,7 +712,7 @@ impl Projects {
          }}Ok::<(),ApiError>(())
         }).await.map_err(|_|ApiError(StatusCode::SERVICE_UNAVAILABLE,"saved SELECT metadata deadline exceeded".into()))??;
         draft.materialize_linked_styles().map_err(bad)?;
-        if let Some(dem)=&draft.shared_dem{terrain::validate_shared_dem(dem).await.map_err(ApiError::from)?;}
+        let elevation_identities=validate_shared_elevations(&draft).await?;
         let action=if create{"create"}else if rollback.is_some(){"rollback"}else if preset.is_some(){"preset"}else{"save"};
         let mut cache = self.snapshots.lock().await;
         let base = self.base.clone();
@@ -723,6 +746,7 @@ impl Projects {
                 builtin::apply_draft(preset,&mut draft,&base).map_err(fail)?;
                 app=build(&base,&store,&k,&draft,cache_budget.clone()).map_err(fail)?;
             }
+            verify_shared_elevations(&app,&elevation_identities)?;
             let revision=store.write_active_versioned(&k,&draft,expected.as_deref(),rollback.as_deref()).map_err(history_error)?;
             if !app.direct_sql&&tegola_compile::manager::rebind_paint(&app,revision.as_deref()).is_err(){
                 tracing::warn!(target:"map_tile_render_gpu::tegola","paint rebind not available; explicit activation required");
