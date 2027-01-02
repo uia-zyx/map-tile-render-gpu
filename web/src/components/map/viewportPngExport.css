@@ -1,0 +1,12 @@
+.viewport-png-export{position:relative;display:grid;justify-items:end}
+.viewport-png-button{width:40px;height:40px;background:var(--panel);border:1px solid var(--line);border-radius:10px;box-shadow:var(--shadow);color:var(--text)}
+.viewport-png-menu{position:absolute;right:calc(100% + 8px);top:0;width:min(264px,calc(100vw - 76px));padding:10px;display:grid;gap:7px;background:var(--panel);border:1px solid var(--line);border-radius:10px;box-shadow:var(--shadow);color:var(--text);font-size:12px}
+.viewport-png-menu header{display:flex;align-items:center;justify-content:space-between;gap:5px}
+.viewport-png-menu header .icon-btn{width:26px;height:26px;min-height:26px}
+.viewport-png-menu button.secondary{text-align:left;white-space:normal;line-height:1.35}
+.viewport-png-menu small{color:var(--muted);line-height:1.4}
+.viewport-png-menu .notice{margin:0}
+
+/* Keep the active popover above sibling map controls; the camera details
+   close when export opens, so neither popup intercepts the other's clicks. */
+.map-controls:has(.viewport-png-menu){z-index:10}

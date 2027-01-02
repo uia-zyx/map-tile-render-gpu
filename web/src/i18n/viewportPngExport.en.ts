@@ -1,0 +1,21 @@
+export default {
+ 'Скачать PNG':'Download PNG',
+ 'Готовый кадр без повторного рендера':'Ready frame without rerendering',
+ 'Центральный тайл · 256 × 256':'Center tile · 256 × 256',
+ 'Все видимые тайлы одним PNG':'All visible tiles as a single PNG',
+ 'Группа сохраняется целыми тайлами в исходной пиксельной сетке, без элементов интерфейса.':'The group is saved as whole tiles on the original pixel grid, excluding interface elements.',
+ 'Карта ещё не готова.':'Map is not ready yet.',
+ 'Нет тайлов в видимой области.':'No tiles in the visible area.',
+ 'PNG слишком велик для памяти браузера. Уменьшите размер окна карты.':'PNG is too large for browser memory. Reduce the map window size.',
+ 'Недостаточно памяти для сборки PNG.':'Not enough memory to assemble PNG.',
+ 'Не все тайлы получены. PNG не сохранён.':'Not all tiles were received. PNG was not saved.',
+ 'Сервер вернул некорректный PNG.':'Server returned an invalid PNG.',
+ 'Сервер вернул PNG неожиданного размера.':'Server returned a PNG of unexpected size.',
+ 'Сервер вернул неполный тайл.':'Server returned a partial tile.',
+ 'Дождитесь готового кадра текущей области.':'Wait for the current area frame to finish.',
+ 'PNG сохранён.':'PNG saved.',
+ 'Подготовка PNG…':'Preparing PNG…',
+ 'Тайлы: {done}/{total}':'Tiles: {done}/{total}',
+ 'Экспорт отменён.':'Export cancelled.',
+ 'Не удалось собрать PNG.':'Could not assemble PNG.'
+};
