@@ -40,7 +40,7 @@ class Native:
         self.base=f'http://127.0.0.1:{self.port}';self.log=log
         env={k:v for k,v in os.environ.items() if not k.startswith('MAP_')}
         env.update(MAP_CONFIG=str(work/'config.json'),MAP_RENDERER='cpu',MAP_CPU_THREADS='4',MAP_CPU_PROFILE='1',
-            MAP_BIND=f'127.0.0.1:{self.port}',RUST_LOG='info')
+            MAP_BIND=f'127.0.0.1:{self.port}',RUST_LOG='info',MAP_LOG_FORMAT='text')
         if projects is not None:env['MAP_PROJECTS_DIR']=str(projects)
         if extra_env:env.update(extra_env)
         self.stream=log.open('wb')

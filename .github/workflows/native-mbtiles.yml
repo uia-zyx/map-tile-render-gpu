@@ -2,9 +2,9 @@ name: Native MBTiles runtime and performance
 on:
   push:
     branches: ['main', 'validation/**']
-    paths: ['src/**', 'Cargo.toml', 'Cargo.lock', 'tests/vector_mbtiles_http_smoke.py', 'tests/mounted_raster_mbtiles_http_smoke.py', 'tests/shared_store_mbtiles_http_smoke.py', 'tests/shared_store_fgb_http_smoke.py', 'tests/shared_store_fgb_lines_http_smoke.py', '.github/workflows/native-mbtiles.yml']
+    paths: ['src/**', 'Cargo.toml', 'Cargo.lock', 'tests/vector_mbtiles_http_smoke.py', 'tests/mounted_raster_mbtiles_http_smoke.py', 'tests/shared_store_mbtiles_http_smoke.py', 'tests/shared_store_fgb_http_smoke.py', 'tests/shared_store_fgb_lines_http_smoke.py', 'tests/metatile_http_smoke.py', '.github/workflows/native-mbtiles.yml']
   pull_request:
-    paths: ['src/**', 'Cargo.toml', 'Cargo.lock', 'tests/vector_mbtiles_http_smoke.py', 'tests/mounted_raster_mbtiles_http_smoke.py', 'tests/shared_store_mbtiles_http_smoke.py', 'tests/shared_store_fgb_http_smoke.py', 'tests/shared_store_fgb_lines_http_smoke.py', '.github/workflows/native-mbtiles.yml']
+    paths: ['src/**', 'Cargo.toml', 'Cargo.lock', 'tests/vector_mbtiles_http_smoke.py', 'tests/mounted_raster_mbtiles_http_smoke.py', 'tests/shared_store_mbtiles_http_smoke.py', 'tests/shared_store_fgb_http_smoke.py', 'tests/shared_store_fgb_lines_http_smoke.py', 'tests/metatile_http_smoke.py', '.github/workflows/native-mbtiles.yml']
 permissions:
   contents: read
 # Superseded main pushes must not starve the newest integrated tree.
