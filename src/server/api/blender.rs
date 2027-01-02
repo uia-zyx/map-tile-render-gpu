@@ -7,17 +7,20 @@ use serde_json::{json, Value};
 use sha2::{Digest,Sha256};
 use std::{net::{Ipv4Addr,SocketAddr},path::PathBuf,process::Stdio,sync::{Arc,Mutex,atomic::{AtomicBool,Ordering}},time::Duration};
 use tokio::{io::{AsyncRead,AsyncReadExt},process::Command,sync::Notify};
+use map_tile_render_gpu::engine::{oblique_raster::TileRect,oblique_sensor::{self,Sensor},oblique_weather::{self,WeatherOptions,CloudType},oblique_lighting::LightingOptions};
 
 const SCRIPT:&str=include_str!("../../../examples/scene3d/blender/render_glb.py");
 const MAX_GLB:usize=128*1024*1024;
 const MAX_PNG:u64=128*1024*1024;
 const MAX_META:u64=32*1024;
 const LOG_TAIL:usize=8192;
+static PROCESS:tokio::sync::Mutex<()>=tokio::sync::Mutex::const_new(());
 static ACTIVE:Mutex<Option<Arc<Job>>>=Mutex::new(None);
 
 #[derive(Clone)]
 struct Config { executable:PathBuf, trusted_gateway:Option<Ipv4Addr>, max_size:u16, timeout:Duration }
 fn disabled()->ApiError{ApiError(StatusCode::SERVICE_UNAVAILABLE,"Blender operator preview is not configured".into())}
+pub(super) fn configured()->bool{std::env::var("MAP_BLENDER_ENABLE").as_deref()==Ok("1")}
 fn config()->Option<Config>{
  if request_guard::public_viewer_enabled()||std::env::var("MAP_BLENDER_ENABLE").as_deref()!=Ok("1"){return None}
  let trusted_gateway=trusted_gateway().ok()?;
@@ -44,7 +47,7 @@ pub(super) fn check_operator(headers:&HeaderMap,peer:SocketAddr,mutation:bool)->
 pub(super) fn capabilities(headers:&HeaderMap,peer:SocketAddr)->Response{
  let value=match config(){
   Some(c)=>{if !request_guard::blender_local_operator(headers,peer,c.trusted_gateway,false){return no_store((StatusCode::FORBIDDEN,Json(json!({"available":false,"reason":"local_operator_only"}))).into_response())}
-   json!({"available":true,"local_operator_only":true,"engines":["cycles","eevee"],"cycles_devices":["cpu","cuda","optix","hip","oneapi","metal"],"max_size":c.max_size,"timeout_secs":c.timeout.as_secs(),"scope":"saved_project_center_xyz_preview","physical_gpu_verified":false,"native_default_unchanged":true})},
+   json!({"available":true,"local_operator_only":true,"engines":["cycles","eevee"],"cycles_devices":["cpu","cuda","optix","hip","oneapi","metal"],"max_size":c.max_size,"timeout_secs":c.timeout.as_secs(),"scope":"ground_registered_xyz_tiles","physical_gpu_verified":false,"native_default_unchanged":false,"xyz":true,"default_device":default_device(),"default_engine":"cycles"})},
   None=>json!({"available":false,"reason":if request_guard::public_viewer_enabled(){"public_viewer"}else if std::env::var("MAP_BLENDER_ENABLE").as_deref()!=Ok("1"){"operator_opt_in_required"}else if trusted_gateway().is_err(){"invalid_trusted_peer"}else{"worker_not_configured"}})};
  no_store(Json(value).into_response())
 }
@@ -123,7 +126,7 @@ pub(super) async fn start(scope:&str,headers:&HeaderMap,peer:SocketAddr,app:Shar
  if job.cancelled()||admission::client_cancelled(){job.set("cancelled",None,None);return Ok(no_store((StatusCode::ACCEPTED,Json(job.status())).into_response()))}
  job.set("rendering",None,None);guard.handed_off=true;
  let task=job.clone();tokio::spawn(async move{
-  let result=run_blender(&task,&cfg).await;
+  let result=tokio::select!{biased;_=task.wait_cancelled()=>Err("cancelled"),guard=tokio::time::timeout(cfg.timeout,PROCESS.lock())=>match guard{Ok(_guard)=>run_blender(&task,&cfg,None).await,Err(_)=>Err("render_timeout")}};
   match result{Ok(meta) if !task.cancelled()=>task.set("rendered",None,Some(json!({"source_sha256":source_hash,"terrain_surface":terrain,"terrain_grounding":grounding,"render":meta,"synthetic_scene_not_satellite":true}))),Ok(_)=>task.set("cancelled",None,None),Err("cancelled")=>task.set("cancelled",None,None),Err(code)=>task.set("failed",Some(code),None)}
  });
  Ok(no_store((StatusCode::ACCEPTED,Json(job.status())).into_response()))
@@ -131,7 +134,7 @@ pub(super) async fn start(scope:&str,headers:&HeaderMap,peer:SocketAddr,app:Shar
 
 async fn drain(mut input:impl AsyncRead+Unpin)->Vec<u8>{let mut tail=Vec::new();let mut buf=[0u8;4096];while let Ok(n)=input.read(&mut buf).await{if n==0{break}let extra=tail.len().saturating_add(n).saturating_sub(LOG_TAIL);if extra>0{tail.drain(..extra.min(tail.len()));}tail.extend_from_slice(&buf[..n]);}tail}
 fn worker_failure(log:&str)->&'static str{if log.contains("Failed to denoise")||log.contains("OpenImageDenoise support"){"denoiser_unavailable"}else if log.contains("no matching device")||log.contains("unsupported device backend"){"device_unavailable"}else{"blender_worker_failed"}}
-async fn run_blender(job:&Job,cfg:&Config)->Result<Value,&'static str>{
+async fn run_blender(job:&Job,cfg:&Config,xyz:Option<&XyzSettings>)->Result<Value,&'static str>{
  if job.cancelled(){return Err("cancelled")}
  let dir=job.dir.path();let source=dir.join("scene.glb");let script=dir.join("render.py");let output=dir.join("preview.png");let req=&job.req;
  let mut cmd=Command::new(&cfg.executable);cmd.current_dir(dir).kill_on_drop(true).env_clear().stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -142,9 +145,20 @@ async fn run_blender(job:&Job,cfg:&Config)->Result<Value,&'static str>{
  cmd.args(["--background","--factory-startup","--disable-autoexec","--python-exit-code","1","--threads","4","--python"]).arg(script).args(["--","--source"]).arg(source).arg("--output").arg(&output)
  .arg("--engine").arg(req.engine.name()).arg("--device").arg(if matches!(req.engine,Engine::Eevee){"auto"}else{req.device.name()}).arg("--size").arg(req.size.to_string()).arg("--samples").arg(req.samples.to_string()).arg("--view").arg(req.view.name());
  if !req.denoise{cmd.arg("--no-denoise");}
+ if let Some(xyz)=xyz{
+  cmd.arg("--xyz-span").arg(xyz.span.to_string()).arg("--xyz-tilt").arg(xyz.camera.tilt.to_string()).arg("--xyz-azimuth").arg(xyz.camera.azimuth.to_string());
+  let solar=xyz.light.solar();
+  cmd.arg("--xyz-sun").args(solar.direction.map(|v|v.to_string())).arg("--xyz-sun-color").args(solar.direct_rgb.map(|v|v.to_string()))
+   .arg("--xyz-energy").arg((solar.intensity*(0.5+f32::from(xyz.lighting.shadow)/100.)).to_string())
+   .arg("--xyz-ambient-color").args(solar.ambient_rgb.map(|v|v.to_string()))
+   .arg("--xyz-ambient").arg((if xyz.light==map_tile_render_gpu::engine::oblique_raster::Lighting::Night{0.10}else{1.0}*f32::from(xyz.lighting.ambient)/50.).to_string())
+   .arg("--xyz-sun-angle").arg((0.005+f32::from(xyz.lighting.softness)*0.02).to_string());
+  if xyz.empty{cmd.arg("--xyz-empty");}
+ }
  let mut child=cmd.spawn().map_err(|_|"blender_launch_failed")?;
  let stdout=tokio::spawn(drain(child.stdout.take().ok_or("blender_output_pipe_failed")?));let stderr=tokio::spawn(drain(child.stderr.take().ok_or("blender_output_pipe_failed")?));
- let outcome=tokio::select!{biased;_=job.wait_cancelled()=>Err("cancelled"),_=tokio::time::sleep(cfg.timeout)=>Err("render_timeout"),status=child.wait()=>status.map_err(|_|"blender_wait_failed")};
+ let client_wait=async{if xyz.is_some(){let _=admission::client_wait(std::future::pending::<()>()).await;}else{std::future::pending::<()>().await}};
+ let outcome=tokio::select!{biased;_=client_wait=>Err("cancelled"),_=job.wait_cancelled()=>Err("cancelled"),_=tokio::time::sleep(cfg.timeout)=>Err("render_timeout"),status=child.wait()=>status.map_err(|_|"blender_wait_failed")};
  if outcome.is_err(){let _=child.kill().await;}
  // The fixed script never spawns external commands. Avoid retaining pipe
  // readers indefinitely if a driver itself keeps a descriptor open.
@@ -161,6 +175,76 @@ async fn check_png(path:&std::path::Path,size:u16)->Result<(),&'static str>{
  let mut header=[0u8;24];f.read_exact(&mut header).await.map_err(|_|"invalid_blender_png")?;
  if &header[..8]!=b"\x89PNG\r\n\x1a\n"||&header[12..16]!=b"IHDR"||u32::from_be_bytes(header[16..20].try_into().unwrap())!=size as u32||u32::from_be_bytes(header[20..24].try_into().unwrap())!=size as u32{return Err("invalid_blender_png")};Ok(())
 }
+/// Server-configured default only. Strict hardware mode never silently
+/// falls back to CPU; an unrecognized device fails explicitly.
+fn default_device()->String{
+ if let Ok(v)=std::env::var("MAP_BLENDER_DEVICE"){return v}
+ if !map_tile_render_gpu::gpu::hardware_required().unwrap_or(true){return "cpu".into()}
+ match std::env::var("MAP_GPU_VENDOR").as_deref(){Ok("nvidia")=>"cuda",Ok("amd")=>"hip",Ok("intel")=>"oneapi",_=>"unconfigured"}.into()
+}
+pub(super) struct XyzSettings{cfg:Config,engine:Engine,device:Device,samples:u16,denoise:bool,camera:map_tile_render_gpu::engine::oblique_raster::Camera,light:map_tile_render_gpu::engine::oblique_raster::Lighting,span:f64,rect:TileRect,sensor:Sensor,weather:WeatherOptions,cloud:CloudType,lighting:LightingOptions,empty:bool}
+pub(super) fn xyz_settings(headers:&HeaderMap,peer:SocketAddr,engine:&str,device:Option<&str>,samples:Option<u16>,denoise:bool,quality:&str,camera:map_tile_render_gpu::engine::oblique_raster::Camera,light:map_tile_render_gpu::engine::oblique_raster::Lighting,rect:TileRect,sensor:Sensor,weather:WeatherOptions,cloud:CloudType,lighting:LightingOptions)->ApiResult<XyzSettings>{
+ let cfg=authorize(headers,peer,false)?;
+ let engine=match engine{"cycles"=>Engine::Cycles,"eevee"=>Engine::Eevee,_=>return Err(bad("invalid Blender renderer"))};
+ let default=default_device();
+ let device=match device.unwrap_or(&default){ "cpu"=>Device::Cpu,"cuda"=>Device::Cuda,"optix"=>Device::Optix,"hip"=>Device::Hip,"oneapi"=>Device::Oneapi,"metal"=>Device::Metal,_ if matches!(engine,Engine::Eevee)=>Device::Cpu,_=>return Err(bad("Blender GPU device not configured; select explicit supported device"))};
+ if matches!(engine,Engine::Cycles)&&matches!(device,Device::Cpu)&&map_tile_render_gpu::gpu::hardware_required().map_err(super::fail)?{return Err(bad("Blender CPU forbidden by strict hardware policy"))}
+ if matches!(engine,Engine::Eevee)&&denoise{return Err(bad("Cycles denoising not supported by Eevee"))}
+ let default_samples=match quality{"auto"=>16,"performance"=>4,"high"=>64,_=>return Err(bad("invalid 3D quality"))};
+ let samples=samples.unwrap_or(default_samples);
+ if !(1..=4096).contains(&samples)||usize::from(cfg.max_size)<rect.size(){return Err(bad("invalid Blender XYZ samples or 256px capacity"))}
+ Ok(XyzSettings{cfg,engine,device,samples,denoise,camera,light,span:0.,rect,sensor,weather,cloud,lighting,empty:false})
+}
+pub(super) async fn xyz_slot(s:&XyzSettings)->ApiResult<tokio::sync::MutexGuard<'static,()>>{
+ admission::client_wait(tokio::time::timeout(s.cfg.timeout,PROCESS.lock())).await.ok_or_else(||ApiError(StatusCode::SERVICE_UNAVAILABLE,"Blender tile cancelled".into()))?.map_err(|_|ApiError(StatusCode::SERVICE_UNAVAILABLE,"Blender tile queue timeout".into()))
+}
+pub(super) async fn xyz_render(app:&Shared,t:map_tile_render_gpu::tile::Tile,ids:Vec<usize>,response:Response,s:&XyzSettings)->ApiResult<Response>{
+ let surface=response.headers().get("x-map-3d-terrain-surface").cloned();
+ let grounding=response.headers().get("x-map-3d-terrain-grounding").cloned();
+ let faces=response.headers().get("x-map-3d-source-faces").cloned();
+ let imagery=response.headers().get("x-map-imagery").cloned();
+ let empty=faces.as_ref().and_then(|v|v.to_str().ok())==Some("0");
+ let bytes=to_bytes(response.into_body(),MAX_GLB).await.map_err(|_|ApiError(StatusCode::PAYLOAD_TOO_LARGE,"Blender source exceeds transfer capacity; no geometry trimmed".into()))?;
+ if bytes.len()<20||&bytes[..4]!=b"glTF"||u32::from_le_bytes(bytes[8..12].try_into().unwrap())as usize!=bytes.len(){return Err(ApiError(StatusCode::INTERNAL_SERVER_ERROR,"invalid projected native GLB".into()))}
+ let b=t.bounds();
+ let s=XyzSettings{cfg:s.cfg.clone(),engine:s.engine,device:s.device,samples:s.samples,denoise:s.denoise,camera:s.camera,light:s.light,span:(b[2]-b[0])*s.rect.size() as f64/256.,rect:s.rect,sensor:s.sensor,weather:s.weather,cloud:s.cloud,lighting:s.lighting,empty};
+ // Cache exact generated source bytes plus renderer script, selected settings
+ // and installed executable identity. This is process-local L1 only; no
+ // durable cross-machine GPU reuse without actual adapter/driver attestation.
+ let mut h=Sha256::new();h.update(b"blender-xyz-affine-v1");h.update(&bytes);h.update(SCRIPT);h.update(s.cfg.executable.to_string_lossy().as_bytes());
+ let exec=std::fs::metadata(&s.cfg.executable).map_err(|_|disabled())?;h.update(exec.len().to_le_bytes());
+ if let Ok(modified)=exec.modified().and_then(|v|v.duration_since(std::time::UNIX_EPOCH).map_err(std::io::Error::other)){h.update(modified.as_nanos().to_le_bytes());}
+ h.update(s.engine.name());h.update(s.device.name());h.update(s.samples.to_le_bytes());h.update([s.denoise as u8]);h.update(s.span.to_le_bytes());h.update(format!("{:?}",s.light));h.update([s.camera.tilt]);h.update(s.camera.azimuth.to_le_bytes());h.update(s.sensor.bytes());h.update(s.weather.bytes());h.update([s.cloud as u8]);h.update(s.lighting.bytes());
+ let key=super::tile_cache::Key::Oblique{version:18,tile:t,layers:ids,tilt:s.camera.tilt,azimuth:s.camera.azimuth,night:!s.light.is_daylight(),fallback:0,render_stamp:h.finalize().into(),source_stamp:None};
+ let cacheable=true;
+ let reply=|data:Vec<u8>,hit:bool|{let mut r=no_store(([(header::CONTENT_TYPE,"image/png")],data).into_response());let headers=r.headers_mut();headers.insert("x-map-3d-backend",format!("blender-{}",s.engine.name()).parse().unwrap());headers.insert("x-map-3d-cache",if hit{"hit"}else{"rendered"}.parse().unwrap());headers.insert("x-map-3d-projection","EPSG:3857-ground-registered-affine".parse().unwrap());headers.insert("x-map-3d-device",if matches!(s.engine,Engine::Eevee){"graphics-auto"}else{s.device.name()}.parse().unwrap());headers.insert("x-map-imagery",imagery.clone().unwrap_or_else(||"synthetic-scene-not-satellite".parse().unwrap()));headers.insert("x-map-3d-lighting","blender-sun-ambient-approximate;native-ao-inactive".parse().unwrap());headers.insert("x-map-3d-cloud-type",(match s.cloud{CloudType::Auto=>"auto",CloudType::Cumulus=>"cumulus",CloudType::Stratus=>"stratus",CloudType::Cirrus=>"cirrus",CloudType::Cumulonimbus=>"cumulonimbus"}).parse().unwrap());if let Some(v)=faces.clone(){headers.insert("x-map-3d-source-faces",v);}if matches!(s.sensor.mode,1|2|3){let g=s.sensor.sampling(t.z,s.rect.halo);for(key,value)in[("x-map-3d-gsd-requested-m",g.requested_ground_m),("x-map-3d-gsd-effective-ground-m",g.effective_ground_m),("x-map-3d-gsd-effective-projected-m",g.effective_projected_m),("x-map-3d-gsd-source-ground-m",g.source_ground_m)]{headers.insert(key,format!("{value:.4}").parse().unwrap());}headers.insert("x-map-3d-gsd-limit",g.limited.parse().unwrap());}if let Some(v)=surface.clone(){headers.insert("x-map-3d-terrain-surface",v);}if let Some(v)=grounding.clone(){headers.insert("x-map-3d-terrain-grounding",v);}r};
+ if cacheable{if let Some(hit)=app.cache.lock().unwrap().get_fresh(&key){return Ok(reply((*hit).clone(),true))}}
+ let req=Request{id:"0".repeat(32),z:t.z,x:t.x,y:t.y,layers:Vec::new(),revision:None,engine:s.engine,device:s.device,denoise:s.denoise,view:View::Nadir,size:s.rect.size() as u16,samples:s.samples,fallback_height:10};
+ let job=Job::new(app.project_slug.as_deref().unwrap_or("configured"),app.project_revision.clone(),req)?;
+ tokio::fs::write(job.dir.path().join("scene.glb"),bytes).await.map_err(|_|disabled())?;
+ tokio::fs::write(job.dir.path().join("render.py"),SCRIPT).await.map_err(|_|disabled())?;
+ let meta=run_blender(&job,&s.cfg,Some(&s)).await.map_err(|code|ApiError(StatusCode::SERVICE_UNAVAILABLE,format!("Blender XYZ: {code}").into()))?;
+ if meta.get("xyz_projection").and_then(|x|x.get("crs")).and_then(Value::as_str)!=Some("EPSG:3857"){return Err(ApiError(StatusCode::INTERNAL_SERVER_ERROR,"Blender did not attest XYZ projection".into()))}
+ let raw=tokio::fs::read(job.dir.path().join("preview.png")).await.map_err(|_|disabled())?;
+ let (rect,sensor,weather,cloud,camera,light)=(s.rect,s.sensor,s.weather,s.cloud,s.camera,s.light);
+ let data=tokio::task::spawn_blocking(move||->anyhow::Result<Vec<u8>>{
+  let image=image::load_from_memory_with_format(&raw,image::ImageFormat::Png)?.to_rgba8();
+  if image.dimensions()!=(rect.size() as u32,rect.size() as u32){anyhow::bail!("invalid Blender overscan dimensions")}
+  let mut rgba=image.into_raw();
+  // Blender world is used for lighting, not a substitute for missing mapped
+  // surface data. Blend transparent background on the existing paper colour.
+  for p in rgba.chunks_exact_mut(4){let a=u32::from(p[3]);for i in 0..3{p[i]=((u32::from(p[i])*a+u32::from([229u8,231,211][i])*(255-a)+127)/255)as u8;}p[3]=255;}
+  oblique_weather::apply_with_cloud_type(rect,camera,light,weather,cloud,&mut rgba)?;
+  let core=if sensor.mode!=0{oblique_sensor::apply(&rgba,rect,sensor)?}else if rect.halo!=0{
+   let n=rect.size();let halo=usize::from(rect.halo);let mut core=Vec::with_capacity(256*256*4);for y in 0..256{let start=((y+halo)*n+halo)*4;core.extend_from_slice(&rgba[start..start+1024]);}core
+  }else{rgba};
+  use image::ImageEncoder;let mut png=Vec::new();image::codecs::png::PngEncoder::new(&mut png).write_image(&core,256,256,image::ExtendedColorType::Rgba8)?;Ok(png)
+ }).await.map_err(|_|disabled())?.map_err(super::fail)?;
+
+ if cacheable&&!admission::client_cancelled(){app.cache.lock().unwrap().put(key,Arc::new(data.clone()));}
+ Ok(reply(data,false))
+}
+
 pub(super) fn status(scope:&str,id:&str,headers:&HeaderMap,peer:SocketAddr)->ApiResult<Response>{authorize(headers,peer,false)?;Ok(no_store(Json(lookup(scope,id)?.status()).into_response()))}
 pub(super) fn cancel(scope:&str,id:&str,headers:&HeaderMap,peer:SocketAddr)->ApiResult<Response>{
  authorize(headers,peer,true)?;let job=lookup(scope,id)?;let mut s=job.state.lock().unwrap_or_else(|p|p.into_inner());if matches!(s.stage,"rendered"|"failed"|"cancelled"){return Err(ApiError(StatusCode::CONFLICT,"Blender job already finished".into()))}job.cancel.store(true,Ordering::Release);job.notify.notify_one();s.stage="cancelling";drop(s);Ok(no_store((StatusCode::ACCEPTED,Json(job.status())).into_response()))

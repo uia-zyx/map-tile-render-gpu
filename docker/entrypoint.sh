@@ -93,5 +93,45 @@ PY_PEER
         echo "Blender: no private Docker gateway detected; local socket peer only." >&2
     fi
 fi
+# Choose the Cycles device once from the actually exposed profile. An
+# explicit operator choice wins. Never turn a strict GPU profile into CPU
+# silently; an unsupported device remains unavailable, without stopping 2D.
+if [ "${MAP_BLENDER_ENABLE:-0}" = 1 ] && [ "${MAP_BLENDER_DEVICE:-auto}" = auto ]; then
+    blender_device=unconfigured
+    if [ "${MAP_RENDERER:-auto}" = cpu ]; then
+        blender_device=cpu
+    else
+        case "${MAP_GPU_VENDOR:-any}" in
+            nvidia) blender_device=cuda ;;
+            amd) blender_device=hip ;;
+            intel) blender_device=oneapi ;;
+            any)
+                if command -v nvidia-smi >/dev/null 2>&1 && nvidia-smi -L >/dev/null 2>&1; then
+                    blender_device=cuda
+                else
+                    drm_device=${MAP_BLENDER_DRM_DEVICE:-/dev/dri/renderD128}
+                    node=${drm_device##*/}
+                    case "$node" in
+                        renderD[0-9]*)
+                            if [ -c "$drm_device" ]; then
+                                vendor=$(cat "/sys/class/drm/$node/device/vendor" 2>/dev/null || true)
+                                case "$vendor" in
+                                    0x10de) blender_device=cuda ;;
+                                    0x1002) blender_device=hip ;;
+                                    0x8086) blender_device=oneapi ;;
+                                esac
+                            fi
+                            ;;
+                    esac
+                fi
+                ;;
+        esac
+    fi
+    if [ "$blender_device" = unconfigured ] && [ "${MAP_REQUIRE_HARDWARE_GPU:-0}" != 1 ] && [ "${MAP_RENDERER:-auto}" = auto ]; then
+        blender_device=cpu
+    fi
+    export MAP_BLENDER_DEVICE="$blender_device"
+    echo "Blender Cycles device: $MAP_BLENDER_DEVICE (selection; actual device verified on render)" >&2
+fi
 exec map-tile-render-gpu "$@"
 

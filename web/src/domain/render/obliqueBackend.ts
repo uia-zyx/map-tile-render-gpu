@@ -1,5 +1,7 @@
 /** Only the server's known 3D backend identifiers; never render arbitrary headers. */
 const labels={
+ 'blender-cycles':{short:'3D · Cycles',message:'3D PNG отрисован Blender Cycles; устройство задаётся сервером или оператором.'},
+ 'blender-eevee':{short:'3D · Eevee',message:'3D PNG отрисован Blender Eevee; графический драйвер выбирает Blender.'},
  'cpu-reference':{short:'3D · CPU',message:'3D PNG отрисовывает процессор. GPU-режим 2D не означает аппаратную отрисовку 3D.'},
  'cpu-bvh-raytrace':{short:'3D · CPU RT',message:'Трассировка лучей выполняется на процессоре, не аппаратным RT.'},
  'wgpu-vulkan-hardware':{short:'3D · GPU',message:'Аппаратная отрисовка 3D через Vulkan.'},

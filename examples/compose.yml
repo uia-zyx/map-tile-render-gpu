@@ -94,6 +94,7 @@ services:
     env_file: [./config/renderer.env]
     environment: &blender-environment
       MAP_BLENDER_ENABLE: "${MAP_BLENDER_ENABLE:-1}"
+      MAP_BLENDER_DEVICE: "${MAP_BLENDER_DEVICE:-auto}"
       MAP_BLENDER_EXECUTABLE: "${MAP_BLENDER_EXECUTABLE:-/opt/blender/blender}"
       MAP_BLENDER_TRUSTED_PEER: "${MAP_BLENDER_TRUSTED_PEER:-auto-docker-gateway}"
       MAP_BLENDER_MAX_SIZE: "${MAP_BLENDER_MAX_SIZE:-2048}"
@@ -168,6 +169,7 @@ services:
     pull_policy: never
     environment:
       <<: *blender-environment
+      MAP_BLENDER_DEVICE: "${MAP_BLENDER_DEVICE:-cpu}"
       MAP_RENDERER: cpu
       MAP_OBLIQUE_BACKEND: cpu
       MAP_GPU_BACKEND: auto
@@ -180,6 +182,7 @@ services:
     pull_policy: never
     environment:
       <<: *blender-environment
+      MAP_BLENDER_DEVICE: "${MAP_BLENDER_DEVICE:-cuda}"
       MAP_RENDERER: gpu
       MAP_OBLIQUE_BACKEND: wgpu
       MAP_GPU_BACKEND: "${MAP_GPU_BACKEND:-auto}"
@@ -206,6 +209,8 @@ services:
       - "${RENDER_GROUP_ID:-109}"
     environment:
       <<: *blender-environment
+      MAP_BLENDER_DEVICE: "${MAP_BLENDER_DEVICE:-auto}"
+      MAP_BLENDER_DRM_DEVICE: "${MAP_DRM_DEVICE:-/dev/dri/renderD128}"
       MAP_RENDERER: gpu
       MAP_OBLIQUE_BACKEND: wgpu
       MAP_GPU_BACKEND: "${MAP_GPU_BACKEND:-auto}"
@@ -242,6 +247,7 @@ services:
           create_host_path: false
     environment:
       <<: *blender-environment
+      MAP_BLENDER_DEVICE: "${MAP_BLENDER_DEVICE:-cuda}"
       MAP_RENDERER: gpu
       MAP_OBLIQUE_BACKEND: wgpu
       MAP_GPU_BACKEND: gl
@@ -271,6 +277,7 @@ services:
     pull_policy: never
     environment:
       <<: *blender-environment
+      MAP_BLENDER_DEVICE: "${MAP_BLENDER_DEVICE:-cuda}"
       MAP_RENDERER: cuda
       MAP_OBLIQUE_BACKEND: "${MAP_OBLIQUE_BACKEND:-auto}"
       MAP_CUDA_DEVICE: "${MAP_CUDA_DEVICE:-0}"

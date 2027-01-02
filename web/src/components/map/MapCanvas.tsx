@@ -205,7 +205,8 @@ export const MapCanvas=forwardRef<MapApi,Props>(function MapCanvas(props,ref){
     prefetch?.reset(viewport());
     const moving=()=>prefetch?.pause(),moved=()=>{if(callbacks.current.prefetchEnabled===false)return;const v=viewport();if(v)prefetch?.moved(v);},hidden=()=>{if(document.visibilityState!=='visible')prefetch?.pause();};
     if(prefetch){m.on('movestart',moving);m.on('moveend',moved);document.addEventListener('visibilitychange',hidden);}
-    const lanes:Promise<void>[]=[Promise.resolve(),Promise.resolve()];let nextLane=0;
+    const blender=oblique&&(props.oblique?.renderer==='cycles'||props.oblique?.renderer==='eevee');
+    const lanes:Promise<void>[]=blender?[Promise.resolve()]:[Promise.resolve(),Promise.resolve()];let nextLane=0;
     registeredTiles.set(id,async(coord,signal)=>{
      if(disposed||signal.aborted)throw aborted();
      const ctrl=new AbortController(),cancel=()=>ctrl.abort();signal.addEventListener('abort',cancel,{once:true});if(signal.aborted)ctrl.abort();pending.add(ctrl);

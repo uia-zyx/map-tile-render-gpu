@@ -1,4 +1,4 @@
-name: Packaged Blender preview
+name: Packaged Blender XYZ and preview
 on:
   push:
     branches: [main, 'validation/**']
@@ -13,6 +13,8 @@ on:
       - 'src/server/project_services/live_projects.rs'
       - 'src/server/security/request_guard.rs'
       - 'tests/blender_preview_http_smoke.py'
+      - 'tests/test_blender_device_entrypoint.py'
+      - 'src/server/api/oblique.rs'
       - '.github/workflows/blender-preview.yml'
   workflow_dispatch:
 permissions:
@@ -26,8 +28,9 @@ jobs:
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
-      - name: Validate regional defaults
+      - name: Validate device selection and regional defaults
         run: |
+          python3 tests/test_blender_device_entrypoint.py
           docker compose -f examples/compose.yml --profile '*' config --format json |
           python3 -c 'import json,sys; p=json.load(sys.stdin)["services"]; r=[v for k,v in p.items() if k.startswith("renderer")]; assert len(r)==6 and all(str(v["build"]["args"]["MAP_BLENDER_SUPPORT"])=="1" and v["environment"]["MAP_BLENDER_ENABLE"]=="1" and "MAP_BLENDER_TOKEN" not in v["environment"] and all(x["host_ip"]=="127.0.0.1" for x in v["ports"]) for v in r)'
       - uses: docker/setup-buildx-action@e468171a9de216ec08956ac3ada2f0791b6bd435
@@ -43,7 +46,7 @@ jobs:
             MAP_DUCKDB_SUPPORT=0
           cache-from: type=gha,scope=rustmap-default-linux-amd64-v1
           cache-to: type=gha,scope=rustmap-blender-preview-v1,mode=max,ignore-error=true
-      - name: Actual tokenless Blender preview in the container
+      - name: Actual tokenless Blender XYZ and preview in the container
         shell: bash
         run: |
           set -euo pipefail

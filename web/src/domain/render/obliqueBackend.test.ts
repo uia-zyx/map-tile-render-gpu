@@ -10,6 +10,7 @@ describe('actual 3D tile backend',()=>{
  it('does not trust arbitrary server header values or report CUDA as a 3D graphics backend',()=>{
   for(const v of [null,'','cuda','__proto__','constructor','wgpu-vulkan-hardwareX','<script>','../../secret'])expect(parseObliqueBackend(v)).toBeUndefined();
   expect(parseObliqueBackend('cpu-reference')).toBe('cpu-reference');
+  expect(parseObliqueBackend('blender-cycles')).toBe('blender-cycles');expect(obliqueBackendLabel('blender-eevee').short).toBe('3D · Eevee');
  });
  it('localizes CPU explanation',()=>{
   const text=obliqueBackendLabel('cpu-reference').message;

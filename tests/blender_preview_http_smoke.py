@@ -34,7 +34,8 @@ for k in (scope,other):
 project="/api/projects/"+scope
 prefix=project+"/blender"
 cap=json.loads(expect(prefix+"/capabilities")[0])
-assert cap["available"] and cap["native_default_unchanged"] and not cap["physical_gpu_verified"],cap
+assert cap["available"] and cap["xyz"] and cap["default_engine"]=="cycles" and not cap["native_default_unchanged"] and not cap["physical_gpu_verified"],cap
+assert cap["default_device"]=="cpu",cap
 assert not cap.get("operator_token_required",False),cap
 view=health["view"];z=17;n=1<<z
 x=int((view["lon"]+180)/360*n);y=int((1-math.asinh(math.tan(math.radians(view["lat"])))/math.pi)/2*n)
@@ -63,4 +64,25 @@ expect(prefix+"/jobs","POST",slow,status=202)
 slowpath=prefix+"/jobs/"+slow["id"];await_state(slowpath,{"rendering"})
 expect(slowpath+"/cancel","POST",status=202);await_state(slowpath,{"cancelled"})
 expect(slowpath+"/image",status=404)
-print(json.dumps({"blender":r["blender"],"cpu_faces":r["source_faces"],"seconds":r["render_seconds"],"exact_glb":True,"cancelled_unpublished":True,"no_token":True}))
+# The normal saved-project map URL must now dispatch to the packaged
+# Blender, not to the opt-in preview. Test cache identity and explicit native.
+xyz=f"{project}/tiles3d/{z}/{x}/{y}.png"
+q="?layers=forest%2Cbuildings&tilt=0&quality=performance&blender_samples=4"
+def xyz_png(path,backend="blender-cycles",cache=None):
+    body,hh=expect(path);assert hh["Content-Type"].startswith("image/png")
+    assert body[:8]==b"\x89PNG\r\n\x1a\n" and struct.unpack(">II",body[16:24])==(256,256)
+    assert hh["X-Map-3D-Backend"]==backend,(path,dict(hh))
+    if backend.startswith("blender"):
+        assert hh["X-Map-3D-Projection"]=="EPSG:3857-ground-registered-affine",dict(hh)
+        assert hh["X-Map-3D-Device"]=="cpu",dict(hh)
+    if cache:assert hh["X-Map-3D-Cache"]==cache,(path,dict(hh))
+    return body
+left=xyz_png(xyz+q,cache="rendered")
+assert xyz_png(xyz+q,cache="hit")==left
+# Adjacent coordinates, not two crops of one bounding-box-fitted preview.
+xyz_png(f"{project}/tiles3d/{z}/{x+1}/{y}.png"+q,cache="rendered")
+assert xyz_png(xyz+q+"&sensor=mono",cache="rendered")!=left
+xyz_png(xyz+q+"&renderer=raster",backend="cpu-reference")
+expect(xyz+q+"&blender_device=unknown",status=400)
+expect(xyz+q,headers={"Host":"evil.example"},status=403)
+print(json.dumps({"blender":r["blender"],"cpu_faces":r["source_faces"],"seconds":r["render_seconds"],"exact_glb":True,"cancelled_unpublished":True,"no_token":True,"default_xyz":True,"adjacent_xyz":True,"cache_repeat":True,"mono":True,"native_explicit":True}))

@@ -1240,8 +1240,8 @@ async fn scoped_composite(
         composite::composite_xyz(State(s.get(&k).await?), AxPath((z, x, y)), Query(q)).await?,
     ))
 }
-async fn scoped_oblique(State(s):State<Service>,AxPath((k,z,x,y)):AxPath<(String,u8,u32,String)>,Query(q):Query<super::oblique::Params>)->ApiResult<Response>{
-    Ok(no_store(super::oblique::tile(State(s.get(&k).await?),AxPath((z,x,y)),Query(q)).await?))
+async fn scoped_oblique(State(s):State<Service>,AxPath((k,z,x,y)):AxPath<(String,u8,u32,String)>,axum::extract::ConnectInfo(peer):axum::extract::ConnectInfo<std::net::SocketAddr>,headers:axum::http::HeaderMap,Query(q):Query<super::oblique::Params>)->ApiResult<Response>{
+    Ok(no_store(super::oblique::tile(State(s.get(&k).await?),AxPath((z,x,y)),axum::extract::ConnectInfo(peer),headers,Query(q)).await?))
 }
 async fn scoped_live3d(State(s):State<Service>,AxPath((k,z,x,y,file)):AxPath<(String,u8,u32,u32,String)>,Query(q):Query<super::oblique::Params>)->ApiResult<Response>{
     Ok(no_store(super::oblique::live(State(s.get(&k).await?),AxPath((z,x,y,file)),Query(q)).await?))

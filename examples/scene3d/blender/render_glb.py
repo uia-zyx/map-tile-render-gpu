@@ -1,12 +1,13 @@
 """Fixed offline Blender script. Invoke with render.py, not a web server."""
 import argparse
 import json
+import math
 from pathlib import Path
 import sys
 import time
 
 import bpy
-from mathutils import Vector
+from mathutils import Vector, Matrix
 
 
 def arguments():
@@ -19,6 +20,16 @@ def arguments():
     p.add_argument("--samples", type=int, required=True)
     p.add_argument("--view", choices=("nadir", "oblique"), required=True)
     p.add_argument("--no-denoise", action="store_true")
+    p.add_argument("--xyz-span", type=float)
+    p.add_argument("--xyz-tilt", type=int, default=0)
+    p.add_argument("--xyz-azimuth", type=int, default=135)
+    p.add_argument("--xyz-sun", nargs=3, type=float, default=(-0.48,-0.37,0.794))
+    p.add_argument("--xyz-empty", action="store_true")
+    p.add_argument("--xyz-sun-color", nargs=3, type=float, default=(1,1,1))
+    p.add_argument("--xyz-ambient-color", nargs=3, type=float, default=(0.45,0.55,0.70))
+    p.add_argument("--xyz-sun-angle", type=float, default=0.035)
+    p.add_argument("--xyz-energy", type=float, default=3.0)
+    p.add_argument("--xyz-ambient", type=float, default=0.5)
     return p.parse_args(sys.argv[sys.argv.index("--") + 1:])
 
 
@@ -53,12 +64,35 @@ def main():
     a = arguments()
     started = time.monotonic()
     bpy.ops.wm.read_factory_settings(use_empty=True)
-    bpy.ops.import_scene.gltf(filepath=a.source)
+    if not (a.xyz_span is not None and a.xyz_empty):
+        bpy.ops.import_scene.gltf(filepath=a.source)
     scene = bpy.context.scene
     meshes = [o for o in scene.objects if o.type == "MESH"]
-    if not meshes:
+    if not meshes and not (a.xyz_span is not None and a.xyz_empty):
         raise ValueError("No mesh geometry in GLB")
+    if a.xyz_span is not None:
+        # Fixed projected local coordinates, identical to RustMap project():
+        # q.xy = p.xy - camera_horizontal * p.z * tan(tilt).
+        # Preserve its visibility ordering in q.z. This inverse ground
+        # foreshortening is an affine camera-space deformation, not a physical
+        # perspective camera; shading at nonzero tilt is approximate.
+        if not math.isfinite(a.xyz_span) or a.xyz_span <= 0 or a.xyz_tilt not in (0,30,45,60) or a.xyz_azimuth not in range(0,360,45):
+            raise ValueError("Invalid projected XYZ camera")
+        t, az = math.radians(a.xyz_tilt), math.radians(a.xyz_azimuth)
+        e,n = math.sin(az),math.cos(az)
+        affine = Matrix(((1,0,-e*math.tan(t),0),(0,1,-n*math.tan(t),0),
+                         (e*math.sin(t),n*math.sin(t),math.cos(t),0),(0,0,0,1)))
+        for obj in meshes:
+            if obj.data.users > 1:
+                obj.data = obj.data.copy()
+            obj.data.transform(affine @ obj.matrix_world)
+            obj.parent = None
+            obj.matrix_world = Matrix.Identity(4)
+            obj.data.update()
+        bpy.context.view_layer.update()
     bounds = [o.matrix_world @ Vector(v) for o in meshes for v in o.bound_box]
+    if not bounds:
+        bounds = [Vector((-a.xyz_span/2,-a.xyz_span/2,0)),Vector((a.xyz_span/2,a.xyz_span/2,0))]
     lo = Vector(tuple(min(v[i] for v in bounds) for i in range(3)))
     hi = Vector(tuple(max(v[i] for v in bounds) for i in range(3)))
     center = (lo + hi) / 2
@@ -66,9 +100,13 @@ def main():
     if not span > 0:
         raise ValueError("Empty scene bounds")
     direction = Vector((0, 0, 1) if a.view == "nadir" else (0.25, -0.5, 1)).normalized()
+    if a.xyz_span is not None:
+        center = Vector((0,0,0))
+        direction = Vector((0,0,1))
+        span = max(a.xyz_span, max(abs(v[2]) for v in bounds) * 2)
     bpy.ops.object.camera_add(location=center + direction * span * 2)
     camera = bpy.context.object
-    camera.rotation_euler = (-direction).to_track_quat("-Z", "Y").to_euler()
+    camera.rotation_euler = (0,0,0) if a.xyz_span is not None else (-direction).to_track_quat("-Z", "Y").to_euler()
     camera.data.type = "ORTHO"
     camera.data.clip_start = max(span / 100000, 0.001)
     camera.data.clip_end = span * 10
@@ -78,16 +116,26 @@ def main():
     projected = [inv @ v for v in bounds]
     camera.data.ortho_scale = max(max(v[i] for v in projected) - min(v[i] for v in projected)
                                  for i in (0, 1)) * 1.05
+    if a.xyz_span is not None:
+        camera.data.ortho_scale = a.xyz_span
     bpy.ops.object.light_add(type="SUN", location=center + Vector((1, -1, 2)) * span)
     sun = bpy.context.object
     sun.rotation_euler = Vector((-0.45, 0.35, -1)).to_track_quat("-Z", "Y").to_euler()
     sun.data.energy = 3.0
-    sun.data.angle = 0.035
+    if a.xyz_span is not None:
+        sun.rotation_euler = (-Vector(a.xyz_sun)).to_track_quat("-Z","Y").to_euler()
+        sun.data.energy = a.xyz_energy
+        sun.data.color = a.xyz_sun_color
+    sun.data.angle = a.xyz_sun_angle if a.xyz_span is not None else 0.035
     scene.world = bpy.data.worlds.new("RustMap experiment sky")
     scene.world.use_nodes = True
     bg = scene.world.node_tree.nodes.get("Background")
     bg.inputs["Color"].default_value = (0.45, 0.55, 0.70, 1.0)
-    bg.inputs["Strength"].default_value = 0.5
+    bg.inputs["Strength"].default_value = a.xyz_ambient if a.xyz_span is not None else 0.5
+    if a.xyz_span is not None:
+        bg.inputs["Color"].default_value = (*a.xyz_ambient_color,1)
+        scene.render.film_transparent = True
+        scene.render.image_settings.color_mode = "RGBA"
     scene.render.engine = "CYCLES" if a.engine == "cycles" else "BLENDER_EEVEE_NEXT"
     device = configure_device(scene, a.engine, a.device)
     if a.engine == "cycles":
@@ -112,6 +160,8 @@ def main():
                 "camera": {"view": a.view, "location": list(camera.location),
                            "rotation": list(camera.rotation_euler), "ortho_scale": camera.data.ortho_scale},
                 "source_bounds": [list(lo), list(hi)]}
+    if a.xyz_span is not None:
+        metadata["xyz_projection"] = {"crs":"EPSG:3857","span":a.xyz_span,"tilt":a.xyz_tilt,"azimuth":a.xyz_azimuth}
     before = time.monotonic()
     bpy.ops.render.render(write_still=True)
     metadata["render_seconds"] = time.monotonic() - before

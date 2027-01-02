@@ -1,4 +1,10 @@
 export default {
+ 'Встроенный Rust':'Built-in Rust',
+ 'По настройкам сервера':'Server default',
+ 'Число выборок на пиксель':'Samples per pixel',
+ 'Blender · EPSG:3857 XYZ · 256 px. Реальные тайлы, не предпросмотр. Наклон сохраняет геопривязку; свет при наклоне приближённый. Сенсор и атмосфера работают через RustMap, сезоны меняют материалы. AO — внутреннее освещение Blender; отдельный ползунок AO только во встроенном Rust.':'Blender · EPSG:3857 XYZ · 256 px. Rendered map tiles, not previews. Tilt preserves georeferencing; tilted lighting is approximate. RustMap applies sensor and atmosphere effects, and seasons change materials. Blender handles AO internally; the separate AO slider is only for built-in Rust.',
+ 'Blender · Освещение (приближённое). AO рассчитывается движком.':'Blender · Lighting (approximate). The engine computes AO.',
+
  'Blender не настроен на сервере':'Blender is not configured on the server',
  'Blender включается оператором на сервере':'The operator must enable Blender on the server',
  'Blender отключён в публичном просмотре':'Blender is disabled in public viewer mode',
