@@ -30,10 +30,16 @@ def renderer(root,public=False):
     if not public:
         env["MAP_PROJECTS_DIR"]=str(root/"projects")
         env["MAP_PATTERNS_DIR"]=str(root/"patterns")
-    proc=subprocess.Popen([str(BIN)],cwd=root,env=env,stdout=subprocess.DEVNULL,stderr=subprocess.PIPE)
+    # Default verbose tracing can fill an undrained pipe while Chromium
+    # sends map tile requests. Capture in a file, keeping native diagnostics
+    # without blocking the actual project API on browser history selection.
+    log=tempfile.TemporaryFile()
+    proc=subprocess.Popen([str(BIN)],cwd=root,env=env,stdout=subprocess.DEVNULL,stderr=log)
     try:
         for i in range(160):
-            assert proc.poll() is None,("renderer exited",proc.stderr.read().decode(errors="replace"))
+            if proc.poll() is not None:
+                log.seek(0)
+                raise AssertionError(("renderer exited",log.read().decode(errors="replace")))
             try:
                 if call(url,"/healthz")["status"]=="ok":break
             except OSError:pass
@@ -44,7 +50,7 @@ def renderer(root,public=False):
         proc.terminate()
         try:proc.wait(timeout=10)
         except subprocess.TimeoutExpired:proc.kill();proc.wait()
-        proc.stderr.close()
+        log.close()
 
 def at(base,slug):return call(base,f"/api/projects/{slug}")
 def hist(base,slug):return call(base,f"/api/projects/{slug}/history")

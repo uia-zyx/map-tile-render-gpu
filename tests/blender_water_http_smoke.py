@@ -15,7 +15,10 @@ write('water.geojson',polygon([(x,-span*1.5),(span*1.5,-span*1.5),(span*1.5,span
 write('base.geojson',polygon([(-span,-span*2),(span*2,-span*2),(span*2,span),(-span,span),(-span,-span*2)],{}))
 def layer(name,src,color,kind):
  return {'id':name,'title':name,'kind':'geojson','path':src+'.geojson','visible':True,'style':{'fill':[*color,1],'generalize':False,'scene3d':{'role':'ground','source_detail':True,'material':{'kind':kind,'roughness':.23,'normal_strength':.65}}}}
-write('config.json',{'renderer':'cpu','layers':[layer('base','base',[.55,.47,.35],'neutral'),layer('flat','water',[.12,.33,.50],'neutral'),layer('optical','water',[.12,.33,.50],'water')]})
+write('open-water.geojson',polygon([(-span*3,-span*3),(span*3,-span*3),(span*3,span*3),(-span*3,span*3),(-span*3,-span*3)],{'natural':'water'}))
+no_shelf=layer('no-shelf','water',[.12,.33,.50],'water')
+no_shelf['style']['scene3d']['material']['water_shelf_m']=0
+write('config.json',{'renderer':'cpu','layers':[layer('base','base',[.55,.47,.35],'neutral'),layer('flat','water',[.12,.33,.50],'neutral'),layer('optical','water',[.12,.33,.50],'water'),no_shelf,layer('open-optical','open-water',[.12,.33,.50],'water')]})
 subprocess.run(['gdal_create','-q','-of','GTiff','-ot','Float32','-outsize','128','128','-burn','0','-a_srs','EPSG:4326','-a_ullr','-.05','.05','.1','-.1',str(out/'dem.tif')],check=True)
 write('dem-registry.json',[{'id':'fixture','title':'Synthetic DTM','path':'dem.tif','target_epsg':32631,'units':'metres','surface_kind':'dtm'}])
 with socket.socket() as sock:
@@ -40,6 +43,15 @@ with (out/'server.log').open('wb') as log:
     url=base+'/tiles3d/15/16384/16384.png?'+urlencode(params)
     with urlopen(url,timeout=240) as r:
      assert r.status==200;headers[name]=dict(r.headers);raw=r.read();(out/(name+'.png')).write_bytes(raw)
+  # The user-reported z14 stripe field is reproduced by a full offshore
+  # surface without any source shoreline. No strong spectral peak may
+  # survive at the former 132 m or 437 m sinusoid wavelengths.
+  params={'dem':'off','renderer':'cycles','blender_samples':8,'blender_denoise':'false','sensor':'none','lighting':'day','tilt':0,'azimuth':135,'layers':'open-optical'}
+  with urlopen(base+'/tiles3d/14/8192/8192.png?'+urlencode(params),timeout=240) as r:
+   assert r.status==200;(out/'offshore-z14.png').write_bytes(r.read())
+  params={'dem':'registry:fixture','renderer':'cycles','blender_samples':4,'blender_denoise':'false','sensor':'none','lighting':'day','tilt':0,'azimuth':135,'layers':'base,no-shelf'}
+  with urlopen(base+'/tiles3d/15/16384/16384.png?'+urlencode(params),timeout=240) as r:
+   assert r.status==200;(out/'cycles-no-shelf.png').write_bytes(r.read())
  finally:
   proc.terminate();proc.wait(timeout=15)
 metrics={}
@@ -53,6 +65,23 @@ for engine in ('raster','cycles'):
  assert sum(detail)>3,(engine,metrics)
  assert sum(ground)<sum(detail), (engine,metrics)
  assert shore[1]/max(1,shore[2])>off[1]/max(1,off[2]),(engine,metrics)
+# Absolute amplitude in luminance DN after subtracting DC. The directional
+# components from the previous periodic broad waves must be absent.
+crop=Image.open(out/'offshore-z14.png').convert('L').crop((32,32,224,224))
+values=list(crop.getdata());mean=sum(values)/len(values);mpp=2*20037508.342789244/(256*2**14)
+amps=[]
+for period,angle in [(132.,.27),(437.,1.76)]:
+ cos_sum=sin_sum=0.
+ for i,value in enumerate(values):
+  y,x=divmod(i,crop.width);phase=math.tau*mpp*(x*math.cos(angle)-y*math.sin(angle))/period
+  cos_sum+=(value-mean)*math.cos(phase);sin_sum+=(value-mean)*math.sin(phase)
+ amps.append(2*math.hypot(cos_sum,sin_sum)/len(values))
+assert max(amps)<2.5,amps
+without=Image.open(out/'cycles-no-shelf.png').convert('RGB');with_shelf=Image.open(out/'cycles-optical.png').convert('RGB')
+shore_off=ImageStat.Stat(without.crop((104,35,108,220))).mean;shore_on=ImageStat.Stat(with_shelf.crop((104,35,108,220))).mean
+assert shore_on[1]/max(1,shore_on[2])>shore_off[1]/max(1,shore_off[2])+0.02,(shore_on,shore_off)
+metrics['offshore_former_period_amplitudes_dn']=amps
+metrics['cycles_shelf_enabled_disabled_rgb']=[shore_on,shore_off]
 records=[]
 for line in (out/'server.log').read_text().splitlines():
  try:f=json.loads(line).get('fields',{})

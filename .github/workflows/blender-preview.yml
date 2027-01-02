@@ -10,6 +10,7 @@ on:
       - 'examples/compose.yml'
       - 'examples/scene3d/blender/render_glb.py'
       - 'examples/scene3d/blender/water_material.py'
+      - 'examples/scene3d/blender/test_water_material.py'
       - 'examples/scene3d/blender/forest_proxies.py'
       - 'examples/scene3d/blender/weather_volume.py'
       - 'examples/scene3d/blender/test_forest_proxies.py'
@@ -83,6 +84,9 @@ jobs:
           docker exec "$container" python3 /tmp/blender_viewport_http_smoke.py /usr/local/bin/map-tile-render-gpu /tmp/blender-viewport-proof /opt/blender/blender
           docker cp tests/blender_ground_material_http_smoke.py "$container:/tmp/blender_ground_material_http_smoke.py"
           docker exec "$container" python3 /tmp/blender_ground_material_http_smoke.py /usr/local/bin/map-tile-render-gpu /tmp/blender-ground-proof /opt/blender/blender
+          docker cp examples/scene3d/blender/water_material.py "$container:/tmp/water_material.py"
+          docker cp examples/scene3d/blender/test_water_material.py "$container:/tmp/test_water_material.py"
+          docker exec "$container" /opt/blender/blender -b --factory-startup --threads 2 --python-exit-code 1 --python /tmp/test_water_material.py
           docker cp tests/blender_water_http_smoke.py "$container:/tmp/blender_water_http_smoke.py"
           docker exec "$container" python3 /tmp/blender_water_http_smoke.py /usr/local/bin/map-tile-render-gpu /tmp/blender-water-proof /opt/blender/blender
           docker cp tests/blender_road_optical_http_smoke.py "$container:/tmp/blender_road_optical_http_smoke.py"

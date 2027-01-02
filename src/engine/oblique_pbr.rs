@@ -32,6 +32,9 @@ pub struct PbrMaterial {
     pub ao:f32,
     pub normal_strength:f32,
     pub displacement_m:f32,
+    /// Illustrative distance from mapped shore, not measured water depth.
+    #[serde(skip_serializing_if="Option::is_none")] pub water_shelf_m:Option<f32>,
+    #[serde(skip_serializing_if="Option::is_none")] pub water_shallow_mix:Option<f32>,
     /// Linear emission color; independent of incident light.
     pub emissive:[f32;3],
 }
@@ -46,9 +49,14 @@ impl PbrMaterial{
             MaterialKind::Asphalt=>(0.96,0.0,0.95,0.15),
             _=>(0.78,0.0,1.0,0.0),
         };
-        Self{kind,roughness,metallic,ao,normal_strength,displacement_m:0.0,emissive:[0.;3]}
+        Self{kind,roughness,metallic,ao,normal_strength,displacement_m:0.0,water_shelf_m:None,water_shallow_mix:None,emissive:[0.;3]}
     }
+    pub fn optical_shelf_m(self)->f64{f64::from(self.water_shelf_m.unwrap_or(520.))}
+    pub fn shallow_mix(self)->f64{f64::from(self.water_shallow_mix.unwrap_or(1.))}
     pub fn validate(self)->Result<()>{
+        ensure!(self.kind==MaterialKind::Water||(self.water_shelf_m.is_none()&&self.water_shallow_mix.is_none()),"optical shelf is a water-only material setting");
+        ensure!(self.water_shelf_m.is_none_or(|v|v.is_finite()&&(0.0..=2000.0).contains(&v)),"invalid optical water shelf width");
+        ensure!(self.water_shallow_mix.is_none_or(|v|v.is_finite()&&(0.0..=1.0).contains(&v)),"invalid optical water shallow colour mix");
         ensure!([self.roughness,self.metallic,self.ao].iter().all(|v|v.is_finite()&&(0.0..=1.0).contains(v)),"invalid PBR coefficients");
         ensure!(self.normal_strength.is_finite()&&(0.0..=4.0).contains(&self.normal_strength),"invalid PBR normal strength");
         ensure!(self.displacement_m.is_finite()&&(0.0..=10.0).contains(&self.displacement_m),"invalid PBR displacement");
@@ -486,6 +494,13 @@ mod tests{
   assert!((l.origin[0]/l.step-(l.origin[0]/l.step).round()).abs()<1e-9);
   assert!((l.origin[1]/l.step-(l.origin[1]/l.step).round()).abs()<1e-9);
   assert!(l.z_min<20.&&l.z_min+l.z_range>320.);
+ }
+ #[test]fn water_optics_settings_do_not_rewrite_old_project_defaults(){
+  let legacy=PbrMaterial::preset(MaterialKind::Water);let encoded=serde_json::to_value(legacy).unwrap();
+  assert!(encoded.get("water_shelf_m").is_none()&&encoded.get("water_shallow_mix").is_none());assert_eq!(legacy.optical_shelf_m(),520.);assert_eq!(legacy.shallow_mix(),1.);
+  let custom:PbrMaterial=serde_json::from_value(serde_json::json!({"kind":"water","water_shelf_m":1200.,"water_shallow_mix":0.4})).unwrap();
+  assert!(custom.validate().is_ok());assert_eq!(custom.optical_shelf_m(),1200.);assert!((custom.shallow_mix()-0.4).abs()<1e-6);
+  let mut m=custom;m.water_shelf_m=Some(2001.);assert!(m.validate().is_err());m=custom;m.water_shallow_mix=Some(-0.1);assert!(m.validate().is_err());m=custom;m.kind=MaterialKind::Grass;assert!(m.validate().is_err());
  }
  #[test]fn validates_materials(){let mut m=PbrMaterial::default();m.roughness=f32::NAN;assert!(m.validate().is_err());m=PbrMaterial::preset(MaterialKind::Ground);m.displacement_m=2.;assert!(m.validate().is_ok());assert_ne!(displace([3.,7.,0.],m)[2],0.);m.kind=MaterialKind::Water;assert!(m.validate().is_err());}
 }

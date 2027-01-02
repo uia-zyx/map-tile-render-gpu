@@ -81,8 +81,10 @@ try{
  await until('document.querySelectorAll(".project-history-row").length>=3','real revision list');
  await screenshot('project-history-en');
  // Current red render is the newest row; older rollback row is green.
+ await until('document.querySelectorAll(".project-history-row").length>=3 && !document.querySelectorAll(".project-history-row")[1].disabled','historical revision selectable');
  await evaluate('document.querySelectorAll(".project-history-row")[1].click();true');
- await until('!!document.querySelector(".project-history-diff")','actual diff');
+ try{await until('!!document.querySelector(".project-history-diff")','actual diff');}
+ catch(error){console.error('History diagnostic:',await evaluate('document.querySelector(".project-history-dialog")?.innerText'));throw error;}
  await screenshot('project-history-diff-en');
  await clickText('.project-history-diff button','Restore as a new revision');
  await until('!document.querySelector(".project-history-dialog")','browser rollback');

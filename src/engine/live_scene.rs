@@ -330,6 +330,7 @@ fn export_mode(mesh:&Mesh,bounds:[f64;4],content_uri:&str,reference_m:f64,projec
    extras["rustmapPbrKind"]=json!(authored.kind);
    if image_color.is_some(){extras["rustmapMeasuredImagery"]=json!(true);}
    extras["rustmapPbrNormalStrength"]=json!(authored.normal_strength);
+   if authored.kind==MaterialKind::Water{extras["rustmapWaterShelfMetres"]=json!(authored.optical_shelf_m());extras["rustmapWaterShallowMix"]=json!(authored.shallow_mix());}
    extras["rustmapPbrAo"]=json!(authored.ao);
    extras["rustmapPbrRoughness"]=json!(authored.roughness);
    extras["rustmapPbrMetallic"]=json!(authored.metallic);
@@ -377,7 +378,7 @@ fn export_mode(mesh:&Mesh,bounds:[f64;4],content_uri:&str,reference_m:f64,projec
   let mut m=Mesh::default();
   for (i,order) in [1,2,3].into_iter().enumerate(){let x=i as f64*2.;m.triangle([[x,0.,0.],[x+1.,0.,0.],[x,1.,0.]],[70,80,90],order,true).unwrap();}
   m.set_ground_profile(2,GroundProfile::Wetland);
-  let mut water=PbrMaterial::preset(MaterialKind::Water);water.roughness=0.37;water.normal_strength=1.6;water.ao=0.8;
+  let mut water=PbrMaterial::preset(MaterialKind::Water);water.roughness=0.37;water.normal_strength=1.6;water.ao=0.8;water.water_shelf_m=Some(750.);water.water_shallow_mix=Some(0.6);
   let mut asphalt=PbrMaterial::preset(MaterialKind::Asphalt);asphalt.metallic=0.2;asphalt.emissive=[2.,0.5,0.];
   let p=MaterialPalette::from([(1,water),(2,asphalt),(3,water)]);
   let cap=ProjectedCapacity{mesh_bytes:8*1024*1024,glb_bytes:8*1024*1024};
@@ -387,7 +388,7 @@ fn export_mode(mesh:&Mesh,bounds:[f64;4],content_uri:&str,reference_m:f64,projec
   let materials=j["materials"].as_array().unwrap();assert_eq!(materials.len(),3);
   let w=materials.iter().find(|m|m["extras"]["rustmapPbrKind"]=="water").unwrap();
   let near=|v:&Value,n:f64|assert!((v.as_f64().unwrap()-n).abs()<1e-6);
-  near(&w["pbrMetallicRoughness"]["roughnessFactor"],0.37);near(&w["extras"]["rustmapPbrNormalStrength"],1.6);near(&w["extras"]["rustmapPbrAo"],0.8);
+  near(&w["pbrMetallicRoughness"]["roughnessFactor"],0.37);near(&w["extras"]["rustmapPbrNormalStrength"],1.6);near(&w["extras"]["rustmapPbrAo"],0.8);near(&w["extras"]["rustmapWaterShelfMetres"],750.);near(&w["extras"]["rustmapWaterShallowMix"],0.6);
   let a=materials.iter().find(|m|m["extras"]["rustmapPbrKind"]=="asphalt").unwrap();near(&a["pbrMetallicRoughness"]["metallicFactor"],0.2);near(&a["extensions"]["KHR_materials_emissive_strength"]["emissiveStrength"],2.);assert_eq!(a["emissiveFactor"],json!([1.,0.25,0.]));
   let wet=materials.iter().find(|m|m["extras"]["rustmapSyntheticGround"]=="wetland").unwrap();assert_eq!(wet["extras"]["rustmapPbrKind"],"ground");
   assert!(j["extensionsUsed"].as_array().unwrap().contains(&json!("KHR_materials_emissive_strength")));

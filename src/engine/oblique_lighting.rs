@@ -135,7 +135,7 @@ fn apply_water_optics(g:&[Surface],f:Frame,solar:super::oblique_raster::SolarPro
  let view=[f.u[0]*f.sin,f.u[1]*f.sin,f.cos];
  for (i,s) in g.iter().enumerate(){if !water[i]{continue}let Some(mat)=materials.get(&s.order)else{continue};
    let p=f.world(i%n,i/n,s.z);
-   let shore=oblique_water::shore_factor(distance[i],f.m,p[1]);
+   let shore=oblique_water::shore_factor_with_width(distance[i],f.m,p[1],mat.optical_shelf_m())*mat.shallow_mix();
    let rgb=rgba[i*4..i*4+3].try_into().unwrap_or([0;3]);
    let color=oblique_water::shade(rgb,p,f.m,shore,mat.roughness,mat.normal_strength,solar.direction,view,light.is_daylight());
    rgba[i*4..i*4+3].copy_from_slice(&color);

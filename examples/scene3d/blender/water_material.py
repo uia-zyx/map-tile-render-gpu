@@ -13,8 +13,11 @@ import bpy
 import numpy as np
 from mathutils import Matrix
 
-HALO = 32
-MAX_RADIUS = 24
+# A ground-metre optical shelf is only an illustrative colour cue. The
+# coarse mask keeps its entire influence radius at close zoom without
+# allocating a giant native-resolution halo.
+SHELF_GROUND_METRES = 520.0
+MAX_RADIUS = 112
 MAX_TRIANGLES = 150_000
 MAX_RASTER_WORK = 20_000_000
 
@@ -36,18 +39,23 @@ def is_water(material):
     return material is not None and material.get("rustmapPbrKind") == "water" and not material.get("rustmapMeasuredImagery", False)
 
 
-def shore_mask(meshes, bounds, source_bounds, span, image_size):
+def shore_mask(meshes, bounds, source_bounds, span, image_size, shelf_ground_m=SHELF_GROUND_METRES):
     """Bounded projected nadir polygon union raster, never output geometry.
 
-    The returned float image has 32px halo and a max 24px synthetic shore
-    band. Unknown source coverage outside sourceBounds is not a land seed.
+    The mask has a metric shelf and conservative halo, at most 112 samples
+    from the mapped boundary. Unknown source coverage is not a land seed.
     """
-    core = min(int(image_size), 1024)
-    if core < 16:
+    core_limit = min(int(image_size), 1024)
+    if core_limit < 16:
         return None, "small_image"
-    px = span / core
-    n = core + 2 * HALO
-    origin = -span / 2 - HALO * px
+    cy=(bounds[1]+bounds[3])/2
+    shelf = shelf_ground_m * math.cosh(cy/6378137.0)
+    px = max(span / core_limit, shelf / MAX_RADIUS)
+    core = int(math.ceil(span / px))
+    radius = shelf / px
+    halo = int(math.ceil(radius))+2
+    n = core + 2 * halo
+    origin = -core * px / 2 - halo * px
     mask = np.zeros((n, n), dtype=np.bool_)
     work = total = 0
 
@@ -110,27 +118,44 @@ def shore_mask(meshes, bounds, source_bounds, span, image_size):
     seed &= mask & known
     if not seed.any():
         return None, "all_water_or_unknown_shore"
-    distance = np.where(seed, 0.5, float(1e6)).astype(np.float32)
-    # Exact radius-limited chamfer transform by repeated neighbour
-    # relaxation. No wrap-around; diagonal costs are sqrt(2).
-    for _ in range(MAX_RADIUS):
-        old = distance
-        nxt = old.copy()
-        for dy, dx, cost in ((1,0,1),(-1,0,1),(0,1,1),(0,-1,1),(1,1,math.sqrt(2)),(1,-1,math.sqrt(2)),(-1,1,math.sqrt(2)),(-1,-1,math.sqrt(2))):
-            a=slice(max(0,dy),min(n,n+dy));b=slice(max(0,dx),min(n,n+dx))
-            c=slice(max(0,-dy),min(n,n-dy));d=slice(max(0,-dx),min(n,n-dx))
-            np.minimum(nxt[a,b], old[c,d]+cost, out=nxt[a,b])
-        distance=nxt
-    radius = min(float(MAX_RADIUS), 64.0 * math.cosh(cy/6378137.0)/px)
-    alpha = np.clip(distance / max(radius,1e-6),0,1)
-    alpha = (1-alpha*alpha*(3-2*alpha)) * mask * known
+    distance = chamfer_distance(seed)
+    # Smooth illumination/absorption proxy. The broad shelf fades before
+    # the halo ends, so independently rendered neighbours agree. This
+    # represents distance offshore, not bathymetric metres.
+    x = np.clip(distance / max(radius,1e-6),0,1)
+    # Store normalized distance; each water layer can apply its own width
+    # and tint strength. Unknown/land texels are deep, not false shallow.
+    x=np.where(mask & known,x,1.)
     pix = np.ones((n,n,4),dtype=np.float32)
-    pix[:,:,:3] = alpha[:,:,None]
+    pix[:,:,:3] = x[:,:,None]
     image=bpy.data.images.new("RustMap synthetic source shoreline proximity",width=n,height=n,alpha=False,float_buffer=True)
     image.colorspace_settings.name="Non-Color"
     image.pixels.foreach_set(pix.ravel())
     image.update()
-    return (image, origin, n*px), "source_boundary_proximity_not_depth"
+    return (image, origin, n*px, shelf_ground_m), "source_boundary_proximity_not_depth"
+
+
+def chamfer_distance(seed):
+    """Eight-neighbour distance; no periodic wrap, O(rows*cols) storage/work."""
+    dist=np.where(seed,0.5,1.0e6).astype(np.float32)
+    width=dist.shape[1]
+    x=np.arange(width,dtype=np.float32)
+    d=np.float32(math.sqrt(2))
+    def horizontal(row):
+        row[:]=np.minimum.accumulate(row-x)+x
+        row[:]=np.minimum.accumulate(row[::-1]-x)[::-1]+x[::-1]
+    for reverse in (False,True):
+        indices=range(dist.shape[0]-1,-1,-1) if reverse else range(dist.shape[0])
+        last=None
+        for y in indices:
+            row=dist[y]
+            if last is not None:
+                np.minimum(row,last+1,out=row)
+                np.minimum(row[1:],last[:-1]+d,out=row[1:])
+                np.minimum(row[:-1],last[1:]+d,out=row[:-1])
+            horizontal(row)
+            last=row
+    return dist
 
 
 def shader_math(nodes, links, op, left, right=None, label=""):
@@ -185,40 +210,64 @@ def enhances(material, center, span, size, tilt, azimuth, shore):
         local=xyz.outputs[0]
 
     footprint=span/size
-    def wave(period,angle,phase,amplitude):
-        k=math.tau/period
-        direction=(k*math.cos(angle),k*math.sin(angle),0.)
-        # Global phase uses doubles; local shader coords stay small even at
-        # ±20 million Mercator metres. Adjacent projected tiles agree.
-        global_phase=(center[0]*direction[0]+center[1]*direction[1]+phase)%math.tau
-        weight=amplitude*(1.-max(0.,min(1.,(footprint/period-0.18)/0.28)))
-        dot=vec_math(nodes,links,"DOT_PRODUCT",local,direction)
-        sin=shader_math(nodes,links,"SINE",shader_math(nodes,links,"ADD",dot,global_phase))
-        return shader_math(nodes,links,"MULTIPLY",sin,weight)
-
-    broad=shader_math(nodes,links,"ADD",wave(132.,0.27,0.8,0.08),wave(437.,1.76,2.4,0.06))
-    ripple=shader_math(nodes,links,"ADD",wave(9.,0.44,0.6,0.35),wave(27.,2.15,1.3,0.21))
-    factor=shader_math(nodes,links,"ADD",shader_math(nodes,links,"ADD",broad,shader_math(nodes,links,"MULTIPLY",ripple,0.055*min(normal_strength,1.))),0.78)
+    def noise(period_projected_m, detail, offset):
+        # Continuous aperiodic fBm, not a directional sine wave. Normalize
+        # local coordinates before translating the stable global origin.
+        period=period_projected_m
+        vec=vec_math(nodes,links,"SCALE",local,1./period)
+        coord=vec_math(nodes,links,"ADD",vec,(center[0]/period+offset,center[1]/period+offset*0.317,offset*0.053))
+        tex=nodes.new("ShaderNodeTexNoise")
+        tex.noise_dimensions="3D"
+        tex.inputs["Scale"].default_value=1.
+        tex.inputs["Detail"].default_value=detail
+        tex.inputs["Roughness"].default_value=.57
+        links.new(coord,tex.inputs["Vector"])
+        return tex.outputs["Fac"]
+    def centered_weight(period_projected_m,amount,detail,offset):
+        atten=1.-max(0.,min(1.,(footprint/period_projected_m-0.16)/0.28))
+        return shader_math(nodes,links,"MULTIPLY",shader_math(nodes,links,"SUBTRACT",noise(period_projected_m,detail,offset),0.5),amount*atten)
+    # Only subdued, non-repeating large optical variation changes albedo.
+    # Detail waves affect normals, never create bright/dark stripes in colour.
+    broad=shader_math(nodes,links,"ADD",centered_weight(1150.,.07,2.1,13.),centered_weight(330.,.035,1.5,47.))
+    factor=shader_math(nodes,links,"ADD",broad,0.79)
+    ripple=shader_math(nodes,links,"ADD",centered_weight(17.,.75,2.,23.),centered_weight(46.,.25,2.,81.))
     base=bsdf.inputs["Base Color"];old=base.links[0].from_socket if base.is_linked else None
     multiply=nodes.new("ShaderNodeMixRGB");multiply.blend_type="MULTIPLY";multiply.label="Synthetic offshore optical variation"
     multiply.inputs[0].default_value=1.
     link_old_or_value(links,old,multiply.inputs[1],tuple(base.default_value))
     links.new(factor,multiply.inputs[2])
     color=multiply.outputs[0]
-    if shore is not None:
-        image,origin,scale=shore
+    own_width=max(0.,min(2000.,float(material.get("rustmapWaterShelfMetres",SHELF_GROUND_METRES))))
+    mix_strength=max(0.,min(1.,float(material.get("rustmapWaterShallowMix",1.))))
+    if shore is not None and own_width>0. and mix_strength>0.:
+        image,origin,scale,max_width=shore
         tex=nodes.new("ShaderNodeTexImage");tex.image=image;tex.interpolation="Linear";tex.extension="CLIP";tex.label="Source shoreline proximity (not depth)"
         coord=vec_math(nodes,links,"ADD",geo.outputs["Position"],(-origin,-origin,0.))
         links.new(vec_math(nodes,links,"SCALE",coord,1./scale),tex.inputs["Vector"])
+        # Transform shared normalized distance to this material's width.
+        # Smoothstep falls from 1 at the mapped shore to 0 at the chosen width.
+        normalized=shader_math(nodes,links,"MULTIPLY",tex.outputs["Color"],max_width/own_width)
+        falloff=nodes.new("ShaderNodeMapRange");falloff.clamp=True;falloff.interpolation_type="SMOOTHSTEP"
+        falloff.inputs["From Min"].default_value=0.;falloff.inputs["From Max"].default_value=1.
+        falloff.inputs["To Min"].default_value=1.;falloff.inputs["To Max"].default_value=0.
+        links.new(normalized,falloff.inputs["Value"])
+        shore_alpha=shader_math(nodes,links,"MULTIPLY",falloff.outputs["Result"],mix_strength)
         blend=nodes.new("ShaderNodeMixRGB");blend.blend_type="MIX";blend.label="Illustrative littoral optical tint"
-        links.new(shader_math(nodes,links,"MULTIPLY",tex.outputs["Color"],0.48),blend.inputs[0])
-        links.new(color,blend.inputs[1]);blend.inputs[2].default_value=(0.073,0.24,0.20,1.)
-        color=blend.outputs[0]
+        # Deep blue/turquoise transitions are broad and monotonic; the
+        # brighter sandy/green shallows occupy just the inner shelf.
+        links.new(shader_math(nodes,links,"MULTIPLY",shore_alpha,0.47),blend.inputs[0])
+        links.new(color,blend.inputs[1]);blend.inputs[2].default_value=(0.058,0.207,0.158,1.)
+        shoal=nodes.new("ShaderNodeMixRGB");shoal.label="Illustrative shallow-water optical absorption"
+        shoal.blend_type="MIX"
+        shallow=shader_math(nodes,links,"POWER",shore_alpha,7.)
+        links.new(shader_math(nodes,links,"MULTIPLY",shallow,0.23),shoal.inputs[0])
+        links.new(blend.outputs[0],shoal.inputs[1]);shoal.inputs[2].default_value=(0.18,0.28,0.18,1.)
+        color=shoal.outputs[0]
     links.new(color,base)
     if normal_strength>0.:
         bump=nodes.new("ShaderNodeBump");bump.label="Footprint-filtered synthetic water ripples"
-        bump.inputs["Strength"].default_value=min(1.,normal_strength)
-        bump.inputs["Distance"].default_value=0.16*max(1.,normal_strength)
+        bump.inputs["Strength"].default_value=min(1.,normal_strength)*0.45
+        bump.inputs["Distance"].default_value=0.055*max(1.,normal_strength)
         links.new(ripple,bump.inputs["Height"])
         existing=bsdf.inputs["Normal"]
         if existing.is_linked:
@@ -228,7 +277,7 @@ def enhances(material, center, span, size, tilt, azimuth, shore):
     # surface is intentional, without measurement of bottom or water depth.
     if "IOR" in bsdf.inputs:
         bsdf.inputs["IOR"].default_value=1.333
-    material["rustmapWaterDepth"]="not_measured; illustrative opaque optical surface"
+    material["rustmapWaterDepth"]="not_measured; shoreline-distance optical shelf, opaque surface"
     return True
 
 
@@ -240,12 +289,15 @@ def enhance_projected_water(source_path, xyz_span, image_size, xyz_tilt=0, xyz_a
         return {"water_materials":0,"shore_mode":"missing_projected_metadata"}
     bounds,source_bounds,has_imagery=meta
     if has_imagery:
-        return {"water_materials":0,"shore_mode":"georeferenced_imagery_preserved","measured_bathymetry":False}
+        return {"water_materials":0,"shore_mode":"georeferenced_imagery_preserved","measured_bathymetry":False,"optical_shelf_width_ground_m":SHELF_GROUND_METRES,"surface_spectrum":"aperiodic_micro_normals"}
     pool=[mat for mat in bpy.data.materials if is_water(mat)]
     if not pool:
         return {"water_materials":0,"shore_mode":"no_explicit_water"}
-    shore,mode=(None,"nadir_only") if xyz_tilt else shore_mask([obj for obj in bpy.context.scene.objects if obj.type=="MESH"],bounds,source_bounds,xyz_span,image_size)
+    shelf_width=max((max(0.,min(2000.,float(mat.get("rustmapWaterShelfMetres",SHELF_GROUND_METRES)))) for mat in pool if float(mat.get("rustmapWaterShallowMix",1.))>0.),default=0.)
+    shore,mode=((None,"nadir_only") if xyz_tilt else
+                ((None,"optical_shelf_disabled") if shelf_width<=0 else
+                 shore_mask([obj for obj in bpy.context.scene.objects if obj.type=="MESH"],bounds,source_bounds,xyz_span,image_size,shelf_width)))
     # Call after any camera affine transform; mask is only built for nadir.
     center=((bounds[0]+bounds[2])/2,(bounds[1]+bounds[3])/2)
     enhanced=sum(enhances(mat,center,xyz_span,image_size,xyz_tilt,xyz_azimuth,shore) for mat in pool)
-    return {"water_materials":enhanced,"shore_mode":mode,"measured_bathymetry":False}
+    return {"water_materials":enhanced,"shore_mode":mode,"measured_bathymetry":False,"optical_shelf_width_ground_m":shelf_width,"surface_spectrum":"aperiodic_micro_normals"}

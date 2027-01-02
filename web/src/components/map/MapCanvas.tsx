@@ -20,6 +20,7 @@ import {nativeToLibreZoom,libreToNativeZoom} from '../../domain/render/aggregate
 import {studioXyz256Paint} from '../../domain/render/studioXyz256Paint';
 import {parseDiagnosticReport,receiptId,type DiagnosticReport} from '../../domain/render/renderDiagnosticsDomain';
 import {fetchSharedTile} from '../../domain/render/sharedTileFetch';
+import {viewportRenderSchedule} from '../../domain/render/viewportRenderSchedule';
 import {RenderHttpError,renderHttpError,renderFailureMessage,type RenderFailure} from '../../domain/render/renderHttpError';
 import {RenderHttpNotice} from './RenderHttpNotice';
 import {parseObliqueBackend,obliqueBackendLabel,type ObliqueBackend} from '../../domain/render/obliqueBackend';
@@ -113,23 +114,19 @@ export const MapCanvas=forwardRef<MapApi,Props>(function MapCanvas(props,ref){
  const viewportSettings=viewportMode&&props.oblique?obliqueParams(props.oblique,props.layers.filter(l=>l.visible&&l.opacity>0).map(l=>l.id)).toString():'';
  useEffect(()=>{
   const m=map.current;if(!m||!mapReady||!viewportMode||props.paused){setViewportImage(null);setViewportStatus('idle');return;}
-  let active=true;let timer:number|undefined;let current:AbortController|null=null;let identity='';
-  const stop=()=>{window.clearTimeout(timer);current?.abort();current=null;viewportCancel.current=null;};
-  const moved=()=>{
-   stop();
-   // Only one settled camera has a request. Map movement interrupts the old
-   // HTTP body and native cancellation; no static 15-second tile timeout.
-   timer=window.setTimeout(async()=>{
-    const bounds=boundsOf(m);if(!bounds)return;
+  let active=true;
+  const scheduler=viewportRenderSchedule(()=>{
+    const bounds=boundsOf(m);if(!bounds)return null;
     const z=nativeZoom(m),canvas=m.getCanvas();
     const width=Math.max(1,Math.round(canvas.clientWidth)),height=Math.max(1,Math.round(canvas.clientHeight));
-    if(z<10||width>4096||height>4096){setViewportStatus('error');counters.current.lastError='Рендер экрана доступен при z10–22 и размере до 4096 px';counters.current.errors=1;publish();return;}
-    const next=JSON.stringify([bounds,width,height,viewportSettings,props.prefix,props.refreshEpoch,viewportEpoch]);
-    if(next===identity)return;identity=next;
-    const ctrl=new AbortController();current=ctrl;viewportCancel.current=ctrl;
+    if(z<10||width>4096||height>4096){setViewportStatus('error');counters.current.lastError='Рендер экрана доступен при z10–22 и размере до 4096 px';counters.current.errors=1;counters.current.loading=0;publish();return null;}
+    const next=JSON.stringify([bounds,z,width,height,viewportSettings,props.prefix,props.refreshEpoch,viewportEpoch]);
+    return {key:next,value:{bounds,z,width,height}};
+   },async({bounds,z,width,height},next,ctrl)=>{
+    viewportCancel.current=ctrl;
     setViewportStatus('rendering');counters.current.loading=1;counters.current.errors=0;counters.current.lastError=undefined;counters.current.renderFailures=undefined;publish();
     const q=new URLSearchParams(viewportSettings);q.set('viewport_bbox',bounds.join(','));q.set('viewport_width',String(width));q.set('viewport_height',String(height));
-    const valid=()=>active&&!ctrl.signal.aborted&&current===ctrl;
+    const valid=()=>active&&!ctrl.signal.aborted&&scheduler.current()===ctrl;
     try{
      const response=await fetch((props.prefix??'')+'/viewport3d/'+z+'?'+q.toString(),{signal:ctrl.signal,cache:'no-store'});
      if(!valid())return;
@@ -141,12 +138,19 @@ export const MapCanvas=forwardRef<MapApi,Props>(function MapCanvas(props,ref){
      const gsd=Number(response.headers.get('x-map-3d-gsd-effective-ground-m'));counters.current.gsdGround=gsd>0?gsd:undefined;counters.current.gsdLimited=response.headers.get('x-map-3d-gsd-limit')!=='none';
      setViewportImage({url:URL.createObjectURL(blob),bounds,identity:next});setViewportStatus('ready');counters.current.loaded=1;
     }catch(error){if(!valid())return;setViewportStatus('error');counters.current.errors=1;counters.current.lastError=error instanceof Error?error.message:String(error);if(error instanceof RenderHttpError)counters.current.renderFailures=new Map([['@viewport',{failure:error.detail,zoom:z}]]);}
-    finally{if(valid()){current=null;viewportCancel.current=null;counters.current.loading=0;publish();}}
-   },250);
+    finally{if(valid()){viewportCancel.current=null;counters.current.loading=0;publish();}}
+   },()=>m.isMoving());
+  const moved=scheduler.schedule;
+  const cancelMoving=()=>{
+   // MapLibre.resize emits synthetic movestart/moveend even if its dimensions
+   // are unchanged. Only a genuinely moving camera should abort right away.
+   const rendering=Boolean(scheduler.current());
+   if(!scheduler.moving())return;
+   if(rendering)setViewportStatus('idle');
+   viewportCancel.current=null;counters.current.loading=0;publish();
   };
-  const cancelMoving=()=>{if(current){stop();identity='';counters.current.loading=0;publish();}};
   m.on('movestart',cancelMoving);m.on('moveend',moved);m.on('resize',moved);moved();
-  return()=>{active=false;stop();m.off('movestart',cancelMoving);m.off('moveend',moved);m.off('resize',moved);counters.current.loading=0;publish();};
+  return()=>{active=false;scheduler.dispose();viewportCancel.current=null;m.off('movestart',cancelMoving);m.off('moveend',moved);m.off('resize',moved);counters.current.loading=0;publish();};
  },[mapReady,viewportMode,props.paused,props.prefix,props.refreshEpoch,viewportSettings,viewportEpoch]);
  useEffect(()=>{const url=viewportImage?.url;return()=>{if(url)URL.revokeObjectURL(url);};},[viewportImage?.url]);
  const [terrainImage,setTerrainImage]=useState<{blob:Blob;url:string}|null>(null);
