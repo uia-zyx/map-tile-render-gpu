@@ -18,8 +18,9 @@ def fixture(root):
         ("crop",{"landuse":"farmland"},"ground",[161,154,145],"ground"),
         ("water",{"natural":"water","landuse":"grass"},"water",[35,85,130],"ground"),
         ("road",{"landuse":"grass"},"asphalt",[50,55,60],"ground"),
-        ("unknown",{"landuse":"residential"},"ground",[130,115,98],"ground"),
+        ("unknown",{"custom":"unclassified-fixture"},"ground",[130,115,98],"ground"),
         ("roof",{"building":"yes","height":"5"},"masonry",[130,77,59],"building"),
+        ("settlement",{"landuse":"residential"},"ground",[130,115,98],"ground"),
     ]):
         left=10+(i%3)*80;top=10+(i//3)*80
         ring=[ll(left,top),ll(left+55,top),ll(left+55,top+55),ll(left,top+55),ll(left,top)]
@@ -58,11 +59,11 @@ with tempfile.TemporaryDirectory(prefix="rustmap-mapped-season-") as work:
             # Protected materials and unknown ground remain identical in all seasons.
             for i in [3,4,5]:
                 assert len({p(s,i) for s in imgs})==1,(i,[p(s,i) for s in imgs])
-            for i in [0,1,2,6]:
+            for i in [0,1,2,6,7]:
                 assert sum(p("winter",i))>sum(p("summer",i)),(i,p("winter",i),p("summer",i))
             assert p("autumn",0)[0]>p("summer",0)[0]
             assert get(ordinary)[0]==before
-            print("classified seasonal PNG: grass/forest/crop/roof whitening, protected water/asphalt/unknown ground, cache and 2D stable")
+            print("classified seasonal PNG: grass/forest/crop/roof/settlement whitening, protected water/asphalt/unknown ground, cache and 2D stable")
         except Exception:
             stream.flush();print((root/"server.log").read_text(errors="replace")[-6000:],file=sys.stderr);raise
         finally:proc.terminate();proc.wait(timeout=10)
