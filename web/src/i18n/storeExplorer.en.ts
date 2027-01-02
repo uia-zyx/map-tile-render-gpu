@@ -60,6 +60,7 @@ export default {
  "Пустой файл":"Empty file",
  "GeoJSON слишком велик для прямого подключения":"GeoJSON is too large to link directly",
  "Не распознан физический TIFF":"Physical TIFF was not recognized",
+ "Не распознан физический FlatGeobuf":"Physical FlatGeobuf was not recognized",
  "Не распознан физический MBTiles":"Physical MBTiles was not recognized",
  "Архив MBTiles":"MBTiles archive",
  "Проверяем архив…":"Checking archive…",

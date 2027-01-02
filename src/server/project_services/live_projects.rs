@@ -127,6 +127,7 @@ enum Source {
     Drawing(Arc<Scene>,DrawingGeometry),
     Raster(PathBuf, Kind, Option<vector_mbtiles::RasterMetadata>),
     SharedVector(PathBuf, vector_mbtiles::Settings),
+    SharedFgb(PathBuf,map_tile_render_gpu::data::native_store::SourceStoreConfig),
 }
 fn local_scene(store: &ProjectStore, k: &str, path: &str, budget: &mut u64) -> Result<Arc<Scene>> {
     // Limit this first slice to GeoJSON decoded directly (no GDAL / VSI / external drivers).
@@ -222,6 +223,9 @@ fn build(
                     let settings=matches.next().context("selected vector MBTiles layer missing")?.clone();
                     ensure!(matches.next().is_none(),"ambiguous vector MBTiles layer");
                     (id,Source::SharedVector(file,settings))
+                } else if shared&&ext.ends_with(".fgb"){
+                    let file=store.resolve_asset(k,path)?;
+                    (id,Source::SharedFgb(file,map_tile_render_gpu::data::native_store::SourceStoreConfig::shared_fgb(path)?))
                 } else if (path.starts_with("images/") || path.starts_with("data/") || shared)
                     && (ext.ends_with(".tif") || ext.ends_with(".tiff")
                         || ((path.starts_with("images/uploads/")||shared) && ext.ends_with(".mbtiles")))
@@ -408,6 +412,10 @@ fn build(
                             settings.filter=combine(inherited)?;
                             settings.validate_filter()?;
                             (Kind::Vector,Some(path.clone()),None,None,None,None,None,Some(settings))
+                        }
+                        Source::SharedFgb(path,settings)=>{
+                            let mut settings=settings.clone();settings.filter=combine(inherited)?;source_store=Some(settings);
+                            (Kind::Vector,Some(path.clone()),None,None,None,None,None,None)
                         }
                         Source::Raster(path, kind, _) => {
                             anyhow::ensure!(
@@ -760,7 +768,7 @@ impl Projects {
             // sanitized; filesystem/DB secrets must not reach HTTP clients.
             let mut app=build(&base,&store,&k,&draft,cache_budget.clone()).map_err(|_e|{
                 tracing::warn!(target: "map_tile_render_gpu::live_projects", "project activation invalid");
-                if draft.sources.iter().any(|s|matches!(s,ProjectSource::Asset{path,..} if path.starts_with("store:")&&path.to_ascii_lowercase().ends_with(".mbtiles"))){bad("invalid active project: shared MBTiles requires an indexed raster PNG/JPEG/WebP archive or an explicit valid vector layer; check file and layer settings")}else{bad("invalid active project: check configured aliases, local GeoJSON/GeoTIFF, project symbol assets, filters and zoom limits")}
+                if draft.sources.iter().any(|s|matches!(s,ProjectSource::Asset{path,..} if path.starts_with("store:")&&path.to_ascii_lowercase().ends_with(".mbtiles"))){bad("invalid active project: shared MBTiles requires an indexed raster PNG/JPEG/WebP archive or an explicit valid vector layer; check file and layer settings")}else if draft.sources.iter().any(|s|matches!(s,ProjectSource::Asset{path,..} if path.starts_with("store:")&&path.to_ascii_lowercase().ends_with(".fgb"))){bad("invalid active project: shared FlatGeobuf requires an indexed physical file with 2D geometry and EPSG:4326 or EPSG:3857")}else{bad("invalid active project: check configured aliases, local GeoJSON/GeoTIFF, project symbol assets, filters and zoom limits")}
             })?;
             if create && !app.patterns.enabled() {
                 let root=store.prepare_pattern_root(&k).map_err(fail)?;
@@ -1043,6 +1051,7 @@ fn source_zoom_editable(layer:&Layer)->bool {
     std::env::var("MAP_PROJECT_EDITABLE_SOURCE_ZOOM").as_deref()==Ok("1")
         && (layer.cfg.vector_mbtiles.as_ref().and_then(|v|v.metadata.as_ref()).is_some()
             || layer.cfg.raster_mbtiles.is_some()
+            || layer.cfg.source_store.as_ref().is_some_and(|s|s.is_shared_fgb())
             || matches!(layer.cfg.kind,Kind::Postgis|Kind::Clickhouse|Kind::Geoparquet)
             || (matches!(layer.cfg.kind,Kind::Geojson|Kind::Vector) && layer.scene.is_some() && layer.cfg.vector_mbtiles.is_none())
             || (matches!(layer.cfg.kind,Kind::Raster|Kind::Hillshade)
@@ -1072,7 +1081,7 @@ fn configured_data_identity(configured:&mut [Value],layers:&[Layer]){
     let mut files=std::collections::HashMap::<PathBuf,usize>::new();
     let mut resolved=std::collections::HashMap::<PathBuf,PathBuf>::new();
     for (value,l) in configured.iter_mut().zip(layers){
-        if l.cfg.source_store.is_some(){value["data_source_key"]=json!(format!("source-{}",l.cfg.id));value["data_source_kind"]=json!(if matches!(l.cfg.kind,Kind::Clickhouse){"clickhouse"}else{"geoparquet"});value["data_source_name"]=json!(l.cfg.title);continue;}
+        if l.cfg.source_store.as_ref().is_some_and(|s|!s.is_shared_fgb()){value["data_source_key"]=json!(format!("source-{}",l.cfg.id));value["data_source_kind"]=json!(if matches!(l.cfg.kind,Kind::Clickhouse){"clickhouse"}else{"geoparquet"});value["data_source_name"]=json!(l.cfg.title);continue;}
         if l.catalog_leaf.is_some(){continue;}
         let Some(path)=l.cfg.path.as_ref() else {continue};
         let identity=resolved.entry(path.clone()).or_insert_with(||std::fs::canonicalize(path).unwrap_or_else(|_|path.clone())).clone();

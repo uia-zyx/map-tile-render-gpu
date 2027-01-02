@@ -116,14 +116,14 @@ export function StoreExplorer({assets,selectedPaths,hillshadePaths,disabled,uplo
  const pbfResult=pbf?.path===current?.path?pbf:null;
  const changeFolder=(value:string)=>{setFolder(value);setQuery('');setSelected('');resetPages();};
  const changeScope=(value:'shared'|'project')=>{setScope(value);changeFolder('');};
- const reasonLabel=(reason:string)=>t(({empty_file:'Пустой файл',geojson_in_memory_limit:'GeoJSON слишком велик для прямого подключения',not_a_physical_tiff:'Не распознан физический TIFF',not_a_physical_mbtiles:'Не распознан физический MBTiles',regional_osmium_import_required:'Нужен региональный импорт Osmium',validated_dataset_import_required:'Нужен импорт с проверкой формата'} as Record<string,string>)[reason]??'Формат пока не поддерживается');
- const typeLabel=(f:Entry)=>({geojson:'GeoJSON',geotiff:'GeoTIFF',dem:t('ЦМР'),mbtiles:'MBTiles',osm_pbf:'OSM PBF',other_vector:t('Векторный файл')}[f.kind]??f.kind);
+ const reasonLabel=(reason:string)=>t(({empty_file:'Пустой файл',geojson_in_memory_limit:'GeoJSON слишком велик для прямого подключения',not_a_physical_tiff:'Не распознан физический TIFF',not_a_physical_mbtiles:'Не распознан физический MBTiles',not_a_physical_fgb:'Не распознан физический FlatGeobuf',regional_osmium_import_required:'Нужен региональный импорт Osmium',validated_dataset_import_required:'Нужен импорт с проверкой формата'} as Record<string,string>)[reason]??'Формат пока не поддерживается');
+ const typeLabel=(f:Entry)=>({geojson:'GeoJSON',geotiff:'GeoTIFF',dem:t('ЦМР'),mbtiles:'MBTiles',flatgeobuf:'FlatGeobuf',osm_pbf:'OSM PBF',other_vector:t('Векторный файл')}[f.kind]??f.kind);
  async function sendFiles(files:File[]){
   if(!files.length||uploading||uploadDisabled)return;const ctrl=new AbortController();uploadAbort.current=ctrl;setUploading(true);setUploadStatus('');const failed:string[]=[];let count=0,last:StoreFile|null=null;
   try{
    for(const item of files){
     if(ctrl.signal.aborted)break;
-    if(!/\.(geojson|tiff?|pbf|mbtiles)$/i.test(item.name)||!item.size||/\.geojson$/i.test(item.name)&&item.size>8*1024*1024){failed.push(item.name+': '+t('Неподдерживаемый формат или размер. Для других форматов используйте расширенный импорт.'));continue;}
+    if(!/\.(geojson|tiff?|pbf|mbtiles|fgb)$/i.test(item.name)||!item.size||/\.geojson$/i.test(item.name)&&item.size>8*1024*1024){failed.push(item.name+': '+t('Неподдерживаемый формат или размер. Для других форматов используйте расширенный импорт.'));continue;}
     try{const response=await fetch('/api/store/files?name='+encodeURIComponent(item.name),{method:'POST',headers:{'Content-Type':'application/octet-stream'},body:item,signal:ctrl.signal});const result=await response.json().catch(()=>null);
      if(!response.ok)throw Error(typeof result?.error==='string'?result.error.slice(0,240):'HTTP '+response.status);
      if(!validStoreFile(result))throw Error('Invalid store response');
@@ -136,7 +136,7 @@ export function StoreExplorer({assets,selectedPaths,hillshadePaths,disabled,uplo
  return <section className={'data-card store-explorer'+(dragging?' store-drop-active':'')} aria-label={t('Хранилище файлов')}
   onDragEnter={e=>{if(!e.dataTransfer.types.includes('Files')||uploadDisabled||uploading)return;e.preventDefault();dragDepth.current++;setDragging(true);}} onDragOver={e=>{if(e.dataTransfer.types.includes('Files')&&!uploadDisabled&&!uploading){e.preventDefault();e.dataTransfer.dropEffect='copy';}}} onDragLeave={e=>{if(!e.dataTransfer.types.includes('Files'))return;dragDepth.current=Math.max(0,dragDepth.current-1);if(!dragDepth.current)setDragging(false);}} onDrop={e=>{if(!e.dataTransfer.types.includes('Files'))return;e.preventDefault();dragDepth.current=0;setDragging(false);void sendFiles(Array.from(e.dataTransfer.files));}}>
   <header className="store-header"><div><h2><FolderOpen size={20}/> {t('Хранилище файлов')}</h2><p>{t('Общие файлы доступны из всех проектов. Подключайте их без копирования.')}</p></div><div className="store-upload-actions">
-   <input ref={file} type="file" multiple accept=".geojson,.tif,.tiff,.osm.pbf,.pbf,.mbtiles" hidden disabled={uploadDisabled||uploading} onChange={e=>void sendFiles(Array.from(e.target.files??[]))}/>
+   <input ref={file} type="file" multiple accept=".geojson,.tif,.tiff,.osm.pbf,.pbf,.mbtiles,.fgb" hidden disabled={uploadDisabled||uploading} onChange={e=>void sendFiles(Array.from(e.target.files??[]))}/>
    <button className="primary" type="button" disabled={uploadDisabled||uploading} onClick={()=>file.current?.click()}><Upload size={16}/> {t(uploading?'Загрузка…':'Загрузить')}</button>
    <button className="icon-btn" type="button" aria-label={t('Обновить файлы')} title={t('Обновить файлы')} disabled={pending||uploading} onClick={()=>{resetPages();setSelected('');setRefresh(n=>n+1);}}><RefreshCw size={17}/></button>
   </div></header>

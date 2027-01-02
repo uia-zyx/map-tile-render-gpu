@@ -34,7 +34,7 @@ fn kind(name:&str)->Option<&'static str>{
     if n.ends_with(".osm.pbf")||n.ends_with(".pbf"){return Some("osm_pbf")}
     match n.rsplit_once('.')?.1{
         "geojson"=>Some("geojson"),"tif"|"tiff"=>Some("geotiff"),"mbtiles"=>Some("mbtiles"),
-        "gpkg"|"fgb"|"shp"|"kml"|"kmz"|"zip"|"gml"|"osm"=>Some("other_vector"),_=>None,
+        "fgb"=>Some("flatgeobuf"),"gpkg"|"shp"|"kml"|"kmz"|"zip"|"gml"|"osm"=>Some("other_vector"),_=>None,
     }
 }
 /// Validate each ancestor, and the final regular file. Do not rely solely on
@@ -94,6 +94,7 @@ pub(crate) fn describe(token:&str,file:&Path)->Result<StoreFile>{
             // at activation. Never route an untrusted archive through GDAL.
             if size<100||File::open(file)?.read_exact(&mut magic).is_err()||&magic!=b"SQLite format 3\0"{Some("not_a_physical_mbtiles")}else{None}
         },
+        "flatgeobuf"=>{let mut magic=[0u8;8];if File::open(file)?.read_exact(&mut magic).is_err()||&magic!=b"fgb\x03fgb\x01"{Some("not_a_physical_fgb")}else{None}},
         "other_vector"=>Some("validated_dataset_import_required"),
         _=>Some("unsupported_format"),
     }};

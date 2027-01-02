@@ -6,7 +6,7 @@ use geojson::{Feature,FeatureCollection,GeoJson,feature::Id};
 use serde::{Deserialize,Serialize};
 use serde_json::{Value,json};
 use std::{path::{Path,PathBuf},sync::{Arc,OnceLock,atomic::{AtomicUsize,Ordering}},time::{Duration,SystemTime},collections::HashSet,process::Stdio};
-use tokio::{io::{AsyncBufReadExt,AsyncWriteExt,BufReader},process::{Child,ChildStdin,ChildStdout,Command},sync::Mutex,time::timeout};
+use tokio::{io::{AsyncBufReadExt,AsyncReadExt,AsyncWriteExt,BufReader},process::{Child,ChildStdin,ChildStdout,Command},sync::Mutex,time::timeout};
 use futures_util::TryStreamExt;
 use sha2::{Sha256,Digest};
 
@@ -46,6 +46,7 @@ struct Shard{path:PathBuf,stamp:FileStamp,bounds:Option<[f64;4]>}
 enum Runtime{
  Clickhouse{url:reqwest::Url,table:String,user:Option<String>,password:Option<String>,client:reqwest::Client,mode:tokio::sync::OnceCell<ClickReadMode>},
  Geoparquet{root:PathBuf,directory_time:Option<SystemTime>,shards:Vec<Shard>},
+ SharedFgb{path:PathBuf,identity:crate::project::SharedFileIdentity},
 }
 fn ident(s:&str)->bool{!s.is_empty()&&s.len()<=63&&s.bytes().next().is_some_and(|b|b.is_ascii_alphabetic()||b==b'_')&&s.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'_')}
 fn env(name:Option<&str>)->Result<Option<String>>{name.map(|n|{ensure!(ident(n),"invalid source environment alias");std::env::var(n).map_err(|_|anyhow!("configured source environment variable missing"))}).transpose()}
@@ -87,7 +88,46 @@ async fn click_read_mode(client:&reqwest::Client,url:&reqwest::Url,user:Option<&
   _=>Err(native_error("native_source_permission","Unsupported ClickHouse reader mode"))
  }
 }
+// Shared FlatGeobuf uses the same bounded original-WKB decoder as native
+// source stores. The private GDAL worker opens only this physical driver.
+fn fgb_args(temp:&Path,path:&Path,mode:&str)->std::process::Command{
+ let mut c=std::process::Command::new("/usr/bin/python3");
+ c.args(["-I","-c",include_str!("shared_fgb_worker.py"),mode]).arg(path).env_clear()
+  .env("PATH","/usr/bin:/bin").env("HOME",temp).env("TMPDIR",temp).env("CPL_TMPDIR",temp)
+  .env("GDAL_CONFIG_FILE",temp.join("disabled.conf")).env("GDAL_DRIVER_PATH","disable")
+  .env("GDAL_PAM_ENABLED","NO").env("GDAL_DISABLE_READDIR_ON_OPEN","EMPTY_DIR")
+  .env("GDAL_CACHEMAX","64").env("GDAL_NUM_THREADS","1").env("PROJ_NETWORK","OFF")
+  .env("OPENBLAS_NUM_THREADS","1").env("OMP_NUM_THREADS","1").env("MKL_NUM_THREADS","1")
+  .env("CPL_VSIL_CURL_ALLOWED_EXTENSIONS",".unsupported").stdin(Stdio::null()).stderr(Stdio::null()).stdout(Stdio::null());c
+}
+fn fgb_probe(path:&Path)->Result<()>{
+ let temp=tempfile::tempdir()?;let mut child=fgb_args(temp.path(),path,"probe").spawn().map_err(|_|native_error("shared_fgb_unavailable","GDAL FlatGeobuf reader unavailable"))?;
+ let start=std::time::Instant::now();loop{
+  match child.try_wait(){Ok(Some(status))=>{ensure!(status.success(),"indexed physical FlatGeobuf with 2D geometry and EPSG:4326 or EPSG:3857 required");return Ok(())},Ok(None) if start.elapsed()<DEADLINE=>std::thread::sleep(Duration::from_millis(10)),_=>{let _=child.kill();let _=child.wait();return Err(timed_out())}}
+ }
+}
+async fn fgb_query(path:&Path,bbox:[f64;4])->Result<Vec<NativeRow>>{
+ static SLOTS:tokio::sync::Semaphore=tokio::sync::Semaphore::const_new(2);
+ timeout(DEADLINE,async{
+  let _permit=SLOTS.acquire().await.map_err(|_|unavailable())?;let temp=tempfile::tempdir()?;
+  let mut c=fgb_args(temp.path(),path,"query");c.args(bbox.map(|v|v.to_string())).stdout(Stdio::piped());
+  let mut c=Command::from(c);c.kill_on_drop(true);let mut child=c.spawn().map_err(|_|unavailable())?;
+  let mut output=Vec::new();child.stdout.take().context("missing FlatGeobuf output")?.take(MAX_WIRE as u64+1).read_to_end(&mut output).await?;
+  if output.len()>MAX_WIRE{return Err(budget())}ensure!(child.wait().await?.success(),"FlatGeobuf window read failed");
+  #[derive(Deserialize)]struct Response{ok:bool,rows:Option<Vec<[String;3]>>,code:Option<String>}
+  let r:Response=serde_json::from_slice(&output)?;if !r.ok{return Err(if r.code.as_deref()==Some("budget"){budget()}else{native_error("shared_fgb_read","FlatGeobuf window read failed")})}
+  r.rows.context("missing FlatGeobuf rows")?.into_iter().map(|[id,hex,properties]|Ok(NativeRow{id,wkb:unhex(&hex)?,properties})).collect()
+ }).await.map_err(|_|timed_out())?
+}
 impl SourceStoreConfig{
+ pub fn shared_fgb(token:&str)->Result<Self>{
+  let identity=crate::project::SharedFileIdentity::from_token(token)?;let path=crate::project::resolve_shared_store_layer(token)?;
+  ensure!(path.extension().and_then(|v|v.to_str()).is_some_and(|v|v.eq_ignore_ascii_case("fgb")),"expected shared FlatGeobuf");
+  fgb_probe(&path)?;ensure!(identity.unchanged(),"shared FlatGeobuf changed during inspection");
+  Ok(Self{revision:identity.fingerprint.clone(),filter:None,user_env:None,password_env:None,runtime:Some(Arc::new(Runtime::SharedFgb{path,identity}))})
+ }
+ pub fn is_shared_fgb(&self)->bool{matches!(self.runtime.as_deref(),Some(Runtime::SharedFgb{..}))}
+
  pub fn prepare(&mut self,kind:StoreKind,path:Option<&Path>,table_name:Option<&str>,dsn_env:Option<&str>)->Result<()>{
   ensure!(!self.revision.is_empty()&&self.revision.len()<=128&&self.revision.bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'-'|b'_'|b'.')),"invalid immutable source revision");
   if let Some(f)=&self.filter{f.validate()?;}
@@ -135,12 +175,14 @@ impl SourceStoreConfig{
   match self.runtime.as_deref().context("native source not prepared")?{
    Runtime::Clickhouse{url,table,user,..}=>h.update(serde_json::to_vec(&(url.as_str(),table,user))?),
    Runtime::Geoparquet{root,..}=>h.update(serde_json::to_vec(root)?),
+   Runtime::SharedFgb{identity,..}=>h.update(identity.fingerprint.as_bytes()),
   }h.update(serde_json::to_vec(&(&self.user_env,&self.password_env,&self.filter))?);Ok(h.finalize().into())
  }
  pub async fn fetch(&self,bbox:[f64;4],zoom:Option<(&FeatureZoom,u8)>)->Result<GeoJson>{
   ensure!(valid_bounds(bbox),"invalid source bounding box");
   let runtime=self.runtime.as_deref().context("native source not prepared")?;
   let rows=match runtime{
+   Runtime::SharedFgb{path,identity}=>{if !identity.unchanged(){return Err(revision_changed())}let rows=fgb_query(path,bbox).await?;if !identity.unchanged(){return Err(revision_changed())}rows},
    Runtime::Clickhouse{url,table,user,password,client,mode}=>{
     let mode=*mode.get_or_try_init(||click_read_mode(client,url,user.as_ref(),password.as_ref())).await?;
     let mut p=Predicate::new(Dialect::Clickhouse);

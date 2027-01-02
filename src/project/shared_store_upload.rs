@@ -19,9 +19,9 @@ static UPLOAD:Semaphore=Semaphore::const_new(1);
 #[serde(deny_unknown_fields)]
 pub(super) struct UploadQuery{name:String}
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-enum Format{Tiff,Pbf,Geojson,Mbtiles}
+enum Format{Tiff,Pbf,Geojson,Mbtiles,FlatGeobuf}
 impl Format{
-    fn name(self)->&'static str{match self{Self::Tiff=>"tif",Self::Pbf=>"osm.pbf",Self::Geojson=>"geojson",Self::Mbtiles=>"mbtiles"}}
+    fn name(self)->&'static str{match self{Self::Tiff=>"tif",Self::Pbf=>"osm.pbf",Self::Geojson=>"geojson",Self::Mbtiles=>"mbtiles",Self::FlatGeobuf=>"fgb"}}
 }
 fn bad(msg:&'static str)->ApiError{ApiError(StatusCode::UNPROCESSABLE_ENTITY,msg)}
 fn disk_error()->ApiError{ApiError(StatusCode::INSUFFICIENT_STORAGE,"Shared store has insufficient writable disk space or reserve cannot be determined")}
@@ -38,7 +38,8 @@ fn validate_name(name:&str)->Result<(String,Format),ApiError>{
         else if lower.ends_with(".tif"){(&name[..name.len()-4],Format::Tiff)}
         else if lower.ends_with(".geojson"){(&name[..name.len()-8],Format::Geojson)}
         else if lower.ends_with(".mbtiles"){(&name[..name.len()-8],Format::Mbtiles)}
-        else{return Err(ApiError(StatusCode::UNSUPPORTED_MEDIA_TYPE,"Shared upload supports GeoJSON, GeoTIFF/COG (.tif, .tiff), raw OpenStreetMap PBF (.osm.pbf) and physical MBTiles (.mbtiles)"))};
+        else if lower.ends_with(".fgb"){(&name[..name.len()-4],Format::FlatGeobuf)}
+        else{return Err(ApiError(StatusCode::UNSUPPORTED_MEDIA_TYPE,"Shared upload supports GeoJSON, GeoTIFF/COG, raw OpenStreetMap PBF, physical MBTiles and FlatGeobuf"))};
     let sanitized=stem.chars().take(64).map(|c|if c.is_ascii_alphanumeric()||c=='-'||c=='_'{c}else{'_'}).collect::<String>();
     let stem=sanitized.trim_matches('_');
     Ok((if stem.is_empty(){"dataset".into()}else{stem.into()},kind))
@@ -183,7 +184,7 @@ pub(super) async fn upload(Query(query):Query<UploadQuery>,req:Request)->Reply<V
     // Unique private directory: GDAL is not allowed to read any uploaded
     // sidecars or neighbouring files during validation. Catalog skips dots.
     let private=tempfile::Builder::new().prefix(".upload-").tempdir_in(&dir).map_err(|_|disk_error())?;
-    let temp=tempfile::Builder::new().prefix("source-").suffix(match format{Format::Tiff=>".tif",Format::Pbf=>".osm.pbf",Format::Geojson=>".geojson",Format::Mbtiles=>".mbtiles"}).tempfile_in(private.path()).map_err(|_|disk_error())?;
+    let temp=tempfile::Builder::new().prefix("source-").suffix(match format{Format::Tiff=>".tif",Format::Pbf=>".osm.pbf",Format::Geojson=>".geojson",Format::Mbtiles=>".mbtiles",Format::FlatGeobuf=>".fgb"}).tempfile_in(private.path()).map_err(|_|disk_error())?;
     let f=temp.reopen().map_err(|_|internal())?;let mut output=tokio::fs::File::from_std(f);let mut stream=req.into_body().into_data_stream();
     let mut hash=Context::new(&SHA256);let mut bytes=0u64;let mut until_check=0u64;
     while let Some(chunk)=timeout(IDLE_TIMEOUT,stream.next()).await.map_err(|_|ApiError(StatusCode::REQUEST_TIMEOUT,"Upload stalled"))?{
@@ -212,6 +213,12 @@ pub(super) async fn upload(Query(query):Query<UploadQuery>,req:Request)->Reply<V
             let mut file=tokio::fs::File::open(temp.path()).await.map_err(|_|internal())?;
             let mut magic=[0u8;16];file.read_exact(&mut magic).await.map_err(|_|bad("Invalid physical MBTiles header"))?;
             if bytes<100||&magic!=b"SQLite format 3\0"{return Err(bad("Invalid physical MBTiles header"))}
+            (temp,permit)
+        },
+        Format::FlatGeobuf=>{
+            let mut file=tokio::fs::File::open(temp.path()).await.map_err(|_|internal())?;
+            let mut magic=[0u8;8];file.read_exact(&mut magic).await.map_err(|_|bad("Invalid physical FlatGeobuf header"))?;
+            if bytes<12||&magic!=b"fgb\x03fgb\x01"{return Err(bad("Invalid physical FlatGeobuf header"))}
             (temp,permit)
         },
         Format::Geojson=>{
