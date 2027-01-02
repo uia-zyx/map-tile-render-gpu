@@ -179,6 +179,13 @@ with sync_playwright() as pw:
   assert urlsafe_b64decode(encoded+'='*((-len(encoded))%4)).decode()=='store:data/новая карта & sample.pbf'
   assert all(x.isalnum() or x in '-_' for x in encoded);assert e.get_by_role('button',name='Копировать команду').is_visible()
   p.screenshot(path=str(out/f'{width}-pbf-command.png'))
+  # The copied no-host-Python selection is the identical opaque Store ID.
+  fallback=e.get_by_text('Python не запускается? Docker Compose',exact=True);expect(fallback).to_be_visible();fallback.click()
+  conf=e.get_by_label('Строка для .env.local');expect(conf).to_be_visible();assert conf.input_value()=='MAP_PBF_STORE_ID='+encoded
+  assert e.get_by_role('button',name='Копировать строку').is_visible()
+  guide=e.get_by_role('link',name='Инструкция: смена региона через Compose');expect(guide).to_have_attribute('href','https://github.com/uia-zyx/rust-map-studio/blob/main/examples/README.md#store-without-python');expect(guide).to_have_attribute('target','_blank');assert 'noopener' in guide.get_attribute('rel')
+  assert p.evaluate('document.documentElement.scrollWidth <= innerWidth+1');p.screenshot(path=str(out/f'{width}-pbf-compose-fallback.png'));fallback.click()
+
   e.get_by_role('textbox',name='Поиск файлов').fill('world.osm.pbf');e.get_by_role('button',name='world.osm.pbf',exact=False).click()
   assert e.get_by_role('button',name='Добавить в проект').is_disabled()
   p.screenshot(path=str(out/f'{width}-raw-pbf.png'))

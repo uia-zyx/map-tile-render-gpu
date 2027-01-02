@@ -61,3 +61,8 @@
 .store-pbf-launch p{margin:0}
 .store-pbf-launch textarea{width:100%;min-width:0;resize:vertical;overflow-wrap:anywhere;word-break:break-all;font-family:ui-monospace,monospace;font-size:12px;line-height:1.55;padding:9px}
 .store-pbf-launch>button{justify-self:start}
+
+.store-compose-help{border-top:1px solid var(--border);padding-top:8px;min-width:0}
+.store-compose-help summary{cursor:pointer;color:var(--text);font-weight:600;overflow-wrap:anywhere;padding:4px 0}
+.store-compose-help[open]{display:grid;gap:8px}
+.store-compose-help a{color:var(--text);text-decoration:underline;text-underline-offset:3px;overflow-wrap:anywhere}

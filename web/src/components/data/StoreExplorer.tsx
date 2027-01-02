@@ -25,14 +25,17 @@ const validStoreFile=(v:unknown):v is StoreFile=>{
 // Only base64url UTF-8 bytes reach the terminal. The selected filename may
 // contain spaces, Cyrillic, apostrophes or shell metacharacters, none of
 // which should ever be interpreted by PowerShell, CMD or a POSIX shell.
+export function sharedPbfStoreId(path:string):string{
+ return btoa(String.fromCharCode(...new TextEncoder().encode(path))).replace(/\+/g,'-').replace(/\//g,'_').replace(/=+$/,'');
+}
 export function sharedPbfLaunchCommand(path:string):string{
- const id=btoa(String.fromCharCode(...new TextEncoder().encode(path))).replace(/\+/g,'-').replace(/\//g,'_').replace(/=+$/,'');
- return 'python tools/start_renderer.py --example --pbf-store-id '+id;
+ return 'python tools/start_renderer.py --example --pbf-store-id '+sharedPbfStoreId(path);
 }
 function PbfLaunchCommand({path}:{path:string}){
- const {t}=useTranslation();const [copied,setCopied]=useState(false);const field=useRef<HTMLTextAreaElement>(null);
- const command=sharedPbfLaunchCommand(path);
- return <div className="store-pbf-launch"><p>{t('Этот PBF не соответствует текущему импорту. Команда из корня репозитория проверит файл, подготовит или повторно подключит регион и перезапустит renderer. Прежнее поколение и проекты сохранятся.')}</p><label className="field">{t('Команда запуска')}<textarea ref={field} readOnly rows={3} value={command} onFocus={e=>e.target.select()}/></label><button type="button" className="secondary" onClick={async()=>{try{await navigator.clipboard.writeText(command);setCopied(true);}catch{field.current?.focus();field.current?.select();}}}><Copy size={15}/> {t(copied?'Скопировано':'Копировать команду')}</button></div>;
+ const {t}=useTranslation();const [copied,setCopied]=useState(false),[composeCopied,setComposeCopied]=useState(false);const field=useRef<HTMLTextAreaElement>(null),composeField=useRef<HTMLTextAreaElement>(null);
+ const command=sharedPbfLaunchCommand(path),selection='MAP_PBF_STORE_ID='+sharedPbfStoreId(path);
+ return <div className="store-pbf-launch"><p>{t('Этот PBF не соответствует текущему импорту. Команда из корня репозитория проверит файл, подготовит или повторно подключит регион и перезапустит renderer. Прежнее поколение и проекты сохранятся.')}</p><label className="field">{t('Команда запуска')}<textarea ref={field} readOnly rows={3} value={command} onFocus={e=>e.target.select()}/></label><button type="button" className="secondary" onClick={async()=>{try{await navigator.clipboard.writeText(command);setCopied(true);}catch{field.current?.focus();field.current?.select();}}}><Copy size={15}/> {t(copied?'Скопировано':'Копировать команду')}</button>
+ <details className="store-compose-help"><summary>{t('Python не запускается? Docker Compose')}</summary><p>{t('Добавьте или замените только эту строку в examples/.env.local. Сохраните остальные настройки, включая пароли. Это выбор того же файла Store, даже во вложенной папке.')}</p><label className="field">{t('Строка для .env.local')}<textarea ref={composeField} readOnly rows={2} value={selection} onFocus={e=>e.target.select()}/></label><button type="button" className="secondary" onClick={async()=>{try{await navigator.clipboard.writeText(selection);setComposeCopied(true);}catch{composeField.current?.focus();composeField.current?.select();}}}><Copy size={15}/> {t(composeCopied?'Скопировано':'Копировать строку')}</button><p>{t('Сначала проверьте PBF без остановки карты, затем запустите тот же профиль CPU или GPU. Python на компьютере не требуется.')}</p><a href="https://github.com/uia-zyx/rust-map-studio/blob/main/examples/README.md#store-without-python" target="_blank" rel="noopener noreferrer">{t('Инструкция: смена региона через Compose')}</a></details></div>;
 }
 const displayPath=(f:Entry)=>f.scope==='shared'?f.path.slice(6):f.path;
 const formatSize=(n:number)=>n>=1024**3?(n/1024**3).toFixed(1)+' GB':n>=1024**2?(n/1024**2).toFixed(1)+' MB':n>=1024?(n/1024).toFixed(1)+' KB':n+' B';

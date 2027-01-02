@@ -305,6 +305,25 @@ def validate(root_dir,example):
         finally:
             env.pop("MAP_SHARED_DATA_HOST_DIR",None);env.pop("MAP_PBF_STORE_ID",None)
 
+        # The manual no-host-Python selection uses exactly the same Compose
+        # token and two env files; no user configuration is edited by this test.
+        from base64 import urlsafe_b64encode
+        token=urlsafe_b64encode("store:data/регионы/карта & sample.osm.pbf".encode()).decode().rstrip("=")
+        with TemporaryDirectory() as d:
+            local=Path(d)/".env.local"
+            local.write_text(f"MAP_PBF_STORE_ID={token}\nMAP_SHARED_DATA_HOST_DIR=./custom/shared-store-data\n",encoding="utf-8")
+            flags=("--env-file",str(root_dir/".env"),"--env-file",str(local))
+            for profile,renderer in ((None,"renderer"),("gpu-cuda","renderer-cuda"),("gpu-nvidia","renderer-nvidia"),("cpu","renderer-cpu")):
+                args=flags+(("--profile",profile) if profile else ())
+                resolved=config(file,*args)["services"]
+                assert environment(resolved["importer"])["MAP_PBF_STORE_ID"]==token
+                assert resolved[renderer]["depends_on"]["importer"]["condition"]=="service_completed_successfully"
+                a=next(v for v in resolved["importer"]["volumes"] if v["target"]=="/shared-store/data")
+                b=next(v for v in resolved[renderer]["volumes"] if v["target"]=="/app/store/data")
+                assert a["source"]==b["source"] and Path(a["source"])==root_dir/"custom/shared-store-data" and a["read_only"]
+                assert next(v["source"] for v in resolved["importer"]["volumes"] if v["target"]=="/generations")==startup_mounts["/generations"]["source"]
+            assert local.read_text(encoding="utf-8").splitlines()[0]=="MAP_PBF_STORE_ID="+token
+
         assert "/data/source.osm.pbf" not in startup_mounts
         assert Path(startup_mounts["/data"]["source"])==root_dir/"store/vector"
         assert not startup_mounts["/data"].get("read_only",False)

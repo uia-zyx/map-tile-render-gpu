@@ -382,15 +382,24 @@ jobs:
           # Invalid headers fail a one-shot preflight without touching the live renderer or active pointer.
           printf 'not PBF' > "$shared_dir/bad.pbf"
           bad_token=$(python3 -c 'import base64; print(base64.urlsafe_b64encode(b"store:data/bad.pbf").decode().rstrip("="))')
-          if MAP_PBF_STORE_ID="$bad_token" OSM_PBF= MAP_PBF_DIRECTORY= MAP_PBF_FILE= docker compose run --rm --no-deps -T importer check-store; then
+          # Exercise the documented no-host-Python fallback using a disposable
+          # second env file, exactly as if Store's safe line were pasted there.
+          unset MAP_PBF_STORE_ID
+          selection_env="$dir/store-selection.env"
+          printf 'MAP_PBF_STORE_ID=%s\n' "$bad_token" > "$selection_env"
+          before_header=$(docker inspect --format '{{.State.StartedAt}}' "$(docker compose ps -q renderer)")
+          if docker compose --env-file .env --env-file "$selection_env" run --rm --no-deps -T importer check-store; then
             echo 'Invalid Store PBF passed header validation'; exit 1
           fi
           test "$(generation)" = "$direct"
           renderer_ready
-          MAP_PBF_STORE_ID="$token" OSM_PBF= MAP_PBF_DIRECTORY= MAP_PBF_FILE= docker compose run --rm --no-deps -T importer check-store | tee "$RUNNER_TEMP/direct-result/shared-store-pbf-header.log"
+          test "$(docker inspect --format '{{.State.StartedAt}}' "$(docker compose ps -q renderer)")" = "$before_header"
+          printf 'MAP_PBF_STORE_ID=%s\n' "$token" > "$selection_env"
+          docker compose --env-file .env --env-file "$selection_env" run --rm --no-deps -T importer check-store | tee "$RUNNER_TEMP/direct-result/shared-store-pbf-header.log"
           grep -F 'Store PBF header checked:' "$RUNNER_TEMP/direct-result/shared-store-pbf-header.log"
-          docker compose stop renderer
-          MAP_PBF_STORE_ID="$token" OSM_PBF= MAP_PBF_DIRECTORY= MAP_PBF_FILE= docker compose up -d --no-build renderer
+          test "$(generation)" = "$direct"
+          test "$(docker inspect --format '{{.State.StartedAt}}' "$(docker compose ps -q renderer)")" = "$before_header"
+          docker compose --env-file .env --env-file "$selection_env" up -d --no-build renderer
           renderer_ready
           test "$(generation)" = "$second"
           docker compose logs --no-color importer | grep -F 'STARTUP REUSE: previously committed selected PBF; no download or import'
