@@ -107,6 +107,8 @@ def main():
                 "denoise": a.engine == "cycles" and not a.no_denoise,
                 "mesh_objects": len(meshes), "unique_meshes": len(source_meshes),
                 "source_faces": sum(len(o.data.polygons) for o in meshes),
+                "unique_mesh_faces": sum(len(data.polygons) for data in source_meshes.values()),
+                "unique_mesh_vertices": sum(len(data.vertices) for data in source_meshes.values()),
                 "camera": {"view": a.view, "location": list(camera.location),
                            "rotation": list(camera.rotation_euler), "ortho_scale": camera.data.ortho_scale},
                 "source_bounds": [list(lo), list(hi)]}
