@@ -174,7 +174,7 @@ impl TerrainGrid {
     /// Clip existing road or non-building polygon triangles to each valid
     /// terrain facet. Scope is bounded by the triangle budget and clip work.
     pub fn drape(&self,mesh:&mut Mesh,start:usize,work:&mut u64)->Result<(),Error>{
-        let markers:Vec<_>=(start..mesh.triangles().len()).map(|i|mesh.is_canopy_surface(i)).collect();
+        let markers:Vec<_>=(start..mesh.triangles().len()).map(|i|mesh.ground_profile(i)).collect();
         let original=mesh.take_tail(start);
         for (t,canopy) in original.into_iter().zip(markers){
             if t.shadow{continue}
@@ -200,7 +200,7 @@ impl TerrainGrid {
                         for i in 1..poly.len()-1{
                             let [a,mut b,mut c]=[poly[0],poly[i],poly[i+1]];
                             let area=cross(a,b,c);if area.abs()<1e-10{continue}if area<0.{std::mem::swap(&mut b,&mut c)}
-                            let vertices=[vertex(a),vertex(b),vertex(c)];if self.visible(vertices){mesh.add_draped(Triangle{vertices,lit:true,..t})?;mesh.set_canopy_surface(mesh.triangles().len()-1,canopy);}
+                            let vertices=[vertex(a),vertex(b),vertex(c)];if self.visible(vertices){mesh.add_draped(Triangle{vertices,lit:true,..t})?;mesh.set_ground_profile(mesh.triangles().len()-1,canopy);}
                         }
                     }Ok(())
                 };
@@ -244,13 +244,15 @@ mod tests{
   let indexed_cells=grid.visible_clip_cells.as_ref().unwrap().iter().map(Vec::len).sum::<usize>();
   assert!(indexed_cells<100,"small camera footprint should visit only relevant DEM cells");
   let mut oracle=grid.clone();oracle.visible_clip_cells=None;
+  use super::super::scene_assets::GroundProfile;
+  let profiles=[GroundProfile::None,GroundProfile::Forest,GroundProfile::Grass,GroundProfile::Scrub,GroundProfile::Sand,GroundProfile::Mineral];
   let make=||{
    let mut m=Mesh::default();m.set_dem_surface(true);
    // Broad triangles across the complete DEM: the old candidate counter
    // charged >2M invisible cells although the visible clipping work is tiny.
    for i in 0..100{
     m.triangle([[-790.,-790.,0.],[790.,-790.,0.],[790.,790.,0.]],[70,90,50],i+1,false).unwrap();
-    m.set_canopy_surface(i as usize,i%2==0);
+    m.set_ground_profile(i as usize,profiles[i as usize%profiles.len()]);
    }m
   };
   let mut a=make();let mut b=make();let(mut aw,mut bw)=(0,0);
@@ -259,7 +261,7 @@ mod tests{
   assert_eq!(a.triangles().len(),b.triangles().len());
   for (i,(x,y)) in a.triangles().iter().zip(b.triangles()).enumerate(){
    assert_eq!((x.vertices,x.color,x.order,x.lit,x.shadow),(y.vertices,y.color,y.order,y.lit,y.shadow));
-   assert_eq!(a.is_canopy_surface(i),b.is_canopy_surface(i));assert!(a.is_draped(i)&&b.is_draped(i));
+   assert_eq!(a.ground_profile(i),profiles[(x.order as usize-1)%profiles.len()]);assert_eq!(a.ground_profile(i),b.ground_profile(i));assert!(a.is_draped(i)&&b.is_draped(i));
   }
   let x=super::super::oblique_raster::render(&a,rect,camera,[1;3]).unwrap();
   let y=super::super::oblique_raster::render(&b,rect,camera,[1;3]).unwrap();assert_eq!(x.rgba,y.rgba);

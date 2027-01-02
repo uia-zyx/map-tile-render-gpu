@@ -575,3 +575,6 @@
    Keep the selector shrinkable in narrow map panes without overlaying tools. */
 .photo-profile-select{flex:0 1 auto;width:auto;min-width:0;max-width:145px;border-radius:999px;background:var(--panel);color:var(--text);font-size:12px;padding:5px 8px;white-space:nowrap;text-overflow:ellipsis}
 @container studio-map-pane (max-width:560px){.photo-profile-select{max-width:92px;font-size:11px;padding-inline:4px}}
+/* The wider 3D profile toolbar owns the first lane. GSD and zoom status
+   retain their own visible lane instead of hiding under the selector. */
+.map-output-switch:has(.photo-profile-select)~.maplibre-panel .map-top{top:58px}

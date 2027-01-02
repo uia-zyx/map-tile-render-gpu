@@ -1,5 +1,6 @@
 import {describe,it,expect} from 'vitest';
 import {effectiveScaleRange,effectiveZoomRange,querySourceForParent,queryGroupTreeError,addNode,moveNodeRelative,duplicateNode,newNodeId,defaultStyle,flatNodes,moveNode,nodeBinding,stripUnscopedAssets,validateProjectTree,layerZoomBounds,validLayerZoom,updateNode,assetKind,assetTitle,uploadLimit,parseGeoPackageCatalog,suggestedSourceId} from './projectEditDomain';
+import {datasetImportEndpoint,datasetValidationHint} from './projectEditDomain';
 import type {ProjectDraft,ProjectNode} from '../types';
 describe('project structure',()=>{
  const leaf:ProjectNode={kind:'layer',id:'road',title:'Дороги',source_id:'roads',style:defaultStyle(),visible:true,opacity:1,min_zoom:0,max_zoom:22};
@@ -126,4 +127,18 @@ describe('project file library',()=>{
   expect(validateProjectTree(invalid,editable)).toContain('Масштабы группы');
  });
 
+});
+
+describe('explicit DEM library import',()=>{
+ it('keeps ordinary TIFF imagery separate and encodes the explicit metre declaration',()=>{
+  const prefix='/api/projects/p';
+  expect(datasetImportEndpoint(prefix,'map.tif',null,false)).toBe(prefix+'/assets/import?name=map.tif');
+  expect(datasetImportEndpoint(prefix,'my elevation&.tif',null,true)).toBe(prefix+'/terrain/dem/import?name=my%20elevation%26.tif&units=metres');
+  expect(datasetImportEndpoint(prefix,'map.gpkg','layer 1',false)).toBe(prefix+'/assets/import?name=map.gpkg&layer=layer%201');
+ });
+ it('translates only known server diagnostics and never arbitrary backend messages',()=>{
+  expect(datasetValidationHint('single numeric elevation band: use explicit DEM import and confirm metres')).toContain('Загрузить как модель высот');
+  expect(datasetValidationHint('DEM must contain 3x3 to 1000000 cells; prepare smaller local raster')).toContain('1 000 000');
+  for(const unknown of ['__proto__','constructor','/private/server/path: GDAL exception',null,{}])expect(datasetValidationHint(unknown)).toBeUndefined();
+ });
 });

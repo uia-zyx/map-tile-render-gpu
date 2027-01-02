@@ -89,7 +89,7 @@ fn copy_face(source:&Mesh,i:usize,out:&mut Mesh)->Result<(),Error>{
  else if source.is_roof(i){out.add_roof(t)?}
  else if source.is_draped(i){out.add_draped(t)?}
  else{out.add(t)?}
- out.set_material_surface(out.triangles().len()-1,source.material_surface(i).copied());out.set_canopy_surface(out.triangles().len()-1,source.is_canopy_surface(i));Ok(())
+ out.set_material_surface(out.triangles().len()-1,source.material_surface(i).copied());out.set_ground_profile(out.triangles().len()-1,source.ground_profile(i));Ok(())
 }
 fn plan(mesh:&Mesh,z:u8,cm:u8)->Result<(Vec<Option<Face>>,ReliefReport),Error>{
  if z>22||cm>MAX_RELIEF_CM{return Err(Error("geometry_relief_cm must be 0..30 cm; zoom 19..22"))}

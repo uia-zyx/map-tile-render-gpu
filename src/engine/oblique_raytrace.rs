@@ -386,7 +386,7 @@ pub fn apply_street_fog(mesh:&Mesh,rect:TileRect,camera:Camera,light:Lighting,op
 
 fn base_color(mesh:&Mesh,h:Hit,p:V,m:f64)->[u8;3]{
  let t=&mesh.triangles()[h.index];
- let mut c=if mesh.is_canopy_surface(h.index){super::scene_assets::shade_canopy(t.color,p[0],p[1],m)}else{t.color};
+ let mut c=super::scene_assets::shade_ground(mesh.ground_profile(h.index),t.color,p[0],p[1],m);
  if let Some(s)=mesh.material_surface(h.index){
   let uv=std::array::from_fn(|i|(0..3).map(|j|h.w[j]*f64::from(s.uv[j][i])).sum());
   c=super::building_material::shade_albedo(c,s,uv,h.uv_footprint);
@@ -502,7 +502,7 @@ fn parallax(atlas:&super::material_assets::CpuAtlas,layer:usize,uv:[f64;2],lod:f
 fn hit_surface(mesh:&Mesh,h:Hit,p:V,dir:V,m:f64,light:Lighting,options:RayOptions,material:&dyn Fn(u32)->Option<RayMaterial>,atlas:&super::material_assets::CpuAtlas)->Surface{
  let t=&mesh.triangles()[h.index];let mut mat=material(t.order).unwrap_or_else(||RayMaterial{kind:if t.lit{0}else{6},..RayMaterial::default()});
  let geom=if dot(h.normal,dir)>0.{mul(h.normal,-1.)}else{h.normal};
- let mut n=geom;let mut c=if mesh.is_canopy_surface(h.index){super::scene_assets::shade_canopy(t.color,p[0],p[1],m).map(linear)}else{t.color.map(linear)};let mut rough=mat.roughness;let mut metal=mat.metallic;let mut ao=mat.ao;
+ let mut n=geom;let mut c=super::scene_assets::shade_ground(mesh.ground_profile(h.index),t.color,p[0],p[1],m).map(linear);let mut rough=mat.roughness;let mut metal=mat.metallic;let mut ao=mat.ao;
  let surface_tag=mesh.material_surface(h.index);let semantic=surface_tag.filter(|s|s.kind!=super::building_material::BuildingMaterial::Auto);let leaf=mesh.foliage_uv(h.index);
  if let Some(s)=surface_tag{let emission=s.night_emission.radiance(light==Lighting::Night);if mat.kind==6&&emission!=[0.;3]{mat.kind=7;}for (channel,value) in mat.emissive.iter_mut().zip(emission){*channel+=f64::from(value);}}
  let image=if mesh.uses_imagery(h.index){mesh.imagery().map(|im|(im,im.sample(p[0],p[1])))}else{None};

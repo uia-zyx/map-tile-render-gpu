@@ -1341,8 +1341,10 @@ fn dataset_error(e: anyhow::Error) -> ApiError {
     let (error_class,reason)=e.downcast_ref::<crate::project_upload::DatasetLimit>()
         .map(|limit|(limit.code(),limit.message())).unwrap_or(("invalid_dataset","dataset validation failed"));
     tracing::debug!(request_id=crate::observability::request_id(),error_class,reason,"dataset validation failed");
-    ApiError(StatusCode::BAD_REQUEST,
-        "invalid dataset: check selected vector layer, geometry, CRS, image bands and supported size")
+    // Only fixed trusted messages are returned. Never expose a GDAL stderr,
+    // absolute path, source filename, metadata contents or raw anyhow error.
+    let message=if error_class.starts_with("raster_"){reason}else{"invalid dataset: check selected vector layer, geometry, CRS, image bands and supported size"};
+    ApiError(StatusCode::BAD_REQUEST,message)
 }
 async fn inspect_dataset(
     State(s): State<ProjectStore>,

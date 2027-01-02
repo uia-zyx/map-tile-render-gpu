@@ -176,6 +176,56 @@ pub fn canopy_reflectance(x:f64,y:f64,footprint:f64)->[f64;3]{
  let channels=[lighting*(0.96+0.10*n),lighting*(1.025-0.04*n),lighting*(0.93+0.08*n)];
  channels.map(|v|1.+(v-1.)*strength)
 }
+/// Synthetic optical reflectance categories on original mapped polygons.
+#[repr(u8)]
+#[derive(Clone,Copy,Debug,Default,PartialEq,Eq,PartialOrd,Ord)]
+pub enum GroundProfile{#[default] None=0,Forest=1,Grass=2,Scrub=3,Sand=4,Mineral=5}
+impl GroundProfile{
+ pub fn label(self)->&'static str{match self{Self::None=>"none",Self::Forest=>"forest",Self::Grass=>"grass/meadow",Self::Scrub=>"scrub/heath",Self::Sand=>"sand/beach",Self::Mineral=>"bare rock/scree"}}
+ pub fn mapped(category:Option<&str>,natural:Option<&str>,landuse:Option<&str>)->Self{
+  // Explicit forest/water tags are never converted to an alternate surface
+  // merely because a redundant category has an inconsistent value.
+  if matches!(natural,Some("wood"|"water"|"wetland"|"bay"|"glacier"))||matches!(landuse,Some("forest"|"reservoir"|"basin")){return Self::None}
+  let classify=|tag|match tag{
+   Some("grassland"|"grass"|"meadow")=>Self::Grass,
+   Some("scrub"|"heath"|"shrubbery")=>Self::Scrub,
+   Some("sand"|"beach"|"dune")=>Self::Sand,
+   Some("bare_rock"|"scree"|"shingle")=>Self::Mineral,
+   _=>Self::None,
+  };
+  [classify(natural),classify(landuse),classify(category)].into_iter().find(|p|*p!=Self::None).unwrap_or_default()
+ }
+}
+/// Subtle class-specific procedural albedo, never a measured crop boundary,
+/// dune, rock elevation, shrub location, or vegetation index. Fixed global
+/// scales attenuate below the image footprint; no per-tile random seed.
+pub fn ground_reflectance(profile:GroundProfile,x:f64,y:f64,footprint:f64)->[f64;3]{
+ if profile==GroundProfile::None{return [1.;3]}
+ if profile==GroundProfile::Forest{return canopy_reflectance(x,y,footprint)}
+ let m=footprint.max(0.05);let mut n=0.;let mut grad=0.;let mut sum=0.;
+ for(i,step)in CANOPY_SCALES.iter().copied().enumerate(){
+  let alias=1.-smooth(0.15,0.5,m/step);if alias<=0.{continue}
+  let age=(step/(m*4.)).log2();let weight=alias/(1.+0.7*age*age);
+  let v=canopy_octave(x,y,step,i+(profile as usize)*11);
+  n+=v[0]*weight;grad+=(v[1]*0.55-v[2]*0.45)*weight;sum+=weight;
+ }
+ if sum<=0.{return [1.;3]}
+ n/=sum;grad=(grad/sum).clamp(-1.,1.);
+ let (lighting,chroma)=match profile{
+  GroundProfile::Grass=>(1.+0.21*n+0.045*grad,[0.055,-0.018,0.04]),
+  GroundProfile::Scrub=>(0.91+0.27*smooth(-0.45,0.45,n)+0.085*grad,[0.065,-0.024,0.06]),
+  GroundProfile::Sand=>(1.+0.12*n+0.025*grad,[0.028,0.008,-0.035]),
+  GroundProfile::Mineral=>(1.+0.30*n+0.065*grad,[0.018,0.0,-0.025]),
+  _=>unreachable!()
+ };
+ std::array::from_fn(|i|(lighting*(1.+chroma[i]*n)).clamp(0.65,1.35))
+}
+pub fn shade_ground(profile:GroundProfile,base:[u8;3],x:f64,y:f64,footprint:f64)->[u8;3]{
+ if profile==GroundProfile::None{return base}
+ if profile==GroundProfile::Forest{return shade_canopy(base,x,y,footprint)}
+ let f=ground_reflectance(profile,x,y,footprint);
+ std::array::from_fn(|i|(f64::from(base[i])*f[i]).round().clamp(0.,255.)as u8)
+}
 pub fn shade_canopy(base:[u8;3],x:f64,y:f64,footprint:f64)->[u8;3]{
  let factor=canopy_reflectance(x,y,footprint);std::array::from_fn(|i|(f64::from(base[i])*factor[i]).round().clamp(0.,255.)as u8)
 }
@@ -661,6 +711,49 @@ mod tests{
    for dy in 0..2{for dx in 0..2{let child=r::render(&mesh,r::TileRect::new(z,x+dx,y+dy,1).unwrap(),camera,[0;3]).unwrap();for row in 0..256{let i=((dy as usize*256+row)*512+dx as usize*256)*4;assert_eq!(&whole.rgba[i..i+1024],&child.rgba[row*1024..(row+1)*1024],"seam z{z}");}}}
    let a=canopy_reflectance(12345.123,-65432.456,m*(1.-1e-6));let b=canopy_reflectance(12345.123,-65432.456,m*(1.+1e-6));assert!(a.iter().zip(b).all(|(a,b)|(a-b).abs()<0.0001));
   }
+ }
+ #[test]fn mapped_ground_reflectance_is_classified_filtered_and_distinct(){
+  assert_eq!(std::mem::size_of::<GroundProfile>(),std::mem::size_of::<bool>());
+  assert_eq!(GroundProfile::mapped(Some("grass"),None,Some("grass")),GroundProfile::Grass);
+  assert_eq!(GroundProfile::mapped(Some("scrub"),Some("heath"),None),GroundProfile::Scrub);
+  assert_eq!(GroundProfile::mapped(None,Some("beach"),None),GroundProfile::Sand);
+  assert_eq!(GroundProfile::mapped(None,Some("scree"),None),GroundProfile::Mineral);
+  assert_eq!(GroundProfile::mapped(Some("scrub"),Some("wood"),None),GroundProfile::None);
+  assert_eq!(GroundProfile::mapped(Some("grass"),Some("water"),None),GroundProfile::None);
+  assert_eq!(GroundProfile::mapped(Some("residential"),None,None),GroundProfile::None);
+  for z in [10,13,15]{
+   let m=r::metres_per_pixel(z);
+   let mut seen=std::collections::BTreeSet::new();
+   for profile in [GroundProfile::Grass,GroundProfile::Scrub,GroundProfile::Sand,GroundProfile::Mineral]{
+    let samples=(0..128).map(|i|shade_ground(profile,[150,140,110],1001234.5+i as f64*m*3.1,-5001234.25+(i%17)as f64*m*4.3,m)).collect::<Vec<_>>();
+    let colors=samples.iter().copied().collect::<std::collections::BTreeSet<_>>();
+    assert!(colors.len()>10,"uniform or aliased ground at z{z}: {profile:?}");
+    assert!(seen.insert(samples),"profile must have a distinct appearance");
+    let a=ground_reflectance(profile,12345.123,-65432.456,m*(1.-1e-6));
+    let b=ground_reflectance(profile,12345.123,-65432.456,m*(1.+1e-6));
+    assert!(a.iter().zip(b).all(|(a,b)|(a-b).abs()<0.0001));
+   }
+  }
+  assert_eq!(shade_ground(GroundProfile::Forest,[33,99,44],100.,-300.,5.),shade_canopy([33,99,44],100.,-300.,5.));
+ }
+ #[test]fn complete_source_scrub_keeps_footprint_and_no_fictitious_tall_forest(){
+  let z=18;let tile=crate::tile::Tile::new(z,1<<17,(1<<17)-1).unwrap();let [a,b,_,_]=tile.bounds();
+  let points:[[f64;2];5]=[[a+5.,b+5.],[a+80.,b+5.],[a+80.,b+80.],[a+5.,b+80.],[a+5.,b+5.]];let points=points.map(crate::tile::unproject);
+  let raw=serde_json::json!({"type":"FeatureCollection","features":[{"type":"Feature","properties":{"natural":"scrub"},"geometry":{"type":"Polygon","coordinates":[points]}}]});
+  let scene=Scene::new(serde_json::from_value(raw).unwrap()).unwrap();
+  let style=Style{fill:[0.3,0.5,0.2,1.],scene3d:Some(SceneStyle{role:Role::Ground,source_detail:true,assets:Some(AssetPlacement{asset:Asset::ForestMix,spacing_m:6.,height_m:10.,min_zoom:15,detail_zoom:18,..Default::default()}),..Default::default()}),..Default::default()};
+  let mut mesh=Mesh::default();let mut stats=SceneStats::default();scene.append_oblique_mesh(tile,32.,&style,false,10.,1,&mut mesh,&mut stats).unwrap();
+  assert_eq!(stats.surfaces,1);assert_eq!(stats.asset_instances,0);assert_eq!(stats.canopy_aggregated,0);
+  assert_eq!(mesh.triangles().len(),2);assert!((0..2).all(|i|mesh.ground_profile(i)==GroundProfile::Scrub));
+  let mut manual=style.clone();manual.scene3d.as_mut().unwrap().source_detail=false;
+  assert_eq!(bytemuck::cast_slice::<_,u8>(&scene.vertices(tile,&style).unwrap()),bytemuck::cast_slice::<_,u8>(&scene.vertices(tile,&manual).unwrap()));
+  let grid=super::super::oblique_terrain::TerrainGrid::from_meters([a,b],(b+100.)-b,2,2,vec![Some(0.),Some(2.),Some(3.),Some(5.)],0.).unwrap();
+  grid.drape(&mut mesh,0,&mut 0).unwrap();
+  assert!(!mesh.triangles().is_empty());assert!((0..mesh.triangles().len()).all(|i|mesh.ground_profile(i)==GroundProfile::Scrub&&mesh.is_draped(i)));
+  let glb=super::super::live_scene::export(&mesh,[a,b,a+100.,b+100.],"model.glb").unwrap().glb;
+  let json_len=u32::from_le_bytes(glb[12..16].try_into().unwrap())as usize;
+  let meta:serde_json::Value=serde_json::from_slice(&glb[20..20+json_len]).unwrap();
+  assert!(meta["extras"]["groundReflectance"].is_string());
  }
  #[test]fn terrain_clipping_retains_forest_material_marker(){
   let mut m=Mesh::default();paint_canopy_surface(&rect([0.,0.,10.,10.]),[55,95,58],1,&mut m).unwrap();

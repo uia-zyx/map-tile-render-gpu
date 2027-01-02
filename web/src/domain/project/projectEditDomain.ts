@@ -7,6 +7,37 @@ import {validScaleRange,intersectScaleRanges} from "..";
 export type ActiveInputs={configured:Layer[];catalog:Catalog;manual_sql?:boolean};
 export type AssetRef={path:string;size_bytes:number};
 export type UploadedAsset=AssetRef&{created:boolean;metadata:{kind:'vector';feature_count:number;geometry_type:string;crs:string;imported_from?:{format:'geopackage'|'shapefile_zip'|'flatgeobuf';layer:string;source_crs:string;source_sha256:string}}|{kind:'raster';width:number;height:number;bands:number;bounds_wgs84:number[]}|{kind:'raster_tiles';tile_count:number;min_zoom:number;max_zoom:number;format:string;bounds_wgs84:number[]}};
+// These exact messages are a deliberately bounded server contract. Do not
+// present arbitrary backend diagnostics or infer elevation from a TIFF name.
+export function datasetImportEndpoint(prefix:string,name:string,layer:string|null,demMetres:boolean):string{
+ return demMetres?prefix+'/terrain/dem/import?name='+encodeURIComponent(name)+'&units=metres':prefix+'/assets/import?name='+encodeURIComponent(name)+(layer!==null?'&layer='+encodeURIComponent(layer):'');
+}
+const datasetValidationHints:Readonly<Record<string,string>>={
+ 'single numeric elevation band: use explicit DEM import and confirm metres':'Один числовой канал. Если это высоты в метрах, отметьте «Загрузить как модель высот (ЦМР)» и повторите загрузку. Для обычного снимка нужен формат Byte.',
+ 'GeoTIFF imagery requires 1 to 4 Byte bands':'Для обычного GeoTIFF-снимка нужны 1–4 канала типа Byte.',
+ 'GeoTIFF imagery exceeds 16777216 cells':'Снимок превышает 16 777 216 пикселей. Выберите меньшую область.',
+ 'GeoTIFF has no embedded coordinate reference system':'В GeoTIFF отсутствует встроенная система координат (CRS). Укажите действительную CRS в исходном ГИС-файле.',
+ 'GeoTIFF has missing or invalid geotransform':'В GeoTIFF отсутствует корректная географическая привязка.',
+ 'GeoTIFF extent cannot be mapped to WGS84':'Границы GeoTIFF не удалось преобразовать в WGS84. Проверьте геопривязку и CRS.',
+ 'not a readable physical GeoTIFF':'Файл не является читаемым GeoTIFF.',
+ 'GeoTIFF cannot be decoded and reprojected':'Не удалось декодировать или перепроецировать GeoTIFF.',
+ 'DEM must contain 3x3 to 1000000 cells; prepare smaller local raster':'ЦМР должна содержать от 3 × 3 до 1 000 000 ячеек. Для крупного GeoTIFF/COG выберите меньшую область из настроенного источника рельефа или подготовьте фрагмент в ГИС.',
+ 'single-band georeferenced GeoTIFF with known CRS required':'ЦМР требует один канал, геопривязку и действительную систему координат (CRS).',
+ 'DEM elevation must be unscaled numeric metres':'ЦМР должна содержать числовые высоты в метрах без масштаба или смещения.',
+ 'DEM requires one numeric elevation band in unscaled metres, not ordinary imagery':'Для ЦМР нужен один числовой канал высот в метрах, а не обычный снимок.',
+ 'unsupported DEM mask; use an explicit nodata value':'Маска ЦМР не поддерживается. Укажите значение NoData (нет данных).',
+ 'DEM elevations outside supported terrestrial metre range or invalid nodata':'Высоты выходят за допустимый диапазон −12 000…10 000 м или неверно указано NoData.',
+ 'DEM contains no valid elevation samples':'В ЦМР нет действительных значений высоты.',
+ 'DEM must cover one bounded local UTM neighborhood':'ЦМР должна покрывать ограниченную область одной зоны UTM.',
+ 'DEM extent outside configured local UTM neighborhood':'Границы ЦМР выходят за область поддерживаемой зоны UTM.',
+ 'invalid DEM nodata value':'Неверное значение NoData (нет данных).',
+ 'not a physical GeoTIFF':'Файл не является читаемым GeoTIFF.',
+ 'DEM processing failed':'Сервер не смог обработать ЦМР.',
+ 'terrain processing timed out':'Обработка рельефа заняла слишком много времени. Попробуйте меньшую область.',
+};
+export function datasetValidationHint(message:unknown):string|undefined{
+ return typeof message==='string'&&Object.prototype.hasOwnProperty.call(datasetValidationHints,message)?datasetValidationHints[message]:undefined;
+}
 export const DATASET_FORMATS='.geojson,.gpkg,.zip,.fgb,.tif,.tiff,.mbtiles';
 export const isGeoPackage=(filename:string)=>/\.gpkg$/i.test(filename);
 export const requiresVectorLayer=(filename:string)=>/\.(gpkg|zip|fgb)$/i.test(filename);

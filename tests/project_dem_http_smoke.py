@@ -183,7 +183,20 @@ def main(root):
         assert json.loads(ok(base,"/api/projects/a/assets"))["assets"] == []
 
         # The generic image upload intentionally does NOT accept float elevations.
-        assert call(base,"/api/projects/a/assets/import?name=elevation.tif","POST",raw=raw)[0] == 400
+        status, diagnostic=call(base,"/api/projects/a/assets/import?name=elevation.tif","POST",raw=raw)
+        assert status == 400 and json.loads(diagnostic)["error"] == "single numeric elevation band: use explicit DEM import and confirm metres", (status,diagnostic)
+        # A plain numeric band is not automatically reclassified; the user
+        # must declare metres using the dedicated import path.
+        ok(base,"/api/projects/diagnostic-probe","POST",{"title":"Diagnostic probe","clone_configured":False})
+        for dtype in ("Int16","Float32"):
+            test_dem=create_tiff(root/f"valid-{dtype}.tif", dtype=dtype,nodata=-9999)
+            status, diagnostic=call(base,f"/api/projects/diagnostic-probe/assets/import?name={dtype}.tif","POST",raw=test_dem.read_bytes())
+            assert status==400 and "explicit DEM import" in json.loads(diagnostic)["error"]
+            status, uploaded=upload(base,"diagnostic-probe",f"{dtype}.tif",test_dem.read_bytes())
+            assert status==200 and json.loads(uploaded)["metadata"]["min_elevation"]==100,(status,uploaded)
+        for name, message in [("no-crs.tif","GeoTIFF has no embedded coordinate reference system")]:
+            status,diagnostic=call(base,f"/api/projects/diagnostic-probe/assets/import?name={name}","POST",raw=invalid[name].read_bytes())
+            assert status==400 and json.loads(diagnostic)["error"]==message,(status,diagnostic)
         status,data=upload(base,"a","elevation.tif",raw)
         assert status == 200, (status,data[:500])
         dem=json.loads(data)

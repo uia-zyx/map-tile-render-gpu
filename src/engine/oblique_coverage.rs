@@ -90,7 +90,7 @@ fn thin(v:[P;3])->bool{
 }
 fn constant_ground(mesh:&Mesh,index:usize,t:&Triangle)->bool{
     !t.shadow&&t.vertices.iter().all(|v|v[2]==0.)&&mesh.material_surface(index).is_none()
-    &&mesh.foliage_uv(index).is_none()&&!mesh.is_canopy_surface(index)&&!mesh.uses_imagery(index)
+    &&mesh.foliage_uv(index).is_none()&&mesh.ground_profile(index)==super::super::scene_assets::GroundProfile::None&&!mesh.uses_imagery(index)
 }
 
 // Nadir has zero horizontal displacement; the same EPSG:3857 projection

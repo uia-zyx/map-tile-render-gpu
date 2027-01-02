@@ -116,12 +116,14 @@ const CANOPY_TEX_GAIN:f64=1.5;
 fn canopy_uv(bounds:[f64;4],p:Point3)->[f32;2]{
  [((1.+(p[0]-bounds[0])*256./(bounds[2]-bounds[0]))/258.)as f32,((1.+(bounds[3]-p[1])*256./(bounds[3]-bounds[1]))/258.)as f32]
 }
-fn canopy_texture(bounds:[f64;4])->Result<Vec<u8>>{
+#[cfg(test)]
+fn canopy_texture(bounds:[f64;4])->Result<Vec<u8>>{ground_texture(bounds,super::scene_assets::GroundProfile::Forest)}
+fn ground_texture(bounds:[f64;4],profile:super::scene_assets::GroundProfile)->Result<Vec<u8>>{
  use image::ImageEncoder;
  let dx=(bounds[2]-bounds[0])/256.;let dy=(bounds[3]-bounds[1])/256.;let m=dx.max(dy);
  let mut pixels=Vec::with_capacity((CANOPY_TEX_SIDE*CANOPY_TEX_SIDE*3)as usize);
  for y in 0..CANOPY_TEX_SIDE{for x in 0..CANOPY_TEX_SIDE{
-  let factors=super::scene_assets::canopy_reflectance(bounds[0]+(f64::from(x)-0.5)*dx,bounds[3]-(f64::from(y)-0.5)*dy,m);
+  let factors=super::scene_assets::ground_reflectance(profile,bounds[0]+(f64::from(x)-0.5)*dx,bounds[3]-(f64::from(y)-0.5)*dy,m);
   pixels.extend(factors.map(|f|(255.*f/CANOPY_TEX_GAIN).round().clamp(0.,255.)as u8));
  }}
  let mut encoded=Vec::new();image::codecs::png::PngEncoder::new(&mut encoded).write_image(&pixels,CANOPY_TEX_SIDE,CANOPY_TEX_SIDE,image::ExtendedColorType::Rgb8)?;Ok(encoded)
@@ -140,7 +142,8 @@ pub fn export_with_reference(mesh:&Mesh,bounds:[f64;4],content_uri:&str,referenc
  // cartography ground layers. This avoids treating every lit primitive as a
  // physical object: DEM draping deliberately marks overlays lit for shading.
  // Standard glTF readers need no proprietary extension to retain layer order.
- let mut groups:BTreeMap<(Option<u32>,Option<[u8;3]>,bool,Option<Profile>,bool),Vec<_>>=BTreeMap::new();
+ use super::scene_assets::GroundProfile;
+ let mut groups:BTreeMap<(Option<u32>,Option<[u8;3]>,bool,Option<Profile>,GroundProfile),Vec<_>>=BTreeMap::new();
  // Existing ground textures take precedence. Roof variants can have hundreds
  // of paint colors, so share a source texture only for genuinely opaque
  // normal imagery; otherwise preserve paint with bounded per-color textures.
@@ -158,12 +161,13 @@ pub fn export_with_reference(mesh:&Mesh,bounds:[f64;4],content_uri:&str,referenc
    if texture_colors.contains(&color)||texture_colors.len()<24{texture_colors.insert(color);image_color=Some(color);roof_imagery_triangles+=1;}
    else{image_color=None;roof_budget_omitted+=1;}
   }
-  let leaf=mesh.foliage_uv(index).is_some();let canopy=mesh.is_canopy_surface(index)&&image_color.is_none()&&!leaf;let skin=if leaf||image_color.is_some()||canopy{None}else{mesh.material_surface(index).filter(|s|s.kind!=super::building_material::BuildingMaterial::Auto).map(profile)};
-  groups.entry((draped.then_some(t.order.min(128)),image_color,leaf,skin,canopy)).or_default().push((index,t));
+  let leaf=mesh.foliage_uv(index).is_some();let ground=if image_color.is_none()&&!leaf{mesh.ground_profile(index)}else{GroundProfile::None};let skin=if leaf||image_color.is_some()||ground!=GroundProfile::None{None}else{mesh.material_surface(index).filter(|s|s.kind!=super::building_material::BuildingMaterial::Auto).map(profile)};
+  groups.entry((draped.then_some(t.order.min(128)),image_color,leaf,skin,ground)).or_default().push((index,t));
  }}
- let mut buffer=Vec::new();let mut views=Vec::new();let mut accessors=Vec::new();let mut primitives=Vec::new();let mut materials=Vec::new();let mut images=Vec::new();let mut textures=Vec::new();let mut image_by_color:BTreeMap<[u8;3],usize>=BTreeMap::new();let mut image_bytes=0usize;let mut leaf_texture_index=None;let mut canopy_texture_index=None;let mut material_textures:BTreeMap<(&str,u8),[usize;3]>=BTreeMap::new();
+ let mut buffer=Vec::new();let mut views=Vec::new();let mut accessors=Vec::new();let mut primitives=Vec::new();let mut materials=Vec::new();let mut images=Vec::new();let mut textures=Vec::new();let mut image_by_color:BTreeMap<[u8;3],usize>=BTreeMap::new();let mut image_bytes=0usize;let mut leaf_texture_index=None;let mut ground_texture_indices:BTreeMap<GroundProfile,usize>=BTreeMap::new();let mut material_textures:BTreeMap<(&str,u8),[usize;3]>=BTreeMap::new();
  let(mut lo,mut hi)=([f64::INFINITY;3],[f64::NEG_INFINITY;3]);let mut count=0usize;
- for ((order,image_color,foliage,skin,canopy),group) in groups{
+ for ((order,image_color,foliage,skin,ground),group) in groups{
+  let canopy=ground!=GroundProfile::None;
   let photo=skin.filter(|(k,l)|*l>0&&source(*k).is_some());
   let mut pos=Vec::new();let mut norms=Vec::new();let mut colors=Vec::new();let mut uv=Vec::new();let(mut group_lo,mut group_hi)=([f64::INFINITY;3],[f64::NEG_INFINITY;3]);
   // Stable per saved-layer rank, not per-tile compacted rank: adjacent tiles
@@ -201,12 +205,13 @@ pub fn export_with_reference(mesh:&Mesh,bounds:[f64;4],content_uri:&str,referenc
    material["alphaMode"]=json!("MASK");material["alphaCutoff"]=json!(super::scene_assets::LEAF_ALPHA_CUTOFF);
    material["extras"]=json!({"rustmapLeafCutout":true,"source":"Poly Haven CC0 derivative"});
   }else if canopy{
-   let tex=if let Some(v)=canopy_texture_index{v}else{
-    let encoded=canopy_texture(bounds)?;let view=views.len();views.push(json!({"buffer":0,"byteOffset":buffer.len(),"byteLength":encoded.len()}));buffer.extend(encoded);align(&mut buffer,0);
-    let tex=textures.len();images.push(json!({"bufferView":view,"mimeType":"image/png","name":"Synthetic continuous forest canopy reflectance"}));textures.push(json!({"source":tex,"sampler":0}));canopy_texture_index=Some(tex);tex
+   let tex=if let Some(&v)=ground_texture_indices.get(&ground){v}else{
+    let encoded=ground_texture(bounds,ground)?;let view=views.len();views.push(json!({"buffer":0,"byteOffset":buffer.len(),"byteLength":encoded.len()}));buffer.extend(encoded);align(&mut buffer,0);
+    let tex=textures.len();let name=if ground==GroundProfile::Forest{"Synthetic continuous forest canopy reflectance".to_owned()}else{format!("Synthetic mapped {} surface reflectance",ground.label())};
+    images.push(json!({"bufferView":view,"mimeType":"image/png","name":name}));textures.push(json!({"source":tex,"sampler":0}));ground_texture_indices.insert(ground,tex);tex
    };
    material["pbrMetallicRoughness"]["baseColorTexture"]=json!({"index":tex,"texCoord":0});
-   material["extras"]["rustmapSyntheticCanopy"]=json!(true);
+   if ground==GroundProfile::Forest{material["extras"]["rustmapSyntheticCanopy"]=json!(true);}else{material["extras"]["rustmapSyntheticGround"]=json!(ground.label());}
   }else if let Some(color)=image_color{
    let tex=if let Some(&v)=image_by_color.get(&color){v}else{
     let im=mesh.imagery().expect("group texture");
@@ -256,7 +261,8 @@ pub fn export_with_reference(mesh:&Mesh,bounds:[f64;4],content_uri:&str,referenc
  if count==0{bail!("region has no supported 3D geometry")}
  let mut root=json!({"asset":{"version":"2.0","generator":"RustMap Studio · live experimental 3D"},"scene":0,"scenes":[{"nodes":[0]}],"nodes":[{"mesh":0}],"meshes":[{"primitives":primitives}],"materials":materials,"buffers":[{"byteLength":buffer.len()}],"bufferViews":views,"accessors":accessors,"extras":{"verticalReference":"source-relative vertices, source elevation reference restored in tileset; no independent ellipsoid datum correction","referenceMetres":reference_m,"cartographicDisplayBias":"2 centimetres per saved layer rank; none for physical terrain and raised objects"}});
  if !textures.is_empty(){root["images"]=json!(images);root["textures"]=json!(textures);root["samplers"]=json!([{"magFilter":9729,"minFilter":9987,"wrapS":33071,"wrapT":33071},{"magFilter":9729,"minFilter":9987,"wrapS":10497,"wrapT":10497}]);if !image_by_color.is_empty(){root["extras"]["imagery"]=json!("georeferenced raster projected on measured terrain; optional source-colored roofs; not synthetic satellite");}if leaf_texture_index.is_some(){root["extras"]["foliage"]=json!("Alpha-tested photographed leaf atlas; illustrative canopy, not surveyed species");}}
- if canopy_texture_index.is_some(){root["extras"]["forestCanopy"]=json!("Synthetic continuous whole-canopy reflectance on exact source forest polygons; not measured imagery or surveyed crowns");}
+ if ground_texture_indices.contains_key(&GroundProfile::Forest){root["extras"]["forestCanopy"]=json!("Synthetic continuous whole-canopy reflectance on exact source forest polygons; not measured imagery or surveyed crowns");}
+ if ground_texture_indices.keys().any(|p|*p!=GroundProfile::Forest){root["extras"]["groundReflectance"]=json!("Synthetic class-specific mapped ground optical reflectance; not measured imagery or terrain");}
  if !material_textures.is_empty(){root["extras"]["buildingMaterials"]=json!({"source":"Poly Haven CC0 256px derivatives; illustrative, not surveyed material observations","textureSets":material_textures.len(),"strengthQuantization":0.25,"unsupported":"analytic shaders, height parallax, transparency, rotated stochastic texture blend"});}
  if mesh.imagery_roofs(){root["extras"]["roofImagery"]=json!({"requested":true,"texturedSourceTriangles":roof_imagery_triangles,"materialBudgetOmittedSourceTriangles":roof_budget_omitted});}
  let mut pos=buffer;

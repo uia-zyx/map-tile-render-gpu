@@ -12,6 +12,8 @@ import {defaultRasterDisplay} from '../../domain/style/rasterDisplayDomain';
 import {projectLayerIsRaster} from '../../domain/project/projectEditDomain';
 import {FilterTreeBuilder} from '../styles/FilterTreeBuilder';
 import {buildFilter,filterError,filterSummary,newCondition,restoreFilter,type FilterColumn,type FilterDraft} from '../../domain/data/filterDomain';
+import type {DemAsset} from '../../domain/project/projectTerrainDomain';
+import {datasetImportEndpoint,datasetValidationHint} from '../../domain/project/projectEditDomain';
 import {defaultHillshadeSettings} from '../../domain/style/hillshadeDomain';
 import {getJson} from '../../api/client';
 import {manualAlias,normalizedManualSql} from '../../domain/data/manualQueryDomain';
@@ -28,8 +30,10 @@ export function ProjectStructureEditor(p:Props){
  const {t,language,setLanguage}=useTranslation();
  const ref=useRef<HTMLDialogElement>(null),[draft,setDraft]=useState<ProjectDraft>(p.initial),[baseline,setBaseline]=useState<ProjectDraft>(p.initial),[inputs,setInputs]=useState<ActiveInputs|null>(null),[assets,setAssets]=useState<AssetRef[]>([]),[loadError,setLoadError]=useState(''),[error,setError]=useState(''),[busy,setBusy]=useState(false);
  const [sourceKind,setSourceKind]=useState<ProjectSource['kind']>('configured'),[sourceId,setSourceId]=useState(''),[choice,setChoice]=useState(''),[table,setTable]=useState(''),[nodeKind]=useState<ProjectNode['kind']>(p.intent?.kind==='group'?'group':'layer'),[nodeTitle,setNodeTitle]=useState(''),[nodeSource,setNodeSource]=useState(''),[parent,setParent]=useState(p.intent&&p.intent.kind!=='edit'?p.intent.parent??'':''),[selected]=useState(p.intent?.kind==='edit'?p.intent.id:'');
- const [uploadFile,setUploadFile]=useState<File|null>(null),[uploadBusy,setUploadBusy]=useState(false),[uploadMessage,setUploadMessage]=useState<UploadedAsset|null>(null),[uploadError,setUploadError]=useState(''),fileInput=useRef<HTMLInputElement>(null);
+ const [uploadFile,setUploadFile]=useState<File|null>(null),[uploadBusy,setUploadBusy]=useState(false),[uploadMessage,setUploadMessage]=useState<UploadedAsset|DemAsset|null>(null),[uploadError,setUploadError]=useState(''),fileInput=useRef<HTMLInputElement>(null);
  const [gpkgCatalog,setGpkgCatalog]=useState<GeoPackageCatalog|null>(null),[gpkgLayer,setGpkgLayer]=useState('');
+ const [demMetres,setDemMetres]=useState(false);
+ const tiff=!!uploadFile&&/\.tiff?$/i.test(uploadFile.name);
  const gpkg=!!uploadFile&&requiresVectorLayer(uploadFile.name);
  const [vectorFieldSearch,setVectorFieldSearch]=useState('');
  const inspectedFields=gpkgCatalog?.layers.find(l=>l.name===gpkgLayer)?.fields??[];
@@ -38,7 +42,7 @@ export function ProjectStructureEditor(p:Props){
  const [dataSource,setDataSource]=useState(''),sourceAliasInput=useRef<HTMLInputElement>(null),sourcePicker=useRef<HTMLSelectElement>(null),[sourceNotice,setSourceNotice]=useState('');
  const [queryMode,setQueryMode]=useState<'visual'|'manual'>('visual'),[manualSql,setManualSql]=useState(''),[manualResult,setManualResult]=useState<{filter:unknown;template:{sql:string};executed:false}|null>(null),[manualBusy,setManualBusy]=useState(false),[manualEdited,setManualEdited]=useState(false),[manualError,setManualError]=useState(''),manualRequest=useRef<AbortController|null>(null);
  const [metadata,setMetadata]=useState<{path:string;data:Meta}|null>(null),[metaError,setMetaError]=useState(''),[filterDraft,setFilterDraft]=useState<FilterDraft|null>(null),[filterOwner,setFilterOwner]=useState(''),[restoreError,setRestoreError]=useState(''),[filterBaseline,setFilterBaseline]=useState('');
- useEffect(()=>{if(p.mode!=='node')return;const dialog=ref.current;dialog?.showModal();return()=>dialog?.close();},[p.mode]);
+ useEffect(()=>{if(p.mode!=='node')return;const dialog=ref.current;dialog?.showModal();dialog?.focus({preventScroll:true});return()=>dialog?.close();},[p.mode]);
  // Catalog refresh after a successful save may materialize resolved styles
  // after the editor mounts. Rebase a pristine draft atomically; never treat
  // server normalization as user editing or overwrite actual unsaved changes.
@@ -97,7 +101,7 @@ export function ProjectStructureEditor(p:Props){
  const inherited:Array<{title:string;filter:unknown}>=[];for(let parentId=current?.parent;parentId;){const ancestor=flat.find(f=>f.node.id===parentId);if(!ancestor)break;if(ancestor.node.filter!=null)inherited.unshift({title:ancestor.node.title,filter:ancestor.node.filter});parentId=ancestor.parent;}
 
  function uploadIssue(status:number){
-  const messages:Record<number,string>={400:"Файл не прошёл проверку. Проверьте выбранный слой, геометрию, координатную систему, каналы и размеры снимка.",404:"Проект не найден.",408:"Время загрузки истекло.",409:"Достигнут лимит файлов проекта или обнаружен конфликт. Данные не перезаписаны.",413:"Файл слишком большой.",415:"Допустимы GeoJSON, GeoPackage, Shapefile ZIP, FlatGeobuf, GeoTIFF и растровый MBTiles.",429:"Импорт занят. Повторите позже."};
+  const messages:Record<number,string>={422:"ЦМР не прошла проверку. Проверьте высоты, NoData, CRS и размер.",400:"Файл не прошёл проверку. Проверьте выбранный слой, геометрию, координатную систему, каналы и размеры снимка.",404:"Проект не найден.",408:"Время загрузки истекло.",409:"Достигнут лимит файлов проекта или обнаружен конфликт. Данные не перезаписаны.",413:"Файл слишком большой.",415:"Допустимы GeoJSON, GeoPackage, Shapefile ZIP, FlatGeobuf, GeoTIFF и растровый MBTiles.",429:"Импорт занят. Повторите позже."};
   return messages[status]??("Не удалось загрузить файл · HTTP "+status);
  }
  async function inspectGeoPackage(){
@@ -115,14 +119,16 @@ export function ProjectStructureEditor(p:Props){
   if(!uploadFile||uploadBusy||!validUpload||gpkg&&!gpkgCatalog?.layers.some(l=>l.name===gpkgLayer))return;
   setUploadBusy(true);setUploadError('');setUploadMessage(null);
   try{
-   const res=await fetch(p.prefix+'/assets/import?name='+encodeURIComponent(uploadFile.name)+(gpkg?'&layer='+encodeURIComponent(gpkgLayer):''),{method:'POST',headers:{'Content-Type':'application/octet-stream'},body:uploadFile});
-   if(!res.ok)throw Error(uploadIssue(res.status));
-   const item:UploadedAsset=await res.json();
-   if(!assetKind(item)||!item.metadata)throw Error("Некорректный ответ сервера");
+   const asDem=tiff&&demMetres;
+   const res=await fetch(datasetImportEndpoint(p.prefix,uploadFile.name,gpkg?gpkgLayer:null,asDem),{method:'POST',headers:{'Content-Type':'application/octet-stream'},body:uploadFile});
+   if(!res.ok){const result=await res.json().catch(()=>null);throw Error(datasetValidationHint(result?.error)??uploadIssue(res.status));}
+   const item:UploadedAsset|DemAsset=await res.json();
+   const kind=assetKind(item);
+   if(!kind||!item.metadata||(asDem?(kind!=='dem'||item.metadata.kind!=='dem'):item.metadata.kind==='dem'))throw Error("Некорректный ответ сервера");
    setAssets(previous=>[...previous.filter(a=>a.path!==item.path),item].sort((a,b)=>a.path.localeCompare(b.path)));
    setSourceKind('asset');setChoice(item.path);setSourceId(suggestedSourceId(item.path,draft.sources));setTable('');
    setUploadMessage(item);
-   if(!gpkg){setUploadFile(null);if(fileInput.current)fileInput.current.value='';}
+   if(!gpkg){setUploadFile(null);setDemMetres(false);if(fileInput.current)fileInput.current.value='';}
   }catch(e){setUploadError(e instanceof Error?e.message:"Не удалось загрузить файл");}
   finally{setUploadBusy(false);}
  }
@@ -230,15 +236,16 @@ export function ProjectStructureEditor(p:Props){
       {pagination(currentFilePage,filePages,setFilePage,t("Страницы файлов"))}
             <div className="data-upload-form"><h3><Upload size={15}/> {t("Загрузить файл в библиотеку")}</h3>
        <details className="compact-upload-help"><summary>{t("Поддерживаемые форматы")}</summary><p className="small muted">{t("GeoJSON ≤ 8 МБ; GPKG, Shapefile ZIP, FlatGeobuf (один слой), GeoTIFF и растровый MBTiles ≤ 32 МБ.")}</p><p className="small muted">{t("Векторный MBTiles: настроенный источник сервера.")}</p><p className="small muted">{t("Файлы сохраняются сразу; подключения — после сохранения.")}</p></details>
-       <label className="field">{t("Файл")}<input ref={fileInput} aria-label={t("Файл данных проекта")} type="file" accept={DATASET_FORMATS} disabled={uploadBusy} onChange={e=>{setUploadFile(e.target.files?.[0]??null);setGpkgCatalog(null);setGpkgLayer('');setVectorFieldSearch('');setUploadError('');setUploadMessage(null);}}/></label>
+       <label className="field">{t("Файл")}<input ref={fileInput} aria-label={t("Файл данных проекта")} type="file" accept={DATASET_FORMATS} disabled={uploadBusy} onChange={e=>{setUploadFile(e.target.files?.[0]??null);setDemMetres(false);setGpkgCatalog(null);setGpkgLayer('');setVectorFieldSearch('');setUploadError('');setUploadMessage(null);}}/></label>
+       {tiff&&<><label className="checkbox-row"><input type="checkbox" checked={demMetres} disabled={uploadBusy} onChange={e=>{setDemMetres(e.target.checked);setUploadError('');setUploadMessage(null);}}/>{t('Загрузить как модель высот (ЦМР)')}</label><p className="small muted">{t('Отмечайте только для GeoTIFF с одним числовым каналом высот в метрах. До 32 МиБ и 1 000 000 ячеек; известная CRS. Для крупных ЦМР нужен фрагмент.')}</p></>}
        {gpkg&&!gpkgCatalog?<StudioButton className="secondary wide" disabled={uploadBusy||!validUpload} onClick={()=>void inspectGeoPackage()}>{uploadBusy?t("Проверяем векторный файл…"):t("Найти векторные слои")}</StudioButton>:<>
        {gpkg&&gpkgCatalog&&<><label className="field">{t(uploadFile&&isGeoPackage(uploadFile.name)?"Векторный слой GeoPackage":"Векторный слой")}<select aria-label={t(uploadFile&&isGeoPackage(uploadFile.name)?"Векторный слой GeoPackage":"Векторный слой")} value={gpkgLayer} disabled={uploadBusy} onChange={e=>{setGpkgLayer(e.target.value);setUploadError('');setUploadMessage(null);}}><option value="">{t("Выберите слой")}</option>{gpkgCatalog.layers.map(l=><option key={l.name} value={l.name}>{l.name} · {l.geometry_type} · EPSG:{l.source_epsg}</option>)}</select></label>
        {!!inspectedFields.length&&<details><summary>{t("Поля слоя")} · {inspectedFields.length}</summary><label className="field">{t("Поиск полей")}<input value={vectorFieldSearch} onChange={e=>setVectorFieldSearch(e.target.value)} aria-label={t("Поиск полей")}/></label>
        <ul className="small">{inspectedFields.filter(f=>f.name.toLocaleLowerCase().includes(vectorFieldSearch.toLocaleLowerCase())).map(f=><li key={f.name}><code>{f.name}</code> · {f.native_type}{f.nullable?' · NULL':''}</li>)}</ul></details>}
        <p className="small muted">{t("Выбранный слой преобразуется в WGS84 GeoJSON (до 8 МБ). Исходный контейнер не сохраняется. Для Tegola подключите импортированный PostGIS-источник.")} {gpkgCatalog.unsupported_layers>0?t("Недоступно слоёв: {count}.",{count:gpkgCatalog.unsupported_layers}):''}</p></>}
-       <StudioButton className="secondary wide" disabled={!validUpload||uploadBusy||gpkg&&!gpkgLayer} onClick={()=>void uploadDataset()}>{uploadBusy?t("Проверяем и загружаем…"):t("Загрузить в библиотеку")}</StudioButton></>}
+       <StudioButton className="secondary wide" disabled={!validUpload||uploadBusy||gpkg&&!gpkgLayer} onClick={()=>void uploadDataset()}>{uploadBusy?t("Проверяем и загружаем…"):t(demMetres?"Добавить модель высот":"Загрузить в библиотеку")}</StudioButton></>}
        {uploadFile&&(!uploadLimit(uploadFile.name)||uploadFile.size>uploadLimit(uploadFile.name)||!uploadFile.size)&&<p className="small warning-text">{t("Файл не соответствует допустимому формату или размеру.")}</p>}
-       {uploadMessage&&<p role="status" className="small muted">{t(uploadMessage.created?"Файл сохранён. ":"Файл уже есть в библиотеке. ")}{uploadMessage.metadata.kind==="vector"?uploadMessage.metadata.feature_count+t(" объектов · ")+uploadMessage.metadata.geometry_type:uploadMessage.metadata.kind==="raster_tiles"?uploadMessage.metadata.tile_count+t(" тайлов · ")+'z'+uploadMessage.metadata.min_zoom+'–'+uploadMessage.metadata.max_zoom:uploadMessage.metadata.width+" × "+uploadMessage.metadata.height+t(" пикселей")}{uploadMessage.metadata.kind==="vector"&&uploadMessage.metadata.imported_from&&<> · {uploadMessage.metadata.imported_from.layer} · {uploadMessage.metadata.imported_from.source_crs} → EPSG:4326</>}</p>}
+       {uploadMessage&&<p role="status" className="small muted">{t(uploadMessage.created?"Файл сохранён. ":"Файл уже есть в библиотеке. ")}{uploadMessage.metadata.kind==="vector"?uploadMessage.metadata.feature_count+t(" объектов · ")+uploadMessage.metadata.geometry_type:uploadMessage.metadata.kind==="raster_tiles"?uploadMessage.metadata.tile_count+t(" тайлов · ")+'z'+uploadMessage.metadata.min_zoom+'–'+uploadMessage.metadata.max_zoom:uploadMessage.metadata.width+" × "+uploadMessage.metadata.height+t(" пикселей")}{uploadMessage.metadata.kind==="dem"&&<> · {t("ЦМР")} · {Math.round(uploadMessage.metadata.min_elevation)}–{Math.round(uploadMessage.metadata.max_elevation)} {t("м")}</>}{uploadMessage.metadata.kind==="vector"&&uploadMessage.metadata.imported_from&&<> · {uploadMessage.metadata.imported_from.layer} · {uploadMessage.metadata.imported_from.source_crs} → EPSG:4326</>}</p>}
        {uploadError&&<p role="alert" className="notice warning">{translateIssue(t,uploadError)}</p>}
       </div>
      </section>
@@ -301,5 +308,5 @@ export function ProjectStructureEditor(p:Props){
   </div>
   {p.mode==="node"&&<footer className="structure-footer"><StudioButton className="secondary" disabled={busy||uploadBusy||manualBusy} onClick={cancel}>{filterOnly?t("Закрыть"):t("Отмена")}</StudioButton>{filterOnly?<StudioButton className="primary" disabled={busy||manualBusy||(queryMode==='manual'&&manualAvailable?!manualResult:!currentFilter||!meta||!binding||!!conditionError)} onClick={queryMode==='manual'&&manualAvailable?applyManual:applyFilter}>{busy?t("Сохраняем…"):t("Применить фильтр к карте")}</StudioButton>:creating?<StudioButton className="primary" disabled={busy||!inputs||flat.length>=128||!nodeTitle.trim()||nodeKind==="layer"&&!effectiveNodeSource} onClick={addLayer}>{busy?t("Сохраняем…"):!inputs&&!loadError?t("Загрузка…"):nodeKind==="group"?t("Создать группу"):t("Добавить слой")}</StudioButton>:<StudioButton className="primary" disabled={busy||uploadBusy||manualBusy||!inputs||!dirty||filterEdited||manualEdited} onClick={()=>void apply()}>{busy?t("Сохраняем…"):t("Сохранить изменения")}</StudioButton>}</footer>}
  </>;
- return p.mode==="data"?<section className="data-structure" aria-label={t("Данные проекта")}>{content}</section>:<dialog ref={ref} className="project-structure-modal focused-node-modal" aria-label={t("Редактор узла проекта")} onCancel={e=>{e.preventDefault();if(!busy&&!uploadBusy&&!manualBusy)cancel();}}>{content}</dialog>;
+ return p.mode==="data"?<section className="data-structure" aria-label={t("Данные проекта")}>{content}</section>:<dialog ref={ref} tabIndex={-1} className="project-structure-modal focused-node-modal" aria-label={t("Редактор узла проекта")} onCancel={e=>{e.preventDefault();if(!busy&&!uploadBusy&&!manualBusy)cancel();}}>{content}</dialog>;
 }

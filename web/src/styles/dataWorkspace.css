@@ -111,3 +111,97 @@
 .data-vector-snapshot h2 .archive-status-refresh{margin-left:auto;flex:none}
 #live-vector-cache .data-disclosure[open]>small,.data-vector-snapshot .data-disclosure[open]>small{display:block;margin:4px 0}
 #live-vector-cache .data-disclosure[open]>button{margin-top:8px}
+
+/* Settings are a reading/form workspace, not a map-sized stretch layout.
+   Keep the source page linear and the map/docks completely independent. */
+.settings-workspace.data-workspace-linear .workspace-heading,
+.settings-workspace.data-workspace-linear .data-workspace-grid{max-width:1120px;margin-inline:auto}
+.settings-workspace.data-workspace-linear .data-workspace-grid{gap:12px}
+.settings-workspace .data-project-top{display:grid;grid-template-columns:minmax(0,1.05fr) minmax(0,1.45fr) auto;align-items:end;justify-content:initial;gap:14px}
+.settings-workspace .data-project-top .project-picker{max-width:none;min-width:0;align-content:start}
+.settings-workspace .data-project-top .data-project-name{max-width:none;width:100%;margin:0}
+.settings-workspace .data-project-top .project-select-row select,
+.settings-workspace .data-project-top .data-project-name input{font-size:13px;min-height:40px;padding:8px 11px;text-overflow:ellipsis}
+.settings-workspace .data-project-top .eyebrow,
+.settings-workspace .data-project-name{font-size:12px;line-height:1.35}
+.settings-workspace .data-project-top .project-select-row .icon-btn{flex:0 0 40px;width:40px;height:40px}
+.settings-workspace .data-project-top>button{justify-self:end;min-height:40px;white-space:nowrap;align-self:end}
+.workspace-shell-settings .studio-project-title>span:first-child{max-width:none;white-space:normal;display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden;overflow-wrap:anywhere;line-height:1.2;font-size:14px;min-width:0;flex:0 1 auto}
+.workspace-shell-settings .studio-project-title>.studio-save{flex:none}
+.settings-workspace .data-card>.studio-liquid-field,
+.settings-workspace .data-card>.field,
+.settings-workspace .data-card>.search{width:100%;max-width:480px;justify-self:start}
+.settings-workspace .data-project-settings>.studio-liquid-action-trigger,
+.settings-workspace .settings-style>button{justify-self:start;width:auto;max-width:100%;padding-inline:13px}
+.settings-workspace .data-project-settings .data-advanced[open]{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);align-items:end;gap:12px 18px}
+.settings-workspace .data-project-settings .data-advanced[open]>summary,
+.settings-workspace .data-project-settings .data-advanced[open]>.shared-overlap{grid-column:1/-1}
+.settings-workspace .data-project-settings .data-advanced[open]>*:not(summary){margin-top:0}
+.settings-workspace .data-project-settings .renderer-active{display:flex;align-items:center;flex-wrap:wrap;gap:7px;grid-column:1/-1;padding:9px 11px}
+.settings-workspace .data-project-settings .renderer-active .tag{justify-self:auto}
+.settings-workspace .data-project-settings .data-advanced>.studio-liquid-check,
+.settings-workspace .data-project-settings .data-advanced>.checkbox-row{align-self:center;justify-self:start;width:auto;max-width:100%;min-height:32px}
+.settings-workspace .data-project-settings .data-advanced .shared-overlap{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px 18px;align-items:end}
+.settings-workspace .data-project-settings .shared-overlap>.field{margin:0}
+.settings-workspace .data-project-settings .shared-overlap>p,
+.settings-workspace .data-project-settings .shared-overlap>small,
+.settings-workspace .data-project-settings .shared-overlap>details{grid-column:1/-1}
+.settings-workspace .data-project-settings .shared-overlap>button{width:auto;justify-self:start}
+.settings-workspace .data-project-settings .shared-overlap .mode-details .field{max-width:420px}
+.settings-workspace .data-project-settings .data-advanced>.field,
+.settings-workspace .data-project-settings .data-advanced .shared-overlap>.field{width:100%;max-width:480px;font-size:12px}
+.settings-workspace .data-project-settings .field select,
+.settings-workspace .data-project-settings .field input{min-height:38px;font-size:13px}
+/* Keep the oversized decorative canvas inside the settings switch itself.
+   The SDK still owns checked state, pointer and keyboard; focus is visible
+   outside the clipped decoration, without a second broad shadow ring. */
+.settings-workspace .data-project-settings .studio-liquid-check [role=switch]{overflow:clip;overflow-clip-margin:2px;box-shadow:none!important;border-color:transparent}
+.settings-workspace .data-project-settings .studio-liquid-check [role=switch]:focus-visible{outline:2px solid var(--glass-accent,var(--accent));outline-offset:3px;box-shadow:none!important}
+.settings-workspace .data-disclosure>summary:focus-visible,
+.settings-workspace .data-advanced>summary:focus-visible{outline-width:2px;outline-offset:2px;border-radius:10px;box-shadow:none}
+.settings-workspace .settings-configured[open]{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,.75fr);gap:12px 16px;align-items:end}
+.settings-workspace .settings-configured[open]>summary,
+.settings-workspace .settings-configured-list,
+.settings-workspace .settings-configured[open]>.data-pagination{grid-column:1/-1}
+.settings-workspace .settings-configured[open]>summary{margin-bottom:0}
+.settings-workspace .settings-configured[open]>.search,
+.settings-workspace .settings-configured[open]>.studio-liquid-field,
+.settings-workspace .settings-configured[open]>.field{max-width:none;min-width:0;align-self:end}
+.settings-workspace .settings-configured-list{display:grid;gap:5px;margin-top:3px}
+.settings-workspace .settings-configured-list .structure-row{padding:9px 11px;gap:12px;min-height:54px}
+.settings-workspace .settings-configured-list .structure-row>div{flex:1;min-width:0}
+.settings-workspace .settings-configured-list .structure-row strong,
+.settings-workspace .settings-configured-list .structure-row small{display:block;white-space:normal;overflow-wrap:anywhere;line-height:1.35}
+.settings-workspace .settings-configured-list .structure-row button{flex:none;min-height:36px}
+.sources-workspace .data-card .data-section-heading{gap:12px;margin-bottom:3px}
+.sources-workspace .data-source-entry+.data-source-entry{margin-top:4px}
+.sources-workspace .data-source-entry .data-source-info{margin-top:7px;margin-bottom:11px}
+.sources-workspace .data-source-entry .data-source-info .metadata-grid dd{min-width:0;overflow-wrap:anywhere}
+.sources-workspace .data-connection-tables,.sources-workspace .data-file-list{gap:5px}
+@media(max-width:850px){
+ .settings-workspace .data-project-top{grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:12px}
+ .settings-workspace .data-project-top>button{justify-self:start}
+ .workspace-shell-settings .mobile-project-status>span:first-child{white-space:normal;overflow-wrap:anywhere;line-height:1.3}
+}
+@media(max-width:600px){
+ .settings-workspace .data-project-top,.settings-workspace .data-project-settings .data-advanced[open],.settings-workspace .data-project-settings .data-advanced .shared-overlap,.settings-workspace .settings-configured[open]{grid-template-columns:minmax(0,1fr);gap:10px}
+ .settings-workspace .data-project-top>.project-picker,.settings-workspace .data-project-top>.data-project-name,.settings-workspace .data-project-top>button{grid-column:1/-1}
+ .settings-workspace .data-project-top>button{width:auto;max-width:100%;justify-self:start}
+ .settings-workspace .data-project-settings .renderer-active{align-items:flex-start}
+ .settings-workspace .settings-configured-list .structure-row{padding:8px;gap:8px;min-height:54px}
+ .settings-workspace .settings-configured-list .structure-row>button{padding-inline:8px}
+}
+/* Modern Chromium exposes the non-summary contents as an anonymous box.
+   Retain the grid tracks for those children instead of packing the entire
+   disclosure into the first column. Older engines fall back to one column. */
+.settings-workspace .settings-configured[open],
+.settings-workspace .data-project-settings .data-advanced[open]{display:block}
+@supports selector(details::details-content){
+ .settings-workspace .settings-configured[open],
+ .settings-workspace .data-project-settings .data-advanced[open]{display:grid}
+ .settings-workspace .settings-configured[open]::details-content,
+ .settings-workspace .data-project-settings .data-advanced[open]::details-content{display:contents}
+}
+/* The Add Layer modal already supplies its own surface. The node-create
+   form is not a second floating card; preserve child fields and focus. */
+.focused-node-modal .structure-content>.node-create{background:transparent;box-shadow:none;border:0;border-radius:0;padding:0}

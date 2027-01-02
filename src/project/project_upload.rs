@@ -21,13 +21,30 @@ const INFO_BYTES: usize = 512 * 1024;
 pub(crate) enum DatasetLimit {
     Features,
     ConvertedBytes,
+    RasterNumericBand,
+    RasterBands,
+    RasterDimensions,
+    RasterCrs,
+    RasterTransform,
+    RasterExtent,
+    RasterPhysical,
+    RasterDecode,
 }
 impl DatasetLimit {
     pub(crate) fn code(self) -> &'static str {
-        match self { Self::Features => "feature_budget", Self::ConvertedBytes => "converted_byte_budget" }
+        match self { Self::Features => "feature_budget", Self::ConvertedBytes => "converted_byte_budget",
+            Self::RasterNumericBand => "raster_numeric_band",Self::RasterBands => "raster_bands",Self::RasterDimensions => "raster_dimensions",Self::RasterCrs => "raster_crs",Self::RasterTransform => "raster_transform",Self::RasterExtent => "raster_extent",Self::RasterPhysical => "raster_physical",Self::RasterDecode => "raster_decode" }
     }
     pub(crate) fn message(self) -> &'static str {
-        match self { Self::Features => "too many features", Self::ConvertedBytes => "GeoPackage command output exceeds limit" }
+        match self { Self::Features => "too many features", Self::ConvertedBytes => "GeoPackage command output exceeds limit",
+            Self::RasterNumericBand => "single numeric elevation band: use explicit DEM import and confirm metres",
+            Self::RasterBands => "GeoTIFF imagery requires 1 to 4 Byte bands",
+            Self::RasterDimensions => "GeoTIFF imagery exceeds 16777216 cells",
+            Self::RasterCrs => "GeoTIFF has no embedded coordinate reference system",
+            Self::RasterTransform => "GeoTIFF has missing or invalid geotransform",
+            Self::RasterExtent => "GeoTIFF extent cannot be mapped to WGS84",
+            Self::RasterPhysical => "not a readable physical GeoTIFF",
+            Self::RasterDecode => "GeoTIFF cannot be decoded and reprojected" }
     }
 }
 impl std::fmt::Display for DatasetLimit {
@@ -528,12 +545,7 @@ async fn normalize_selected_vector(
     .await?
 }
 async fn raster_metadata(data: &[u8]) -> Result<DatasetMetadata> {
-    ensure!(
-        [b"II*\0", b"MM\0*", b"II+\0", b"MM\0+"]
-            .iter()
-            .any(|magic| data.starts_with(*magic)),
-        "not a TIFF dataset"
-    );
+    if ![b"II*\0", b"MM\0*", b"II+\0", b"MM\0+"].iter().any(|magic| data.starts_with(*magic)) { return Err(DatasetLimit::RasterPhysical.into()); }
     let temp = tempfile::tempdir()?;
     let path = temp.path().join("source.tif");
     tokio::fs::write(&path, data).await?;
@@ -564,36 +576,28 @@ async fn raster_metadata(data: &[u8]) -> Result<DatasetMetadata> {
         Ok::<_, anyhow::Error>(child.wait().await?)
     })
     .await??;
-    ensure!(status.success(), "GeoTIFF cannot be opened");
-    let value: Value = serde_json::from_slice(&buf)?;
-    ensure!(value["driverShortName"] == "GTiff", "not physical GeoTIFF");
+    if !status.success() {return Err(DatasetLimit::RasterPhysical.into());}
+    let value: Value = serde_json::from_slice(&buf).map_err(|_|DatasetLimit::RasterPhysical)?;
+    if value["driverShortName"] != "GTiff" {return Err(DatasetLimit::RasterPhysical.into());}
     let w = value["size"][0].as_u64().unwrap_or(0);
     let h = value["size"][1].as_u64().unwrap_or(0);
-    ensure!(
-        w > 0 && h > 0 && w.saturating_mul(h) <= MAX_CELLS,
-        "image dimensions exceed limit"
-    );
-    let bands = value["bands"].as_array().context("missing bands")?;
-    ensure!(
-        (1..=4).contains(&bands.len()) && bands.iter().all(|b| b["type"] == "Byte"),
-        "only 1–4 byte image bands supported"
-    );
-    ensure!(
-        value["coordinateSystem"]["wkt"]
-            .as_str()
-            .is_some_and(|s| !s.is_empty()),
-        "GeoTIFF has no CRS"
-    );
-    let t: [f64; 6] = serde_json::from_value(value["geoTransform"].clone())?;
-    ensure!(
-        t.iter().all(|v| v.is_finite())
-            && (t[1] * t[5] - t[2] * t[4]).abs() > 0.0
-            && (t[1] * t[5] - t[2] * t[4]).is_finite(),
-        "missing or invalid geotransform"
-    );
-    let ring = value["wgs84Extent"]["coordinates"][0]
-        .as_array()
-        .context("GeoTIFF cannot transform to WGS84")?;
+    let bands = value["bands"].as_array().ok_or(DatasetLimit::RasterBands)?;
+    if !value["coordinateSystem"]["wkt"].as_str().is_some_and(|s| !s.is_empty()) {
+        return Err(DatasetLimit::RasterCrs.into());
+    }
+    let t: [f64; 6] = serde_json::from_value(value["geoTransform"].clone()).map_err(|_|DatasetLimit::RasterTransform)?;
+    let det=t[1]*t[5]-t[2]*t[4];
+    if !t.iter().all(|v|v.is_finite())||!det.is_finite()||det==0.0 {return Err(DatasetLimit::RasterTransform.into());}
+    // The sample type alone does NOT prove elevations. Provide an explicit
+    // DEM path, where the operator declares metre units and native validation
+    // checks the original numeric samples, nodata and CRS before publication.
+    if bands.len()==1 && bands[0]["type"].as_str().is_some_and(|v|matches!(v,"UInt16"|"Int16"|"UInt32"|"Int32"|"Float32"|"Float64"))
+        && bands[0]["colorInterpretation"].as_str().is_some_and(|v|matches!(v,"Gray"|"Undefined")) {
+        return Err(DatasetLimit::RasterNumericBand.into());
+    }
+    if w==0||h==0||w.saturating_mul(h)>MAX_CELLS {return Err(DatasetLimit::RasterDimensions.into());}
+    if !(1..=4).contains(&bands.len())||bands.iter().any(|b|b["type"]!="Byte") { return Err(DatasetLimit::RasterBands.into()); }
+    let ring = value["wgs84Extent"]["coordinates"][0].as_array().ok_or(DatasetLimit::RasterExtent)?;
     let mut bounds = [
         f64::INFINITY,
         f64::INFINITY,
@@ -601,23 +605,20 @@ async fn raster_metadata(data: &[u8]) -> Result<DatasetMetadata> {
         f64::NEG_INFINITY,
     ];
     for p in ring {
-        let x = p[0].as_f64().context("invalid raster extent")?;
-        let y = p[1].as_f64().context("invalid raster extent")?;
-        crate::tile::project(&[x, y])?;
+        let x = p[0].as_f64().ok_or(DatasetLimit::RasterExtent)?;
+        let y = p[1].as_f64().ok_or(DatasetLimit::RasterExtent)?;
+        crate::tile::project(&[x, y]).map_err(|_|DatasetLimit::RasterExtent)?;
         bounds[0] = bounds[0].min(x);
         bounds[1] = bounds[1].min(y);
         bounds[2] = bounds[2].max(x);
         bounds[3] = bounds[3].max(y);
     }
-    ensure!(
-        bounds[0] < bounds[2] && bounds[1] < bounds[3],
-        "empty raster extent"
-    );
+    if !(bounds[0]<bounds[2]&&bounds[1]<bounds[3]) {return Err(DatasetLimit::RasterExtent.into());}
     // A real warp of the center tile confirms that the image can be decoded,
     // reprojected and encoded by the same adapter used by the renderer.
     let lo = crate::tile::project(&[bounds[0], bounds[1]])?;
     let hi = crate::tile::project(&[bounds[2], bounds[3]])?;
-    crate::sources::raster_tile(&path, [lo[0], lo[1], hi[0], hi[1]], 64).await?;
+    crate::sources::raster_tile(&path, [lo[0], lo[1], hi[0], hi[1]], 64).await.map_err(|_|DatasetLimit::RasterDecode)?;
     Ok(DatasetMetadata::Raster {
         width: w,
         height: h,

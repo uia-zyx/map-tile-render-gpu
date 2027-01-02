@@ -39,8 +39,16 @@ class Handler(SimpleHTTPRequestHandler):
   if path=='/studio':self.path='/index.html'
   return super().do_GET()
  def do_POST(self):
-  if urlparse(self.path).path!='/api/projects/p/assets/import':return self.j(dict(error='unconfigured'),404)
-  raw=self.rfile.read(int(self.headers['Content-Length']));uploads.append(json.loads(raw))
+  path=urlparse(self.path).path
+  raw=self.rfile.read(int(self.headers['Content-Length']))
+  if path=='/api/projects/p/terrain/dem/import':
+   assert urlparse(self.path).query=='name=elevation.tif&units=metres'
+   assert raw==b'fixture elevation bytes' # native physical TIFF validation is tested separately
+   uploads.append('explicit-dem')
+   item=dict(path='images/dem/elevation-1234567890abcdef.tif',size_bytes=len(raw),created=True,metadata=dict(kind='dem',width=8,height=8,bands=1,bounds_wgs84=[1,1,2,2],target_epsg=32631,units='metres',min_elevation=100,max_elevation=101));assets.append(item);return self.j(item)
+  if path!='/api/projects/p/assets/import':return self.j(dict(error='unconfigured'),404)
+  if urlparse(self.path).query=='name=elevation.tif':return self.j(dict(error='single numeric elevation band: use explicit DEM import and confirm metres'),400)
+  uploads.append(json.loads(raw))
   item=dict(path='data/new-vector.geojson',size_bytes=len(raw),created=True,metadata=dict(kind='vector',geometry_type='Point',feature_count=1,crs='EPSG:4326'));assets.append(item);return self.j(item)
  def do_PUT(self):
   global active
@@ -96,6 +104,15 @@ with sync_playwright() as pw:
  assert any(s.get('source_id')=='database-a' for s in active['sources'])
  assert any(s.get('path')=='data/new-vector.geojson' for s in active['sources'])
  assert any(n['source_id']=='points-db' for n in active['nodes'])
+ page.get_by_label('Файл данных проекта').set_input_files({'name':'elevation.tif','mimeType':'image/tiff','buffer':b'fixture elevation bytes'})
+ page.get_by_role('button',name='Загрузить в библиотеку',exact=True).click()
+ page.get_by_role('alert').get_by_text('Один числовой канал.',exact=False).wait_for()
+ page.get_by_role('checkbox',name='Загрузить как модель высот (ЦМР)').check()
+ page.screenshot(path=str(OUT/'data-explicit-dem.png'))
+ page.get_by_role('button',name='Добавить модель высот',exact=True).click()
+ page.locator('.data-file-list').get_by_text('elevation-1234567890abcdef.tif',exact=True).wait_for()
+ assert uploads[-1]=='explicit-dem'
+ assert page.get_by_label('Разрешённый источник').input_value()=='images/dem/elevation-1234567890abcdef.tif'
  page.get_by_role('button',name='Создать рельеф',exact=True).click()
  page.get_by_role('dialog',name='Рельеф карты').wait_for()
  page.get_by_role('button',name='Закрыть инструмент карты').click()

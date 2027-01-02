@@ -1531,6 +1531,12 @@ impl Scene {
             let mut road_vehicles=Vec::new();
             let paint=style.resolved_for_properties(&item.properties,tile.z);
             let is_building=options.role==Role::Building||(options.role==Role::Auto&&(item.building||building_hint));
+            use super::scene_assets::GroundProfile;
+            let surface_tag=|key:&str|item.properties.get("tags").and_then(|v|v.get(key))
+                .or_else(||feature_property(&item.properties,key)).and_then(|v|v.as_str());
+            let mapped_ground=if options.source_detail&&!is_building&&matches!(&item.shape,Shape::Polygon{..}){
+                GroundProfile::mapped(surface_tag("category"),surface_tag("natural"),surface_tag("landuse"))
+            }else{GroundProfile::None};
             // An explicit strict DSM already represents elevated surfaces.
             // Never build another structure, tree, or point asset on top of it.
             if terrain.is_some_and(|d|!d.allows_grounding())&&(matches!(&item.shape,Shape::Polygon{..})&&is_building||matches!(&item.shape,Shape::Point(_))){
@@ -1617,11 +1623,11 @@ impl Scene {
                     }
                     else {
                         let forest=options.assets.as_ref().is_some_and(|v|v.asset==super::scene_assets::Asset::ForestMix&&v.placement==Placement::Scatter);
-                        if forest{
+                        if forest&&mapped_ground==GroundProfile::None{
                             super::scene_assets::paint_canopy_surface(tri,color,order,mesh)?;
                             stats.canopy_aggregated+=1;
                         }else{
-                            for p in tri.chunks_exact(3){mesh.triangle([[p[0][0],p[0][1],0.],[p[1][0],p[1][1],0.],[p[2][0],p[2][1],0.]],color,order,false)?;}
+                            for p in tri.chunks_exact(3){mesh.triangle([[p[0][0],p[0][1],0.],[p[1][0],p[1][1],0.],[p[2][0],p[2][1],0.]],color,order,false)?;mesh.set_ground_profile(mesh.triangles().len()-1,mapped_ground);}
                         }
                         stats.surfaces+=1;
                     }
@@ -1711,7 +1717,8 @@ impl Scene {
                         let [x0,y0]=item.bounds.lower();let [x1,y1]=item.bounds.upper();
                         let tile_bounds=tile.padded_bounds(asset_pad(assets,tile.z,y0.abs().max(y1.abs())).min(pad));
                         let forest=assets.asset==super::scene_assets::Asset::ForestMix;
-                        if forest&&forest_models_limited{continue}
+                        // Mapped scrub/heath is not a stand of full-height trees.
+                        if forest&&(forest_models_limited||mapped_ground!=GroundProfile::None){continue}
                         let target=if forest{&mut forest_mesh}else{&mut *mesh};
                         let result=if let Some(dem)=terrain.filter(|d|d.has_visibility()){
                             let culled=std::cell::Cell::new(0usize);

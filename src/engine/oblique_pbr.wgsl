@@ -148,6 +148,28 @@ fn canopy_reflectance(pos:vec2<f32>,footprint:f32)->vec3<f32>{
     let channels=lighting*vec3(0.96+0.10*n,1.025-0.04*n,0.93+0.08*n);
     return mix(vec3(1.0),channels,strength);
 }
+// Mapped ground reflectance profiles share the native CPU metric lattice.
+// The source polygons remain exact; no observed vegetation or terrain is implied.
+fn ground_reflectance(profile:i32,pos:vec2<f32>,footprint:f32)->vec3<f32>{
+    if profile==1{return canopy_reflectance(pos,footprint);}
+    let m=max(footprint,0.05);var n=0.0;var grad=0.0;var sum=0.0;
+    for(var i=0u;i<8u;i+=1u){
+        let step=CANOPY_SCALES[i];let attenuation=1.0-smoothstep(0.15,0.5,m/f32(step));if attenuation<=0.0{continue;}
+        let age=log2(f32(step)/(m*4.0));let weight=attenuation/(1.0+0.7*age*age);
+        let v=canopy_octave(pos,step,i32(i)+profile*11);n+=v.x*weight;grad+=(v.y*0.55-v.z*0.45)*weight;sum+=weight;
+    }
+    if sum<=0.0{return vec3(1.0);}
+    n/=sum;grad=clamp(grad/sum,-1.0,1.0);
+    var lighting=1.0;var chroma=vec3(0.0);
+    switch profile{
+        case 2:{lighting=1.0+0.21*n+0.045*grad;chroma=vec3(0.055,-0.018,0.04);}
+        case 3:{lighting=0.91+0.27*smoothstep(-0.45,0.45,n)+0.085*grad;chroma=vec3(0.065,-0.024,0.06);}
+        case 4:{lighting=1.0+0.12*n+0.025*grad;chroma=vec3(0.028,0.008,-0.035);}
+        case 5:{lighting=1.0+0.30*n+0.065*grad;chroma=vec3(0.018,0.0,-0.025);}
+        default:{return vec3(1.0);}
+    }
+    return clamp(lighting*(vec3(1.0)+chroma*n),vec3(0.65),vec3(1.35));
+}
 fn muted(c:vec3<f32>,amount:f32)->vec3<f32>{
     return mix(c,vec3(dot(c,vec3(0.2126,0.7152,0.0722))),amount);
 }
@@ -238,7 +260,7 @@ fn shade(v:Out)->vec4<f32>{
     let kind=u32(v.emission_kind.w+0.5);
     let night=g.settings.x;
     var base=v.color;
-    if v.material_surface.w< -0.5 {base*=pow(canopy_reflectance(v.pos.xy,footprint),vec3(2.2));}
+    if v.material_surface.w< -0.5 {base*=pow(ground_reflectance(i32(round(-v.material_surface.w)),v.pos.xy,footprint),vec3(2.2));}
     var n=normalize(v.normal);
     // Foliage cutout is a visibility mask, even when material photo maps
     // are disabled for benchmarking. Two-sided leaf cards face the camera
