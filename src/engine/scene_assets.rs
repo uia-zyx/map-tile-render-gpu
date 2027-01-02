@@ -179,9 +179,9 @@ pub fn canopy_reflectance(x:f64,y:f64,footprint:f64)->[f64;3]{
 /// Synthetic optical reflectance categories on original mapped polygons.
 #[repr(u8)]
 #[derive(Clone,Copy,Debug,Default,PartialEq,Eq,PartialOrd,Ord)]
-pub enum GroundProfile{#[default] None=0,Forest=1,Grass=2,Scrub=3,Sand=4,Mineral=5}
+pub enum GroundProfile{#[default] None=0,Forest=1,Grass=2,Scrub=3,Sand=4,Mineral=5,Cropland=6}
 impl GroundProfile{
- pub fn label(self)->&'static str{match self{Self::None=>"none",Self::Forest=>"forest",Self::Grass=>"grass/meadow",Self::Scrub=>"scrub/heath",Self::Sand=>"sand/beach",Self::Mineral=>"bare rock/scree"}}
+ pub fn label(self)->&'static str{match self{Self::None=>"none",Self::Forest=>"forest",Self::Grass=>"grass/meadow",Self::Scrub=>"scrub/heath",Self::Sand=>"sand/beach",Self::Mineral=>"bare rock/scree",Self::Cropland=>"agricultural land"}}
  pub fn mapped(category:Option<&str>,natural:Option<&str>,landuse:Option<&str>)->Self{
   // Explicit forest/water tags are never converted to an alternate surface
   // merely because a redundant category has an inconsistent value.
@@ -191,6 +191,7 @@ impl GroundProfile{
    Some("scrub"|"heath"|"shrubbery")=>Self::Scrub,
    Some("sand"|"beach"|"dune")=>Self::Sand,
    Some("bare_rock"|"scree"|"shingle")=>Self::Mineral,
+   Some("farmland"|"orchard"|"vineyard"|"plant_nursery"|"allotments")=>Self::Cropland,
    _=>Self::None,
   };
   [classify(natural),classify(landuse),classify(category)].into_iter().find(|p|*p!=Self::None).unwrap_or_default()
@@ -211,6 +212,13 @@ pub fn ground_reflectance(profile:GroundProfile,x:f64,y:f64,footprint:f64)->[f64
  }
  if sum<=0.{return [1.;3]}
  n/=sum;grad=(grad/sum).clamp(-1.,1.);
+ // Modulate the authored earth colour, never invent surveyed crops,
+ // boundaries, row direction or individual plants. The variation is
+ // continuous and footprint-filtered, just like the mapped canopy.
+ if profile==GroundProfile::Cropland{
+  let light=0.96+0.23*n+0.035*grad;
+  return [light*(0.94+0.07*n),light*(1.05+0.04*n),light*(0.80+0.09*n)].map(|v|v.clamp(0.65,1.35));
+ }
  let (lighting,chroma)=match profile{
   GroundProfile::Grass=>(1.+0.21*n+0.045*grad,[0.055,-0.018,0.04]),
   GroundProfile::Scrub=>(0.91+0.27*smooth(-0.45,0.45,n)+0.085*grad,[0.065,-0.024,0.06]),
@@ -721,10 +729,15 @@ mod tests{
   assert_eq!(GroundProfile::mapped(Some("scrub"),Some("wood"),None),GroundProfile::None);
   assert_eq!(GroundProfile::mapped(Some("grass"),Some("water"),None),GroundProfile::None);
   assert_eq!(GroundProfile::mapped(Some("residential"),None,None),GroundProfile::None);
+  for tag in ["farmland","orchard","vineyard","plant_nursery","allotments"]{
+   assert_eq!(GroundProfile::mapped(Some(tag),None,Some(tag)),GroundProfile::Cropland);
+  }
+  assert_eq!(GroundProfile::mapped(Some("farmland"),None,Some("reservoir")),GroundProfile::None);
+  assert_eq!(GroundProfile::mapped(Some("orchard"),Some("wood"),None),GroundProfile::None);
   for z in [10,13,15]{
    let m=r::metres_per_pixel(z);
    let mut seen=std::collections::BTreeSet::new();
-   for profile in [GroundProfile::Grass,GroundProfile::Scrub,GroundProfile::Sand,GroundProfile::Mineral]{
+   for profile in [GroundProfile::Grass,GroundProfile::Scrub,GroundProfile::Sand,GroundProfile::Mineral,GroundProfile::Cropland]{
     let samples=(0..128).map(|i|shade_ground(profile,[150,140,110],1001234.5+i as f64*m*3.1,-5001234.25+(i%17)as f64*m*4.3,m)).collect::<Vec<_>>();
     let colors=samples.iter().copied().collect::<std::collections::BTreeSet<_>>();
     assert!(colors.len()>10,"uniform or aliased ground at z{z}: {profile:?}");
@@ -735,6 +748,33 @@ mod tests{
    }
   }
   assert_eq!(shade_ground(GroundProfile::Forest,[33,99,44],100.,-300.,5.),shade_canopy([33,99,44],100.,-300.,5.));
+ }
+ #[test]fn mapped_cropland_keeps_geometry_and_authored_base_color(){
+  for z in [10,20]{
+   let tile=crate::tile::Tile::new(z,1<<(z-1),(1<<(z-1))-1).unwrap();
+   let [a,b,c,d]=tile.bounds();
+   let dx=(c-a)*0.125;let dy=(d-b)*0.125;
+   let points=[[a+dx,b+dy],[c-dx,b+dy],[c-dx,d-dy],[a+dx,d-dy],[a+dx,b+dy]].map(crate::tile::unproject);
+   let raw=serde_json::json!({"type":"FeatureCollection","features":[{"type":"Feature","properties":{"category":"farmland","tags":{"landuse":"farmland"}},"geometry":{"type":"Polygon","coordinates":[points]}}]});
+   let scene=Scene::new(serde_json::from_value(raw).unwrap()).unwrap();
+   let color=[161,154,145];
+   let style=Style{fill:[0.631,0.604,0.569,1.],scene3d:Some(SceneStyle{role:Role::Ground,source_detail:true,color:Some(color),..Default::default()}),..Default::default()};
+   let mut mesh=r::Mesh::default();let mut stats=SceneStats::default();
+   scene.append_oblique_mesh(tile,32.,&style,false,10.,1,&mut mesh,&mut stats).unwrap();
+   assert_eq!(stats.surfaces,1);assert_eq!(stats.asset_instances,0);
+   assert_eq!(mesh.triangles().len(),2);
+   assert!((0..2).all(|i|mesh.ground_profile(i)==GroundProfile::Cropland&&mesh.triangles()[i].color==color));
+   let mut legacy=style.clone();legacy.scene3d.as_mut().unwrap().source_detail=false;
+   let mut reference=r::Mesh::default();let mut old_stats=SceneStats::default();
+   scene.append_oblique_mesh(tile,32.,&legacy,false,10.,1,&mut reference,&mut old_stats).unwrap();
+   assert_eq!(mesh.triangles().iter().map(|t|t.vertices).collect::<Vec<_>>(),reference.triangles().iter().map(|t|t.vertices).collect::<Vec<_>>());
+   let rect=r::TileRect::new(z,1<<(z-1),(1<<(z-1))-1,1).unwrap();
+   let camera=r::Camera::new(0,0).unwrap();
+   let actual=r::render(&mesh,rect,camera,[0;3]).unwrap();
+   let previous=r::render(&reference,rect,camera,[0;3]).unwrap();
+   assert_ne!(actual.rgba,previous.rgba);
+   assert!(actual.rgba.chunks_exact(4).zip(previous.rgba.chunks_exact(4)).all(|(a,b)|a[3]==b[3]&&(a[..3]==[0;3])==(b[..3]==[0;3])));
+  }
  }
  #[test]fn complete_source_scrub_keeps_footprint_and_no_fictitious_tall_forest(){
   let z=18;let tile=crate::tile::Tile::new(z,1<<17,(1<<17)-1).unwrap();let [a,b,_,_]=tile.bounds();

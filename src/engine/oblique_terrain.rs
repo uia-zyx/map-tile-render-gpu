@@ -245,7 +245,7 @@ mod tests{
   assert!(indexed_cells<100,"small camera footprint should visit only relevant DEM cells");
   let mut oracle=grid.clone();oracle.visible_clip_cells=None;
   use super::super::scene_assets::GroundProfile;
-  let profiles=[GroundProfile::None,GroundProfile::Forest,GroundProfile::Grass,GroundProfile::Scrub,GroundProfile::Sand,GroundProfile::Mineral];
+  let profiles=[GroundProfile::None,GroundProfile::Forest,GroundProfile::Grass,GroundProfile::Scrub,GroundProfile::Sand,GroundProfile::Mineral,GroundProfile::Cropland];
   let make=||{
    let mut m=Mesh::default();m.set_dem_surface(true);
    // Broad triangles across the complete DEM: the old candidate counter

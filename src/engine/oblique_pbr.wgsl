@@ -160,6 +160,12 @@ fn ground_reflectance(profile:i32,pos:vec2<f32>,footprint:f32)->vec3<f32>{
     }
     if sum<=0.0{return vec3(1.0);}
     n/=sum;grad=clamp(grad/sum,-1.0,1.0);
+    // Keep in sync with native Cropland ground_reflectance. Modulation
+    // of source colour only, not inferred crop identity or row location.
+    if profile==6{
+        let light=0.96+0.23*n+0.035*grad;
+        return clamp(light*vec3(0.94+0.07*n,1.05+0.04*n,0.80+0.09*n),vec3(0.65),vec3(1.35));
+    }
     var lighting=1.0;var chroma=vec3(0.0);
     switch profile{
         case 2:{lighting=1.0+0.21*n+0.045*grad;chroma=vec3(0.055,-0.018,0.04);}
