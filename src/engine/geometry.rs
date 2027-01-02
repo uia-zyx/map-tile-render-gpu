@@ -1684,7 +1684,13 @@ impl Scene {
                         stats.buildings+=1;
                     }
                     else {
-                        let forest=options.assets.as_ref().is_some_and(|v|v.asset==super::scene_assets::Asset::ForestMix&&v.placement==Placement::Scatter);
+                        let physical_woodland=mesh.blender_forest_proxies().is_some();
+                        let protected_ground=physical_woodland&&(matches!(surface_tag("natural"),Some("water"|"bay"|"glacier"|"wetland"))
+                            ||matches!(surface_tag("landuse"),Some("reservoir"|"basin"))
+                            ||options.material.as_ref().is_some_and(|m|matches!(m.kind,super::oblique_pbr::MaterialKind::Water|super::oblique_pbr::MaterialKind::Asphalt)));
+                        let explicit_woodland=physical_woodland&&options.source_detail
+                            &&(surface_tag("natural")==Some("wood")||surface_tag("landuse")==Some("forest")||matches!(surface_tag("category"),Some("wood"|"forest")));
+                        let forest=!protected_ground&&(options.assets.as_ref().is_some_and(|v|v.asset==super::scene_assets::Asset::ForestMix&&v.placement==Placement::Scatter)||explicit_woodland);
                         if forest&&mapped_ground==GroundProfile::None{
                             super::scene_assets::paint_canopy_surface(tri,color,order,mesh)?;
                             stats.canopy_aggregated+=1;
@@ -1796,7 +1802,7 @@ impl Scene {
                         let tile_bounds=tile.padded_bounds(asset_pad(assets,tile.z,y0.abs().max(y1.abs())).min(pad));
                         let forest=assets.asset==super::scene_assets::Asset::ForestMix;
                         // Mapped scrub/heath is not a stand of full-height trees.
-                        if forest&&(forest_models_limited||mapped_ground!=GroundProfile::None){continue}
+                        if forest&&(mesh.blender_forest_proxies().is_some()||forest_models_limited||mapped_ground!=GroundProfile::None){continue}
                         let target=if forest{&mut forest_mesh}else{&mut *mesh};
                         let result=if let Some(dem)=terrain.filter(|d|d.has_visibility()){
                             let culled=std::cell::Cell::new(0usize);

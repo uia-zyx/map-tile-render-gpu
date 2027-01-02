@@ -15,7 +15,7 @@ export default {
  'Превышен бюджет обработки пересечений объектов с рельефом.':'Terrain intersection work budget exceeded.',
  'Превышен бюджет работы растеризации 3D.':'3D rasterization work budget exceeded.',
  'Превышен бюджет вычисления освещения 3D.':'3D lighting work budget exceeded.',
- 'Недостаточно свободной памяти для построения 3D-сетки.':'Insufficient free memory to build the 3D mesh.',
+ 'Недостаточно памяти для всех физически моделируемых деревьев. Объекты не были скрыты; освободите память или выберите меньшую область.':'Insufficient memory for all physical tree instances. No objects were silently hidden; free memory or select a smaller area.', 'Размещение физических деревьев':'Physical tree placement', 'Недостаточно свободной памяти для построения 3D-сетки.':'Insufficient free memory to build the 3D mesh.',
  'Построение 3D-сетки':'3D mesh construction',
  'Растеризация 3D на CPU':'3D CPU rasterization',
  'Освещение 3D':'3D lighting',

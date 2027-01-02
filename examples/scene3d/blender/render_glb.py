@@ -31,6 +31,10 @@ def arguments():
     p.add_argument("--xyz-sun-angle", type=float, default=0.035)
     p.add_argument("--xyz-energy", type=float, default=3.0)
     p.add_argument("--xyz-ambient", type=float, default=0.5)
+    p.add_argument("--xyz-weather", choices=("clear", "cloudy", "fog", "rain", "snow"), default="clear")
+    p.add_argument("--xyz-weather-intensity", type=int, default=50)
+    p.add_argument("--xyz-weather-seed", type=int, default=1)
+    p.add_argument("--xyz-cloud-type", choices=("auto","cumulus","stratus","cirrus","cumulonimbus"), default="auto")
     return p.parse_args(sys.argv[sys.argv.index("--") + 1:])
 
 
@@ -299,6 +303,7 @@ def main():
     meshes = [o for o in scene.objects if o.type == "MESH"]
     if not meshes and not (a.xyz_span is not None and a.xyz_empty):
         raise ValueError("No mesh geometry in GLB")
+    forest_report = {"mode": "original_glb"}
     if a.xyz_span is not None:
         # Fixed projected local coordinates, identical to RustMap project():
         # q.xy = p.xy - camera_horizontal * p.z * tan(tilt).
@@ -311,6 +316,10 @@ def main():
         e,n = math.sin(az),math.cos(az)
         affine = Matrix(((1,0,-e*math.tan(t),0),(0,1,-n*math.tan(t),0),
                          (e*math.sin(t),n*math.sin(t),math.cos(t),0),(0,0,0,1)))
+        if not a.xyz_empty:
+            sys.path.insert(0,str(Path(__file__).parent))
+            from forest_proxies import add_physical_forest
+            forest_report = add_physical_forest(meshes, a.source, affine, a.xyz_span/a.size)
         # At nadir the affine matrix is identity. Keep object transforms and
         # shared mesh data; applying every vertex in CPU memory is needless.
         if a.xyz_tilt != 0:
@@ -380,6 +389,14 @@ def main():
         scene.cycles.use_denoising = not a.no_denoise
     else:
         scene.eevee.taa_render_samples = a.samples
+    weather_report = {"mode": "clear", "volume_objects": 0}
+    if a.xyz_span is not None and a.xyz_weather != "clear" and a.xyz_weather_intensity != 0:
+        sys.path.insert(0, str(Path(__file__).parent))
+        from weather_volume import add_weather
+        weather_report = add_weather(scene, camera, a.source, affine, a.xyz_span,
+                                     a.xyz_sun, a.xyz_tilt, a.xyz_weather,
+                                     a.xyz_weather_intensity, a.xyz_cloud_type,
+                                     a.xyz_weather_seed, lo.z)
     scene.render.resolution_x = a.size
     scene.render.resolution_y = a.size
     scene.render.resolution_percentage = 100
@@ -396,7 +413,7 @@ def main():
                 "unique_mesh_vertices": sum(len(data.vertices) for data in source_meshes.values()),
                 "camera": {"view": a.view, "location": list(camera.location),
                            "rotation": list(camera.rotation_euler), "ortho_scale": camera.data.ortho_scale},
-                "source_bounds": [list(lo), list(hi)], "ground_material_detail": ground_detail, "water": water_report}
+                "source_bounds": [list(lo), list(hi)], "ground_material_detail": ground_detail, "water": water_report, "physical_forest": forest_report, "weather_volume": weather_report}
     if a.xyz_span is not None:
         metadata["xyz_projection"] = {"crs":"EPSG:3857","span":a.xyz_span,"tilt":a.xyz_tilt,"azimuth":a.xyz_azimuth}
     before = time.monotonic()

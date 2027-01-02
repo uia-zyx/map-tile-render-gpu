@@ -161,6 +161,9 @@ class ReleaseTests(unittest.TestCase):
         self.assertTrue(rel.allowed_path("examples/scene3d/blender/water_material.py",False))
         self.assertFalse(rel.allowed_path("examples/scene3d/blender/water_material.py",True))
         self.assertFalse(rel.allowed_path("examples/scene3d/blender/render_glb.py",True))
+        for module in ("forest_proxies.py","weather_volume.py"):
+            self.assertTrue(rel.allowed_path("examples/scene3d/blender/"+module,False))
+            self.assertFalse(rel.allowed_path("examples/scene3d/blender/"+module,True))
         self.assertFalse(rel.allowed_path("examples/scene3d/blender/local_job.py",False))
 
     def test_reviewed_vendor_notice_included_without_broad_extension_allowlist(self):

@@ -38,6 +38,13 @@ describe('render HTTP failure contract',()=>{
    expect(formatTranslation(renderFailureMessage(f),{},'en')).toBe(en);expect(JSON.stringify(f)).not.toContain('private');
   }
  });
+ it('reports the complete physical forest capacity error without a silent flat fallback',()=>{
+  const f=parseRenderFailure(503,{code:'forest_proxy_memory_exhausted',stage:'forest_instances',retryable:false,error:'private path'},null,layers);
+  expect(f.code).toBe('forest_proxy_memory_exhausted');expect(f.stage).toBe('forest_instances');expect(f.retryable).toBe(false);
+  expect(renderFailureMessage(f)).toMatch(/Объекты не были скрыты/);
+  expect(formatTranslation(renderFailureMessage(f),{},'en')).toMatch(/No objects were silently hidden/);
+  expect(JSON.stringify(f)).not.toContain('private');
+ });
  it('identifies CUDA work limits and actual driver failures without exposing raw driver text',()=>{
   for(const [status,code,message] of [[422,'cuda_raster_budget',/лимит работы CUDA/],[422,'cuda_vertex_budget',/лимит вершин CUDA/],[503,'cuda_driver_error',/Ошибка драйвера CUDA/],[500,'cuda_driver_error',/Ошибка драйвера CUDA/]] as const){
    const failure=parseRenderFailure(status,{error:'/private/driver data',code,stage:'base_raster',retryable:false,request_id:17},'17',layers);

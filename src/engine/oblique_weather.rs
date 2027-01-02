@@ -508,6 +508,25 @@ pub(super) fn local_fog_coefficients(point:[f64;3],scale:f64,opt:WeatherOptions)
  let taper=f64::from(smooth(((1600.-h)/280.)as f32));
  (k*(0.85*low+0.15*high)*taper,k*(0.85*35.*low+0.15*260.*high)*taper)
 }
+/// Remaining camera-visible precipitation for Blender participating media.
+/// Fog, cloud shading and seasonal grading are already part of the 3D
+/// scene; applying them here would double the atmosphere. Wet/snow surface
+/// tint is not inferred from an already clouded RGB image.
+pub fn apply_precipitation_only(rect:TileRect,light:Lighting,opt:WeatherOptions,rgba:&mut[u8])->Result<(),Error>{
+ let opt=opt.validate()?;TileRect::new(rect.z,rect.x,rect.y,rect.span)?.with_halo(rect.halo)?;let n=rect.size();if rgba.len()!=n*n*4{return Err(Error("invalid weather image dimensions"))}
+ let mpp=metres_per_pixel(rect.z);
+ if !matches!(opt.weather,3|4)||opt.intensity==0||mpp>4.{return Ok(())}
+ let [ox,oy]=rect.origin();let day=if light.is_daylight(){1.}else{0.15};
+ let decode:[f32;256]=std::array::from_fn(|i|{let v=i as f32/255.;if v<=0.04045{v/12.92}else{((v+0.055)/1.055).powf(2.4)}});
+ let encode:[u8;4097]=std::array::from_fn(|i|{let v=i as f32/4096.;let s=if v<=0.0031308{12.92*v}else{1.055*v.powf(1./2.4)-0.055};(s*255.).round() as u8});
+ for y in 0..n{for x in 0..n{let i=(y*n+x)*4;if rgba[i+3]==0{continue}
+  let wx=((ox+x as i64)as f64+0.5)*mpp-WORLD;let wy=WORLD-((oy+y as i64)as f64+0.5)*mpp;
+  let p=precipitation(wx,wy,mpp,opt)*if opt.weather==3{0.32}else{0.63};
+  if p==0.{continue}
+  for c in 0..3{let v=mix(decode[rgba[i+c]as usize],[0.72,0.82,0.94][c]*day,p);rgba[i+c]=encode[(v.clamp(0.,1.)*4096.).round()as usize];}
+ }}
+ Ok(())
+}
 /// Apply after geometry lighting and before the sensor. Native CPU
 /// volume is evaluated on a globally anchored, scale-aware lattice and
 /// interpolated. No-data/coverage alpha is untouched. The ground projection
@@ -583,6 +602,11 @@ pub fn apply_with_cloud_type(rect:TileRect,camera:Camera,light:Lighting,opt:Weat
 #[cfg(test)]mod tests{
  use super::*;
  fn rendered(rect:TileRect,opt:WeatherOptions)->Vec<u8>{let mut src=vec![255;rect.size()*rect.size()*4];for p in src.chunks_exact_mut(4){p[..3].copy_from_slice(&[126,163,91])}apply(rect,Camera::default(),Lighting::Day,opt,&mut src).unwrap();src}
+ #[test]fn blender_precipitation_does_not_duplicate_cloud_fog_or_season(){
+  let rect=TileRect::new(19,262144,262144,1).unwrap();let original=vec![173u8;rect.size()*rect.size()*4];
+  for weather in 0..=2{let mut rgba=original.clone();apply_precipitation_only(rect,Lighting::Day,WeatherOptions{weather,intensity:100,season:3,seed:1},&mut rgba).unwrap();assert_eq!(rgba,original);}
+  for weather in 3..=4{let mut rgba=original.clone();apply_precipitation_only(rect,Lighting::Day,WeatherOptions{weather,intensity:100,season:0,seed:1},&mut rgba).unwrap();assert_ne!(rgba,original);assert!(rgba.chunks_exact(4).all(|p|p[3]==173));}
+ }
  #[test]fn true_volume_density_vertical_and_sun_integral(){
   let opt=WeatherOptions{weather:1,intensity:100,season:0,seed:9};
   let v=CloudVolume::new(64.,opt);

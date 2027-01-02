@@ -1,5 +1,5 @@
 import {describe,expect,it} from 'vitest';
-import {defaultObliqueCamera,obliqueParams} from './ObliqueControls';
+import {defaultObliqueCamera,obliqueParams,blenderSampleCount} from './ObliqueControls';
 describe('3D render settings',()=>{
  it('serializes only renderer settings, not live quality or disabled imagery',()=>{
   const q=obliqueParams({...defaultObliqueCamera,liveQuality:'high',imagery:'none'},['buildings','water']);
@@ -26,6 +26,15 @@ describe('3D render settings',()=>{
   expect(q.has('ao')).toBe(false);expect(q.has('light_quality')).toBe(false);
   const eevee=obliqueParams({...defaultObliqueCamera,renderer:'eevee',blenderDevice:'cuda',blenderDenoise:true},[]);
   expect(eevee.get('renderer')).toBe('eevee');expect(eevee.has('blender_device')).toBe(false);expect(eevee.has('blender_denoise')).toBe(false);
+ });
+ it('defaults to higher Blender sampling while preserving explicit values and performance mode',()=>{
+  const base={...defaultObliqueCamera,renderer:'cycles' as const};
+  for(const [quality,samples] of [['auto',64],['performance',4],['high',128]] as const){
+   const c={...base,quality};expect(blenderSampleCount(c)).toBe(samples);expect(obliqueParams(c,[]).get('blender_samples')).toBe(String(samples));
+  }
+  expect(obliqueParams({...base,blenderSamples:4096},[]).get('blender_samples')).toBe('4096');
+  expect(obliqueParams({...base,blenderSamples:4,quality:'high'},[]).get('blender_samples')).toBe('4');
+  expect(obliqueParams(defaultObliqueCamera,[]).has('blender_samples')).toBe(false);
  });
  it('sends roof geometry relief only when explicitly selected',()=>{
   expect(obliqueParams({...defaultObliqueCamera,geometryReliefCm:20},[]).get('geometry_relief_cm')).toBe('20');

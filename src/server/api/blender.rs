@@ -10,7 +10,18 @@ use tokio::{io::{AsyncRead,AsyncReadExt},process::Command,sync::Notify};
 use map_tile_render_gpu::engine::{oblique_raster::TileRect,oblique_sensor::{self,Sensor},oblique_weather::{self,WeatherOptions,CloudType},oblique_lighting::LightingOptions};
 
 const SCRIPT:&str=include_str!("../../../examples/scene3d/blender/render_glb.py");
+const FOREST_SCRIPT:&str=include_str!("../../../examples/scene3d/blender/forest_proxies.py");
+const FOREST_MODELS:[(&str,&[u8]);3]=[
+ ("forest-oak.json",include_bytes!("../../engine/scene_assets/oak.json")),
+ ("forest-pine.json",include_bytes!("../../engine/scene_assets/pine.json")),
+ ("forest-broadleaf.json",include_bytes!("../../engine/scene_assets/broadleaf.json")),
+];
 const WATER_SCRIPT:&str=include_str!("../../../examples/scene3d/blender/water_material.py");
+const WEATHER_VOLUME_SCRIPT:&str=include_str!("../../../examples/scene3d/blender/weather_volume.py");
+fn cloud_name(cloud:CloudType)->&'static str{match cloud{CloudType::Auto=>"auto",CloudType::Cumulus=>"cumulus",CloudType::Stratus=>"stratus",CloudType::Cirrus=>"cirrus",CloudType::Cumulonimbus=>"cumulonimbus"}}
+fn weather_name(weather:WeatherOptions)->&'static str{match weather.weather{1=>"cloudy",2=>"fog",3=>"rain",4=>"snow",_=>"clear"}}
+fn volumetric_weather_active(weather:WeatherOptions)->bool{weather.weather!=0&&weather.intensity!=0}
+
 // Fixed CC0 derivatives already bundled with native PBR materials; no
 // request-supplied paths. Stage them alongside the isolated worker script.
 const GROUND_ASSETS:[(&str,&[u8]);2]=[
@@ -143,7 +154,8 @@ pub(super) async fn start(scope:&str,headers:&HeaderMap,peer:SocketAddr,app:Shar
 async fn drain(mut input:impl AsyncRead+Unpin)->Vec<u8>{let mut tail=Vec::new();let mut buf=[0u8;4096];while let Ok(n)=input.read(&mut buf).await{if n==0{break}let extra=tail.len().saturating_add(n).saturating_sub(LOG_TAIL);if extra>0{tail.drain(..extra.min(tail.len()));}tail.extend_from_slice(&buf[..n]);}tail}
 fn worker_failure(log:&str)->&'static str{
  let lower=log.to_ascii_lowercase();
- if lower.contains("failed to denoise")||lower.contains("openimagedenoise support"){"denoiser_unavailable"}
+ if lower.contains("physical forest memory capacity exceeded"){"forest_proxy_memory_exhausted"}
+ else if lower.contains("failed to denoise")||lower.contains("openimagedenoise support"){"denoiser_unavailable"}
  else if lower.contains("out of memory")||lower.contains("cuda_error_out_of_memory")||lower.contains("gl_out_of_memory"){"device_memory_exhausted"}
  else if lower.contains("no matching device")||lower.contains("unsupported device backend")||lower.contains("no compatible gpus"){"device_unavailable"}
  else if lower.contains("egl_bad")||lower.contains("failed to create opengl context")||lower.contains("could not create gl context")||lower.contains("failed to initialize egl")||lower.contains("unable to open a display"){"graphics_context_unavailable"}
@@ -153,12 +165,14 @@ fn worker_failure(log:&str)->&'static str{
 #[cfg(test)]
 #[test]
 fn blender_worker_error_classifies_safe_signatures(){
- for (text,code) in [("CUDA_ERROR_OUT_OF_MEMORY: private filename","device_memory_exhausted"),("EGL_BAD_ALLOC: private path","graphics_context_unavailable"),("No matching device (driver details)","device_unavailable"),("Failed to denoise","denoiser_unavailable"),("Segmentation fault","blender_worker_crash"),("unknown password=SECRET","blender_worker_failed")]{assert_eq!(worker_failure(text),code);}
+ for (text,code) in [("physical forest memory capacity exceeded: private filename","forest_proxy_memory_exhausted"),("CUDA_ERROR_OUT_OF_MEMORY: private filename","device_memory_exhausted"),("EGL_BAD_ALLOC: private path","graphics_context_unavailable"),("No matching device (driver details)","device_unavailable"),("Failed to denoise","denoiser_unavailable"),("Segmentation fault","blender_worker_crash"),("unknown password=SECRET","blender_worker_failed")]{assert_eq!(worker_failure(text),code);}
 }
 async fn run_blender(job:&Job,cfg:&Config,xyz:Option<&XyzSettings>)->Result<Value,&'static str>{
  if job.cancelled(){return Err("cancelled")}
  let dir=job.dir.path();
- for (name,data) in GROUND_ASSETS{tokio::fs::write(dir.join(name),data).await.map_err(|_|"ground_asset_staging_failed")?;}
+ if xyz.is_some(){tokio::fs::write(dir.join("weather_volume.py"),WEATHER_VOLUME_SCRIPT).await.map_err(|_|"weather_script_staging_failed")?;}
+ for (name,data) in GROUND_ASSETS.into_iter().chain(FOREST_MODELS){tokio::fs::write(dir.join(name),data).await.map_err(|_|"ground_asset_staging_failed")?;}
+ tokio::fs::write(dir.join("forest_proxies.py"),FOREST_SCRIPT).await.map_err(|_|"forest_proxy_staging_failed")?;
  let source=dir.join("scene.glb");let script=dir.join("render.py");let output=dir.join("preview.png");let req=&job.req;
  let mut cmd=Command::new(&cfg.executable);cmd.current_dir(dir).kill_on_drop(true).env_clear().stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
  // Preserve only normal OS/graphics loader settings. Database/API
@@ -170,6 +184,8 @@ async fn run_blender(job:&Job,cfg:&Config,xyz:Option<&XyzSettings>)->Result<Valu
  if !req.denoise{cmd.arg("--no-denoise");}
  if let Some(xyz)=xyz{
   cmd.arg("--xyz-span").arg(xyz.span.to_string()).arg("--xyz-tilt").arg(xyz.camera.tilt.to_string()).arg("--xyz-azimuth").arg(xyz.camera.azimuth.to_string());
+  cmd.arg("--xyz-weather").arg(weather_name(xyz.weather)).arg("--xyz-weather-intensity").arg(xyz.weather.intensity.to_string())
+   .arg("--xyz-weather-seed").arg(xyz.weather.seed.to_string()).arg("--xyz-cloud-type").arg(cloud_name(xyz.cloud));
   let solar=xyz.light.solar();
   cmd.arg("--xyz-sun").args(solar.direction.map(|v|v.to_string())).arg("--xyz-sun-color").args(solar.direct_rgb.map(|v|v.to_string()))
    .arg("--xyz-energy").arg((solar.intensity*(0.5+f32::from(xyz.lighting.shadow)/100.)).to_string())
@@ -209,8 +225,18 @@ async fn run_blender(job:&Job,cfg:&Config,xyz:Option<&XyzSettings>)->Result<Valu
  let meta_path=dir.join("preview.png.json");if tokio::fs::metadata(&meta_path).await.map_err(|_|"missing_blender_metadata")?.len()>MAX_META{return Err("invalid_blender_metadata")}
  let meta:Value=serde_json::from_slice(&tokio::fs::read(meta_path).await.map_err(|_|"missing_blender_metadata")?).map_err(|_|"invalid_blender_metadata")?;
  if meta.get("engine").and_then(Value::as_str)!=Some(req.engine.name())||meta.get("size").and_then(Value::as_u64)!=Some(req.size as u64)||meta.get("samples").and_then(Value::as_u64)!=Some(req.samples as u64)||meta.get("source_faces").and_then(Value::as_u64).is_none(){return Err("invalid_blender_metadata")}
+ if let Some(xyz)=xyz{
+  let weather=&meta["weather_volume"];
+  if volumetric_weather_active(xyz.weather){
+   if weather["mode"].as_str()!=Some("blender-participating-media-synthetic")
+    ||weather["weather"].as_str()!=Some(weather_name(xyz.weather))
+    ||weather["seed"].as_u64()!=Some(u64::from(xyz.weather.seed))
+    ||weather["intensity"].as_u64()!=Some(u64::from(xyz.weather.intensity))
+    ||weather["volume_objects"].as_u64().unwrap_or(0)==0{return Err("invalid_blender_weather_metadata")}
+  }else if weather["volume_objects"].as_u64()!=Some(0){return Err("invalid_blender_weather_metadata")}
+ }
  check_png(&output,req.size).await?;
- tracing::debug!(target:observability::TARGET,request_id,stage="blender_worker",engine=req.engine.name(),device=req.device.name(),tile_z=req.z,tile_x=req.x,tile_y=req.y,samples=req.samples,source_faces=meta["source_faces"].as_u64().unwrap_or(0),classified_ground_materials=meta["ground_material_detail"]["classified_materials"].as_u64().unwrap_or(0),water_materials=meta["water"]["water_materials"].as_u64().unwrap_or(0),shore_mode=meta["water"]["shore_mode"].as_str().unwrap_or("unknown"),elapsed_ms=started.elapsed().as_secs_f64()*1000.,"blender_worker_complete");Ok(meta)
+ tracing::debug!(target:observability::TARGET,request_id,stage="blender_worker",engine=req.engine.name(),device=req.device.name(),tile_z=req.z,tile_x=req.x,tile_y=req.y,samples=req.samples,source_faces=meta["source_faces"].as_u64().unwrap_or(0),classified_ground_materials=meta["ground_material_detail"]["classified_materials"].as_u64().unwrap_or(0),physical_forest_instances=meta["physical_forest"]["instances"].as_u64().unwrap_or(0),forest_shared_meshes=meta["physical_forest"]["shared_meshes"].as_u64().unwrap_or(0),forest_shared_model_faces=meta["physical_forest"]["shared_model_faces"].as_u64().unwrap_or(0),forest_unshared_equivalent_faces=meta["physical_forest"]["unshared_equivalent_faces"].as_u64().unwrap_or(0),forest_conflicting_roots=meta["physical_forest"]["source_conflict_roots_excluded"].as_u64().unwrap_or(0),weather_volume_objects=meta["weather_volume"]["volume_objects"].as_u64().unwrap_or(0),weather_mode=meta["weather_volume"]["mode"].as_str().unwrap_or("unknown"),water_materials=meta["water"]["water_materials"].as_u64().unwrap_or(0),shore_mode=meta["water"]["shore_mode"].as_str().unwrap_or("unknown"),elapsed_ms=started.elapsed().as_secs_f64()*1000.,"blender_worker_complete");Ok(meta)
 }
 async fn check_png(path:&std::path::Path,size:u16)->Result<(),&'static str>{
  let mut f=tokio::fs::File::open(path).await.map_err(|_|"missing_blender_png")?;let len=f.metadata().await.map_err(|_|"invalid_blender_png")?.len();if !(24..=MAX_PNG).contains(&len){return Err("invalid_blender_png")}
@@ -258,23 +284,25 @@ pub(super) async fn xyz_render(app:&Shared,t:map_tile_render_gpu::tile::Tile,ids
  // Cache exact generated source bytes plus renderer script, selected settings
  // and installed executable identity. This is process-local L1 only; no
  // durable cross-machine GPU reuse without actual adapter/driver attestation.
- let mut h=Sha256::new();h.update(b"blender-xyz-affine-v2");h.update(&bytes);h.update(SCRIPT);h.update(WATER_SCRIPT);for(_,data)in GROUND_ASSETS{h.update(data);}h.update(s.cfg.executable.to_string_lossy().as_bytes());
+ let mut h=Sha256::new();h.update(b"blender-xyz-affine-v3-volume-forest");h.update(&bytes);h.update(SCRIPT);h.update(WATER_SCRIPT);h.update(FOREST_SCRIPT);h.update(WEATHER_VOLUME_SCRIPT);for(_,data)in GROUND_ASSETS.into_iter().chain(FOREST_MODELS){h.update(data);}h.update(s.cfg.executable.to_string_lossy().as_bytes());
  let exec=std::fs::metadata(&s.cfg.executable).map_err(|_|disabled())?;h.update(exec.len().to_le_bytes());
  if let Ok(modified)=exec.modified().and_then(|v|v.duration_since(std::time::UNIX_EPOCH).map_err(std::io::Error::other)){h.update(modified.as_nanos().to_le_bytes());}
  h.update(s.engine.name());h.update(s.device.name());h.update(s.samples.to_le_bytes());h.update([s.denoise as u8]);h.update(s.span.to_le_bytes());h.update(format!("{:?}",s.light));h.update([s.camera.tilt]);h.update(s.camera.azimuth.to_le_bytes());h.update(s.sensor.bytes());h.update(s.weather.bytes());h.update([s.cloud as u8]);h.update(s.lighting.bytes());
  let key=super::tile_cache::Key::Oblique{version:18,tile:t,layers:ids,tilt:s.camera.tilt,azimuth:s.camera.azimuth,night:!s.light.is_daylight(),fallback:0,render_stamp:h.finalize().into(),source_stamp:None};
  let cacheable=true;
- let reply=|data:Vec<u8>,hit:bool|{let mut r=no_store(([(header::CONTENT_TYPE,"image/png")],data).into_response());let headers=r.headers_mut();headers.insert("x-map-3d-backend",format!("blender-{}",s.engine.name()).parse().unwrap());headers.insert("x-map-3d-cache",if hit{"hit"}else{"rendered"}.parse().unwrap());headers.insert("x-map-3d-projection","EPSG:3857-ground-registered-affine".parse().unwrap());headers.insert("x-map-3d-device",if matches!(s.engine,Engine::Eevee){"graphics-auto"}else{s.device.name()}.parse().unwrap());headers.insert("x-map-imagery",imagery.clone().unwrap_or_else(||"synthetic-scene-not-satellite".parse().unwrap()));headers.insert("x-map-3d-lighting","blender-sun-ambient-approximate;native-ao-inactive;nadir-local-shadow-horizon".parse().unwrap());headers.insert("x-map-3d-cloud-type",(match s.cloud{CloudType::Auto=>"auto",CloudType::Cumulus=>"cumulus",CloudType::Stratus=>"stratus",CloudType::Cirrus=>"cirrus",CloudType::Cumulonimbus=>"cumulonimbus"}).parse().unwrap());if let Some(v)=faces.clone(){headers.insert("x-map-3d-source-faces",v);}if matches!(s.sensor.mode,1|2|3){let g=s.sensor.sampling(t.z,s.rect.halo);for(key,value)in[("x-map-3d-gsd-requested-m",g.requested_ground_m),("x-map-3d-gsd-effective-ground-m",g.effective_ground_m),("x-map-3d-gsd-effective-projected-m",g.effective_projected_m),("x-map-3d-gsd-source-ground-m",g.source_ground_m)]{headers.insert(key,format!("{value:.4}").parse().unwrap());}headers.insert("x-map-3d-gsd-limit",g.limited.parse().unwrap());}if let Some(v)=surface.clone(){headers.insert("x-map-3d-terrain-surface",v);}if let Some(v)=grounding.clone(){headers.insert("x-map-3d-terrain-grounding",v);}r};
+ let reply=|data:Vec<u8>,hit:bool|{let mut r=no_store(([(header::CONTENT_TYPE,"image/png")],data).into_response());let headers=r.headers_mut();headers.insert("x-map-3d-backend",format!("blender-{}",s.engine.name()).parse().unwrap());headers.insert("x-map-3d-cache",if hit{"hit"}else{"rendered"}.parse().unwrap());headers.insert("x-map-3d-projection","EPSG:3857-ground-registered-affine".parse().unwrap());headers.insert("x-map-3d-device",if matches!(s.engine,Engine::Eevee){"graphics-auto"}else{s.device.name()}.parse().unwrap());headers.insert("x-map-imagery",imagery.clone().unwrap_or_else(||"synthetic-scene-not-satellite".parse().unwrap()));headers.insert("x-map-3d-lighting","blender-sun-ambient-approximate;native-ao-inactive;nadir-local-shadow-horizon".parse().unwrap());headers.insert("x-map-3d-cloud-type",cloud_name(s.cloud).parse().unwrap());headers.insert("x-map-3d-atmosphere",if volumetric_weather_active(s.weather){"blender-participating-media-synthetic"}else{"clear"}.parse().unwrap());if let Some(v)=faces.clone(){headers.insert("x-map-3d-source-faces",v);}if matches!(s.sensor.mode,1|2|3){let g=s.sensor.sampling(t.z,s.rect.halo);for(key,value)in[("x-map-3d-gsd-requested-m",g.requested_ground_m),("x-map-3d-gsd-effective-ground-m",g.effective_ground_m),("x-map-3d-gsd-effective-projected-m",g.effective_projected_m),("x-map-3d-gsd-source-ground-m",g.source_ground_m)]{headers.insert(key,format!("{value:.4}").parse().unwrap());}headers.insert("x-map-3d-gsd-limit",g.limited.parse().unwrap());}if let Some(v)=surface.clone(){headers.insert("x-map-3d-terrain-surface",v);}if let Some(v)=grounding.clone(){headers.insert("x-map-3d-terrain-grounding",v);}r};
  if cacheable{if let Some(hit)=app.cache.lock().unwrap().get_fresh(&key){return Ok(reply((*hit).clone(),true))}}
  let req=Request{id:"0".repeat(32),z:t.z,x:t.x,y:t.y,layers:Vec::new(),revision:None,engine:s.engine,device:s.device,denoise:s.denoise,view:View::Nadir,size:s.rect.size() as u16,samples:s.samples,fallback_height:10};
  let job=Job::new(app.project_slug.as_deref().unwrap_or("configured"),app.project_revision.clone(),req)?;
  tokio::fs::write(job.dir.path().join("scene.glb"),bytes).await.map_err(|_|disabled())?;
  tokio::fs::write(job.dir.path().join("render.py"),SCRIPT).await.map_err(|_|disabled())?;
  tokio::fs::write(job.dir.path().join("water_material.py"),WATER_SCRIPT).await.map_err(|_|disabled())?;
- let meta=run_blender(&job,&s.cfg,Some(&s)).await.map_err(|code|ApiError(StatusCode::SERVICE_UNAVAILABLE,format!("Blender XYZ: {code}").into()))?;
+ let meta=run_blender(&job,&s.cfg,Some(&s)).await.map_err(|code|if code=="forest_proxy_memory_exhausted"{
+  ApiError::typed(StatusCode::SERVICE_UNAVAILABLE,"Blender XYZ: forest_proxy_memory_exhausted","forest_proxy_memory_exhausted",false).at("forest_instances",None)
+ }else{ApiError(StatusCode::SERVICE_UNAVAILABLE,format!("Blender XYZ: {code}").into())})?;
  if meta.get("xyz_projection").and_then(|x|x.get("crs")).and_then(Value::as_str)!=Some("EPSG:3857"){return Err(ApiError(StatusCode::INTERNAL_SERVER_ERROR,"Blender did not attest XYZ projection".into()))}
  let raw=tokio::fs::read(job.dir.path().join("preview.png")).await.map_err(|_|disabled())?;
- let (rect,sensor,weather,cloud,camera,light)=(s.rect,s.sensor,s.weather,s.cloud,s.camera,s.light);
+ let (rect,sensor,weather,light)=(s.rect,s.sensor,s.weather,s.light);
  let data=tokio::task::spawn_blocking(move||->anyhow::Result<Vec<u8>>{
   let image=image::load_from_memory_with_format(&raw,image::ImageFormat::Png)?.to_rgba8();
   if image.dimensions()!=(rect.size() as u32,rect.size() as u32){anyhow::bail!("invalid Blender overscan dimensions")}
@@ -282,7 +310,10 @@ pub(super) async fn xyz_render(app:&Shared,t:map_tile_render_gpu::tile::Tile,ids
   // Blender world is used for lighting, not a substitute for missing mapped
   // surface data. Blend transparent background on the existing paper colour.
   for p in rgba.chunks_exact_mut(4){let a=u32::from(p[3]);for i in 0..3{p[i]=((u32::from(p[i])*a+u32::from([229u8,231,211][i])*(255-a)+127)/255)as u8;}p[3]=255;}
-  oblique_weather::apply_with_cloud_type(rect,camera,light,weather,cloud,&mut rgba)?;
+  // Volume scattering, cloud shadows and fog are already integrated by
+  // Blender. Do not apply a second native atmosphere or seasonal grade.
+  // Keep the existing resolvable falling-particle effect only.
+  oblique_weather::apply_precipitation_only(rect,light,weather,&mut rgba)?;
   let core=if sensor.mode!=0{oblique_sensor::apply(&rgba,rect,sensor)?}else if rect.halo!=0{
    let n=rect.size();let side=256*usize::from(rect.span);let halo=usize::from(rect.halo);let mut core=Vec::with_capacity(side*side*4);for y in 0..side{let start=((y+halo)*n+halo)*4;core.extend_from_slice(&rgba[start..start+side*4]);}core
   }else{rgba};

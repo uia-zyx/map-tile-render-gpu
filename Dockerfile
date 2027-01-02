@@ -28,6 +28,8 @@ COPY examples/presets examples/presets
 COPY examples/scene3d/scene_presets.json examples/scene3d/scene_styles.json examples/scene3d/style.json examples/scene3d/
 COPY examples/scene3d/blender/render_glb.py examples/scene3d/blender/render_glb.py
 COPY examples/scene3d/blender/water_material.py examples/scene3d/blender/water_material.py
+COPY examples/scene3d/blender/forest_proxies.py examples/scene3d/blender/forest_proxies.py
+COPY examples/scene3d/blender/weather_volume.py examples/scene3d/blender/weather_volume.py
 COPY examples/tests/geometry_preparation_profile.rs examples/tests/geometry_preparation_profile.rs
 # Only these checked-in HTML files are embedded by Rust. Vite compiles the
 # independent Studio source above; UI-only edits no longer rebuild native Rust.

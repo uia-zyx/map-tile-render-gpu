@@ -106,7 +106,7 @@ pub(super) enum FoliageFace {
     SolidGrass,
 }
 #[derive(Default)]
-pub struct Mesh { triangles:Vec<Triangle>, draped:Vec<bool>, roofs:Vec<bool>, material_surfaces:Vec<Option<super::building_material::MaterialSurface>>, foliage:Vec<FoliageFace>, canopy:Vec<super::scene_assets::GroundProfile>, dem_surface:bool, imagery:Option<super::oblique_imagery::ImageryGrid>, imagery_roofs:bool, roof_relief_requested:bool, roof_relief_known:std::collections::BTreeMap<usize,f64>, raster_capacity_bytes:Option<usize> }
+pub struct Mesh { triangles:Vec<Triangle>, draped:Vec<bool>, roofs:Vec<bool>, material_surfaces:Vec<Option<super::building_material::MaterialSurface>>, foliage:Vec<FoliageFace>, canopy:Vec<super::scene_assets::GroundProfile>, dem_surface:bool, imagery:Option<super::oblique_imagery::ImageryGrid>, imagery_roofs:bool, roof_relief_requested:bool, roof_relief_known:std::collections::BTreeMap<usize,f64>, raster_capacity_bytes:Option<usize>, blender_forest_proxies:Option<u8> }
 impl Mesh {
     /// Explicit admitted CPU raster storage (flat or measured terrain).
     /// Caller must own exclusive cold-admission and account for resident
@@ -159,6 +159,8 @@ impl Mesh {
         if self.reserved_triangle_bytes()>bytes{return Err(Error("3D triangle byte budget exceeded; reduce requested scene"));}
         Ok(())
     }
+    pub fn set_blender_forest_proxies(&mut self,season:u8){self.blender_forest_proxies=Some(season);}
+    pub fn blender_forest_proxies(&self)->Option<u8>{self.blender_forest_proxies}
     pub fn triangles(&self)->&[Triangle]{&self.triangles}
     pub fn dem_surface(&self)->bool{self.dem_surface}
     pub fn set_imagery(&mut self,imagery:super::oblique_imagery::ImageryGrid){self.imagery=Some(imagery)}

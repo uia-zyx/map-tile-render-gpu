@@ -498,7 +498,7 @@ async fn blender_tile(app:Shared,t:Tile,mut p:Params,camera:r::Camera,headers:&a
  let ids=layer_ids(&app,&p,t.z)?;
  let imagery=oblique_imagery::select(&app,p.imagery.as_deref(),p.imagery_opacity,&p.imagery_blend,t.z)?;
  let mapped_season=if weather.season!=0&&imagery.empty()&&ids.iter().any(|&i|app.layers[i].cfg.style.scene3d.as_ref().is_some_and(|s|s.source_detail)){let season=weather.season;weather.season=0;season}else{0};
- let rect=r::TileRect::new(t.z,t.x,t.y,t.span()).map_err(bad)?.with_halo(sensor.required_halo(t.z).max(if weather.active(){32}else{0})).map_err(bad)?;
+ let rect=r::TileRect::new(t.z,t.x,t.y,t.span()).map_err(bad)?.with_halo(sensor.required_halo(t.z)).map_err(bad)?;
  let lighting=LightingOptions{quality:p.light_quality,ambient:p.ambient,ao:p.ao,shadow:p.shadow,softness:p.shadow_softness}.validate().map_err(bad)?;
  let settings=super::blender::xyz_settings(headers,peer,&p.renderer,p.blender_device.as_deref(),p.blender_samples,p.blender_denoise,p.quality.as_str(),camera,light,rect,sensor,weather,cloud,lighting)?;
  let generation=app.source_cache.final_cache_generation();
@@ -585,6 +585,8 @@ async fn live_impl(app:Shared,z:u8,x:u32,y:u32,file:String,p:Params,projected:Op
   native_checkpoint(worker_cancel.as_deref())?;
   let mut mesh=capacity.map_or_else(r::Mesh::default,|c|r::Mesh::for_full_source_raster(c.mesh_bytes));
   if let Some(c)=capacity{tracing::debug!(target:"map_tile_render_gpu::blender",request_id,zoom=z,pad,mesh_triangle_limit=mesh.triangle_limit(),mesh_budget_bytes=c.mesh_bytes,glb_budget_bytes=c.glb_bytes,"Blender source preparation capacity");}
+  // Only projected Blender receives physical woodland proxy placement. Do not duplicate strict DSM surfaces.
+  if let Some((_,_,_,season))=projected{if image_grid.is_none()&&terrain_grid.as_ref().is_none_or(|d|d.allows_grounding()){mesh.set_blender_forest_proxies(season);}}
   if let Some(im)=image_grid{mesh.set_imagery(im);mesh.set_imagery_roofs(roof_imagery);}
   let mut stats=SceneStats::default();
   // Keep the entire bounded DEM query as Blender shadow occluders, even

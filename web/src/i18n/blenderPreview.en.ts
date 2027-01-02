@@ -2,7 +2,11 @@ export default {
  'Встроенный Rust':'Built-in Rust',
  'По настройкам сервера':'Server default',
  'Число выборок на пиксель':'Samples per pixel',
- 'Blender · EPSG:3857 XYZ · 256 px. Реальные тайлы, не предпросмотр. Наклон сохраняет геопривязку; свет при наклоне приближённый. Сенсор и атмосфера работают через RustMap, сезоны меняют материалы. AO — внутреннее освещение Blender; отдельный ползунок AO только во встроенном Rust.':'Blender · EPSG:3857 XYZ · 256 px. Rendered map tiles, not previews. Tilt preserves georeferencing; tilted lighting is approximate. RustMap applies sensor and atmosphere effects, and seasons change materials. Blender handles AO internally; the separate AO slider is only for built-in Rust.',
+ 'По качеству рендера':'Render quality default',
+ 'Больше выборок уменьшает шум освещения, но увеличивает время. Геометрия и плотность объектов от числа выборок не зависят.':'More samples reduce lighting noise but increase render time. Geometry and object density are independent of sample count.',
+ 'Физические деревья из общих моделей; рендер не уменьшает плотность леса при большом масштабе охвата. Если памяти недостаточно, появится ошибка вместо скрытия объектов.':'Physical trees use shared models; forest density does not decrease for a wider view. Insufficient memory returns an error rather than hiding objects.',
+ 'Blender · EPSG:3857 XYZ · 256 px. Реальные тайлы, не предпросмотр. Наклон сохраняет геопривязку; свет при наклоне приближённый. Облачность и туман рассчитываются в Blender как объёмы; эффекты сенсора применяет RustMap, сезоны меняют материалы. AO — внутреннее освещение Blender; отдельный ползунок AO только во встроенном Rust.':'Blender · EPSG:3857 XYZ · 256 px. Rendered map tiles, not previews. Tilt preserves georeferencing; tilted lighting is approximate. Blender computes clouds and fog as volumes; RustMap applies sensor effects, and seasons change materials. Blender handles AO internally; the separate AO slider is only for built-in Rust.',
+ 'Blender рассчитывает объёмные облака, туман и их освещение. Осадки остаются слоем имитации; погода не является спутниковым наблюдением.':'Blender computes volumetric clouds, fog and their lighting. Precipitation remains simulated overlay; weather is not satellite observation.',
  'Blender · Освещение (приближённое). AO рассчитывается движком.':'Blender · Lighting (approximate). The engine computes AO.',
 
  'Blender не настроен на сервере':'Blender is not configured on the server',
