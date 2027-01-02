@@ -18,9 +18,9 @@ export function StudioGlassProvider({children}:{children:ReactNode}){
  useEffect(()=>{
   const queries=[matchMedia('(prefers-reduced-motion: reduce)'),matchMedia('(forced-colors: active)'),matchMedia('(min-width: 851px) and (pointer: fine)')];let alive=true,seq=0,timer:ReturnType<typeof setTimeout>|undefined;
   const update=()=>{const token=++seq;if(timer)clearTimeout(timer);if(!supported()){setEnabled(false);return;}
-   // Native Studio renders first. Only opt into the complete kit after its
-   // chunks resolve. Never replace a focused editing control mid-keystroke.
-   Promise.all([import('../../vendor/liquid-glass/glass-layer'),import('../../vendor/liquid-glass/glass-button'),import('../../vendor/liquid-glass/glass-card'),import('../../vendor/liquid-glass/glass-input'),import('../../vendor/liquid-glass/glass-select'),import('../../vendor/liquid-glass/controls/Checkbox'),import('../../vendor/liquid-glass/controls/Switch'),import('../../vendor/liquid-glass/controls/RangeSlider'),import('../../vendor/liquid-glass/glass-tabs'),import('../../vendor/liquid-glass/glass-button-group'),import('../../vendor/liquid-glass/glass-dropdown-menu'),import('../../vendor/liquid-glass/glass-popover')]).then(()=>{
+   // Load only the decorative map lens. Dense forms, buttons, dialogs and
+   // lists stay native regardless of GPU capability or consent.
+   import('../../vendor/liquid-glass/glass-layer').then(()=>{
     const activate=()=>{if(!alive||seq!==token||!supported())return;if(document.activeElement?.matches('input,textarea,select,button,[contenteditable=true]')){timer=setTimeout(activate,160);return;}setEnabled(true);};timer=setTimeout(activate,0);
    }).catch(()=>{if(alive&&seq===token)setEnabled(false);});
   };update();for(const q of queries)q.addEventListener('change',update);return()=>{alive=false;if(timer)clearTimeout(timer);for(const q of queries)q.removeEventListener('change',update);};
@@ -30,7 +30,7 @@ export function StudioGlassProvider({children}:{children:ReactNode}){
 export function useGlassEnabled(){return useContext(Active);}
 /** The native GIS overlays use the original library's low-level lens instead of
  * taking a snapshot of cartographic data. */
-export function StudioGlass({navigation=false}:{navigation?:boolean}){
+export function StudioGlass(){
  const enabled=useGlassEnabled();if(!enabled)return null;
- return <Suspense fallback={null}>{navigation?<GlassLayer material="clear" surface="hybrid" backdrop=".workspace-nav" swell={false} pull={false} live={false}/>:<GlassLayer material="tinted" surface="liquid" swell={false} pull={false} live={false}/>}</Suspense>;
+ return <Suspense fallback={null}><GlassLayer material="tinted" surface="liquid" swell={false} pull={false} live={false}/></Suspense>;
 }

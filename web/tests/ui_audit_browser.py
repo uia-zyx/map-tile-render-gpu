@@ -243,31 +243,45 @@ with sync_playwright() as pw:
   # Glass is opt-out and honours accessibility preferences without losing controls.
   for query,options in [('glass=off',{}),('',{'reduced_motion':'reduce'})]:
    state=copy.deepcopy(project);c=browser.new_context(viewport={'width':1024,'height':700},**options);c.route('**/*',route);p=c.new_page();p.goto(f'{base}/studio?project=audit&lang=ru&{query}');p.locator('#health[data-status=ok]').wait_for(state='attached',timeout=90000);assert p.locator('[data-glass-host]>canvas').count()==0;p.locator('.workspace-nav>button').nth(1).click();p.locator('.sources-workspace').wait_for();c.close()
-  # Exercise the original full-kit SDK controls with WebGL deliberately disabled
-  # in a bounded Settings browser. This tests the library’s own real fallback
-  # rather than making an operator-interaction test depend on software shader
-  # timing. Ordinary app tests cover the automatic low-cost runtime fallback.
-  state=copy.deepcopy(project);kit_browser=pw.chromium.launch(executable_path=os.environ.get('CHROME_BINARY','/usr/bin/chromium'),args=['--no-sandbox','--disable-dev-shm-usage','--disable-webgl','--disable-webgl2']);c=kit_browser.new_context(viewport={'width':1440,'height':900},color_scheme='light');c.route('**/*',route);p=c.new_page();p.goto(f'{base}/studio?project=audit&lang=ru&workspace=settings&glass=on');p.locator('#health[data-status=ok]').wait_for(state='attached',timeout=120000);store_select=p.locator('.studio-liquid-select').filter(has_text='Тип хранилища');cache_select=p.locator('.studio-liquid-select').filter(has_text='Кеширование карты');store_select.wait_for(state='attached',timeout=120000);source_details=p.locator('details.settings-configured');source_details.locator('summary').click();store_select.wait_for(timeout=90000);store_select.get_by_role('combobox').click(timeout=90000);p.get_by_role('option',name='PostGIS',exact=True).click(timeout=90000);p.locator('.settings-configured-list .structure-row').last.wait_for();assert p.locator('.settings-configured-list .structure-row').count()==3;source_details.locator('summary').click();cache_select.wait_for(timeout=120000);p.locator('.studio-liquid-button[data-glass-host]').first.wait_for(timeout=120000)
-  assert p.locator('.studio-liquid-card[data-glass-host]').count()>0 and p.locator('.studio-liquid-select .studio-liquid-select-trigger[role=combobox]').count()>0
-  assert p.locator('.studio-liquid-button[data-glass-host]>canvas').count()>0
-  p.screenshot(path=str(out/'1440-liquid-full-kit-settings.png'));print('LIQUID_GLASS_FULL_KIT_MOUNTED',p.locator('.studio-liquid-button[data-glass-host]').count(),'GPU_RASTER_READY',p.locator('[data-glass-ready]').count(),flush=True)
-  # The real SDK select and menu open/close without modifying the project. Software
-  # WebGL may use the original kit CSS fallback while its GPU shaders compile.
-  selector=cache_select.get_by_role('combobox')
-  # Tab into the existing SDK trigger, then assert one keyboard outline (no
-  # duplicated utility ring/canvas rim). Escape must not change its selection.
+  # Forced optical mode still uses stable, opaque native editing controls.
+  # Verify the opt-in actually mounts the limited map lenses on software
+  # WebGL, without switching Select or Button DOM anywhere else.
+  state=copy.deepcopy(project);kit_browser=pw.chromium.launch(executable_path=os.environ.get('CHROME_BINARY','/usr/bin/chromium'),args=['--no-sandbox','--disable-dev-shm-usage','--use-gl=angle','--use-angle=swiftshader','--enable-unsafe-swiftshader']);c=kit_browser.new_context(viewport={'width':1440,'height':900},color_scheme='light');c.route('**/*',route);p=c.new_page();p.goto(f'{base}/studio?project=audit&lang=ru&workspace=settings&glass=on');p.locator('#health[data-status=ok]').wait_for(state='attached',timeout=120000)
+  source_details=p.locator('details.settings-configured');source_details.locator('summary').click()
+  store_select=p.get_by_role('combobox',name='Тип хранилища',exact=True);store_select.select_option('postgis')
+  p.locator('.settings-configured-list .structure-row').last.wait_for();assert p.locator('.settings-configured-list .structure-row').count()==3
+  source_details.locator('summary').click()
+  selector=p.get_by_role('combobox',name='Кеширование карты',exact=True);selector.wait_for()
+  assert p.locator('[data-glass-host]').count()==0
+  assert p.locator('.settings-workspace .data-card').first.evaluate("e=>getComputedStyle(e).backgroundImage==='none'&&getComputedStyle(e).boxShadow==='none'&&parseFloat(getComputedStyle(e).paddingLeft)>=12")
   selector.focus();p.keyboard.press('Tab');p.keyboard.press('Shift+Tab')
-  assert selector.evaluate("e=>document.activeElement===e&&e.matches(':focus-visible')")
+  assert selector.evaluate("e=>e.tagName==='SELECT'&&document.activeElement===e&&e.matches(':focus-visible')")
   assert selector.evaluate("e=>getComputedStyle(e).outlineStyle==='solid'&&getComputedStyle(e).outlineWidth==='2px'&&getComputedStyle(e).boxShadow==='none'")
-  before=selector.inner_text();selector.press('Enter')
-  popup=p.locator('.studio-liquid-select-popup:visible');popup.wait_for(timeout=90000)
-  p.get_by_role('option',name='Прямой SQL · без кеша').wait_for(timeout=90000)
-  assert popup.locator('canvas').count()==0
-  assert popup.evaluate("e=>{const c=getComputedStyle(e),ref=getComputedStyle(document.documentElement).getPropertyValue('--panel').trim();const probe=document.createElement('span');probe.style.backgroundColor=ref;document.body.append(probe);const expected=getComputedStyle(probe).backgroundColor;probe.remove();return c.backgroundColor===expected&&c.opacity==='1'&&!c.backgroundColor.includes('rgba')}")
-  assert popup.bounding_box()['width']>=min(selector.bounding_box()['width'],576,p.viewport_size['width']-24)-1
-  p.screenshot(path=str(out/'1440-liquid-opaque-select.png'))
-  p.keyboard.press('Escape');popup.wait_for(state='hidden');assert selector.inner_text()==before
-  p.locator('.studio-liquid-action-trigger').wait_for(timeout=90000);p.locator('.studio-liquid-action-trigger').click(timeout=90000);p.get_by_role('menuitem',name='Топография').wait_for(timeout=90000);p.keyboard.press('Escape')
+  before=selector.input_value();selector.press('Escape');assert selector.input_value()==before
+  p.screenshot(path=str(out/'1440-hybrid-native-settings.png'))
+  quick=p.locator('.data-project-settings details').filter(has=p.get_by_text('Быстрые стили проекта',exact=True)).last
+  quick.locator('summary').first.click();quick.get_by_role('button',name='Топография',exact=True).wait_for()
+  p.keyboard.press('Escape')
+  # Native summary handles Escape when focus is inside the disclosure.
+  assert p.locator('[data-glass-host]').count()==0
+  p.locator('.workspace-nav>button').nth(1).click();p.locator('.sources-workspace').wait_for()
+  assert p.locator('[data-glass-host]').count()==0
+  p.screenshot(path=str(out/'1440-hybrid-native-data.png'))
+  p.locator('.workspace-nav>button').nth(2).click();p.locator('.map-output-switch').wait_for()
+  p.locator('[data-map-glass]>canvas').first.wait_for(state='attached',timeout=90000)
+  assert p.locator('[data-map-glass]').count()==3
+  assert p.locator('[data-glass-host]:not([data-map-glass])').count()==0
+  assert p.locator('[data-map-glass]>canvas').count()==3
+  p.screenshot(path=str(out/'1440-hybrid-map-glass.png'))
+  # Modal forms are solid even while the map lens is active behind them.
+  p.locator('.tree-create [data-tool-help="add-layer"]').click()
+  modal=p.locator('dialog[open]').first;modal.wait_for()
+  assert modal.locator('[data-glass-host]').count()==0
+  assert modal.evaluate("e=>getComputedStyle(e).backgroundImage==='none'&&getComputedStyle(e).backdropFilter==='none'")
+  assert modal.locator('.structure-content').evaluate("e=>parseFloat(getComputedStyle(e).paddingLeft)>=10&&e.scrollWidth<=e.clientWidth+1")
+  p.screenshot(path=str(out/'1440-hybrid-native-dialog.png'))
+  modal.get_by_role('button',name='Отмена',exact=True).click()
+  print('HYBRID_GLASS: native editing, map lenses',p.locator('[data-map-glass]>canvas').count(),'ready',p.locator('[data-glass-ready]').count(),flush=True)
   # Scroll the actual selected layer, not a document/page or map: expanded
   # controls must remain reachable and sticky action footer inside the dock.
   p.locator('.workspace-nav>button').nth(2).click();p.locator('[data-node-id="places"] .layer-name').click()
@@ -284,7 +298,7 @@ with sync_playwright() as pw:
   assert p.evaluate('window.scrollY')==before_doc and p.locator('.map-main').bounding_box()==before_map
   panel.evaluate('e=>e.scrollTop=e.scrollHeight')
   assert panel.evaluate("e=>{const footer=e.querySelector('.editor-actions'),a=e.getBoundingClientRect(),b=footer.getBoundingClientRect();return b.top>=a.top-1&&b.bottom<=a.bottom+2}"),'layer action buttons clipped below viewport'
-  p.screenshot(path=str(out/'1440-liquid-inspector-scroll.png'))
+  p.screenshot(path=str(out/'1440-hybrid-inspector-scroll.png'))
   # Whole-row help for the real point inspector: hover never edits style and
   # keyboard focus on a nested control receives its actual accessible description.
   p.set_viewport_size({'width':1440,'height':900})

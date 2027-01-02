@@ -1,0 +1,106 @@
+/* GIS-first hybrid chrome: solid panels and predictable native controls.
+   The only live optical surfaces are small floating map tool groups. */
+:root{
+ --bg:#edf0f3;--panel:#fff;--surface:#f0f3f5;--studio-field:#f8f9fa;
+ --studio-line:#ccd2d9;--studio-hover:#e8edf2;--studio-radius:9px;
+ --studio-card-radius:12px;--studio-focus:#2476cf;
+}
+:root[data-theme=dark],:root[data-theme=system][data-glass-system-dark=true]{
+ --bg:#17191d;--panel:#25282d;--surface:#30343a;--studio-field:#1e2125;
+ --studio-line:#42474f;--studio-hover:#383d45;--studio-focus:#62a9ff;
+}
+@media(prefers-color-scheme:dark){:root:not([data-theme=light]){
+ --bg:#17191d;--panel:#25282d;--surface:#30343a;--studio-field:#1e2125;
+ --studio-line:#42474f;--studio-hover:#383d45;--studio-focus:#62a9ff;
+}}
+body,.app-shell{background:var(--bg)}
+.topbar,.workspace-nav,.statusbar,.left-dock,.right-dock{
+ background:var(--panel);border-color:var(--studio-line);box-shadow:none;
+ border-radius:var(--studio-card-radius);backdrop-filter:none;
+}
+.brand-icon{background:var(--surface);border-color:var(--studio-line);box-shadow:none;border-radius:10px}
+.statusbar{border-radius:8px 8px 0 0}
+.workspace-nav>button{border-radius:8px}
+.workspace-nav>button.active{background:var(--accent-soft);border-color:color-mix(in srgb,var(--accent) 45%,var(--studio-line));box-shadow:none;color:var(--text)}
+.workspace-nav>button:not(.active):hover{background:var(--studio-hover)}
+.map-main{border-radius:var(--studio-card-radius);border-color:var(--studio-line);box-shadow:none}
+button,.icon-btn,.secondary{
+ background:var(--surface);border-color:var(--studio-line);box-shadow:none;border-radius:var(--studio-radius);
+}
+button:hover:not(:disabled),a.icon-btn:hover{background:var(--studio-hover);border-color:color-mix(in srgb,var(--studio-line),var(--accent) 38%)}
+button.primary,.primary{background:var(--accent-deep);color:#fff;border:1px solid var(--accent-deep);box-shadow:none;border-radius:var(--studio-radius)}
+button.primary:hover:not(:disabled),.primary:hover:not(:disabled){background:color-mix(in srgb,var(--accent) 32%,var(--accent-deep));color:#fff}
+.text-button,.tree-action,.tree-grip,.layer-name,.tree-group-name{background:transparent;box-shadow:none}
+.layer-row.selected .layer-name,.layer-row.selected .layer-name:hover,.tree-group-name:hover{background:transparent;box-shadow:none}
+input:not([type=checkbox]):not([type=range]):not([type=color]),select,textarea,.scale-input{
+ border-radius:8px;background:var(--studio-field);border-color:var(--studio-line);box-shadow:none;
+ min-width:0;max-width:100%;
+}
+select{max-width:100%;text-overflow:ellipsis}
+.search{border-radius:8px;background:var(--studio-field);border-color:var(--studio-line);box-shadow:none}
+.search input{background:transparent!important;box-shadow:none!important;border:0!important;min-width:0}
+.health-pill,.tag{background:var(--surface);border-color:var(--studio-line);box-shadow:none}
+input:focus-visible,select:focus-visible,textarea:focus-visible,button:focus-visible,summary:focus-visible,a:focus-visible{
+ outline:2px solid var(--studio-focus);outline-offset:2px
+}
+.checkbox-row{gap:8px;align-items:center;min-width:0}.checkbox-row>span{min-width:0;overflow-wrap:anywhere;line-height:1.4}
+input.studio-switch{
+ appearance:none;position:relative;flex:0 0 34px;width:34px;height:20px;margin:0;
+ background:var(--studio-line);border:1px solid var(--studio-line);border-radius:999px;cursor:pointer
+}
+input.studio-switch::before{content:"";position:absolute;left:2px;top:2px;width:14px;height:14px;border-radius:50%;background:#fff;box-shadow:none}
+input.studio-switch:checked{background:var(--accent-deep);border-color:var(--accent-deep)}
+input.studio-switch:checked::before{left:16px}
+input.studio-switch:disabled{opacity:.5;cursor:not-allowed}
+input[type=range]{min-width:0;max-width:100%;accent-color:var(--accent)}
+.data-workspace-linear .data-card,.inspector-section,.style-block,.symbol-pass-list,.export-pane .sheet-card,.composition-options,.renderer-active,.structure-grid,.data-disclosure,.data-advanced,.filter-tree-condition,.assistant-section,.project-history-row,.style-template-card,.style-library-block,.source-tree-actions{
+ border-color:var(--studio-line);border-radius:var(--studio-card-radius);box-shadow:none;
+}
+.data-workspace-linear .data-card{background:var(--panel);padding:16px 18px}
+.inspector-section,.style-block,.renderer-active,.structure-grid,.filter-tree-condition,.assistant-section,.project-history-row,.style-template-card,.style-library-block{
+ background:var(--surface);
+}
+.inspector-section,.style-block,.assistant-section{min-width:0;padding:10px}
+.inspector-section>summary,.data-advanced>summary,.data-disclosure>summary{border-radius:8px;min-width:0}
+.inspector-section>summary{padding:7px 4px;line-height:1.4}
+.inspector-section[open]>summary{margin-bottom:8px}
+.data-workspace-linear .data-card .structure-row{background:var(--surface);border-color:var(--studio-line);border-radius:8px}
+.data-workspace-linear .data-card .data-source-row,.data-workspace-linear .data-card .data-table-row,.data-workspace-linear .data-card .data-file-row{background:transparent;border-radius:0}
+.data-workspace-linear .data-card .data-source-row.selected{background:var(--accent-soft);border-radius:8px}
+.layer-row,.tree-source,.tree-group,.structure-row{border-radius:8px}
+.workspace-map .layer-row.selected,.structure-row.selected{box-shadow:none}
+.pane-head,.inspector-header{border-color:var(--studio-line)}
+.project-structure-modal,.style-template-modal,.studio-guide,.map-tool-dialog,.project-history-dialog,.font-catalog-modal,.project-ai-dialog,.pattern-modal,.tool-help-card,.tree-context-menu,.drawing-flyout,.place-search-panel,.tegola-map-preparation,.object-inspect,.object-inspector,.pbf-limit-details>div,.maplibre-blocked{
+ background:var(--panel);border-color:var(--studio-line);border-radius:var(--studio-card-radius);box-shadow:0 10px 24px #0003;backdrop-filter:none
+}
+.project-structure-modal::backdrop,.style-template-modal::backdrop,.studio-guide::backdrop,.map-tool-dialog::backdrop,.project-history-dialog::backdrop,.font-catalog-modal::backdrop,.project-ai-dialog::backdrop,.pattern-modal::backdrop{background:var(--glass-dim);backdrop-filter:none}
+.structure-header,.structure-footer{background:var(--panel);border-color:var(--studio-line);min-width:0;gap:12px}
+.structure-header h2{min-width:0;overflow-wrap:anywhere}
+.structure-header button{flex:none}.structure-footer{flex-wrap:wrap}
+.structure-content,.structure-content>*{min-width:0}
+.structure-content .structure-grid{padding:12px;gap:12px}
+.project-structure-modal .structure-content .field,.project-structure-modal .structure-content label{min-width:0}
+.notice,.project-notice-bar,.ui-error-panel,.render-http-notice,.render-diagnostics{background:var(--panel);border-color:var(--studio-line);border-radius:10px}
+.tool-help-card{padding:13px;border-radius:12px}
+.gis-agent-chat,.project-ai-chat.cs-main-container,.gis-agent-chat .cs-main-container,.gis-agent-chat .cs-chat-container,.gis-agent-chat .cs-message-list,.gis-agent-chat .cs-message-list__scroll-wrapper,.project-ai-chat .cs-chat-container,.project-ai-chat .cs-message-list,.project-ai-chat .cs-message-list__scroll-wrapper{background:var(--panel)!important;border-color:var(--studio-line)!important}
+.studio-liquid-tabs-fallback{gap:6px;min-width:0}
+.studio-liquid-tabs-fallback>button{border-radius:8px;min-height:32px}
+.composition-help{border:1px solid var(--studio-line);padding:8px 10px;border-radius:8px;background:var(--studio-field)}
+/* Floating map overlays only: compact capsule silhouette, real optional
+   lens under native buttons, never over the interactive content. */
+[data-map-glass]{isolation:isolate;border-radius:999px;background-color:var(--glass-raised);border-color:var(--glass-line);box-shadow:var(--glass-shadow)}
+[data-map-glass]>button{position:relative;border-radius:999px;background:transparent;box-shadow:none;border-color:transparent}
+[data-map-glass]>button[aria-pressed=true],[data-map-glass]>button[aria-expanded=true]{background:var(--accent-soft);border-color:var(--glass-line)}
+[data-map-glass]>button:hover:not(:disabled){background:var(--hover)}
+[data-map-glass] canvas{pointer-events:none}
+.map-mobile-bottom{background:var(--panel);border-color:var(--studio-line);border-radius:0 0 12px 12px;box-shadow:none}
+@media(max-width:600px){
+ .data-workspace-linear .data-card{padding:12px}
+ .inspector-section,.style-block{padding:9px}
+ .structure-content .structure-grid{padding:8px;gap:9px}
+ .structure-footer{gap:8px}
+}
+@media(forced-colors:active){
+ input.studio-switch{appearance:auto;width:auto;height:auto;flex:0 0 auto}
+ input.studio-switch::before{display:none}
+}

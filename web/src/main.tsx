@@ -4,6 +4,7 @@ import {createRoot} from 'react-dom/client';
 import './styles/global.css';
 import './styles/dataWorkspace.css';
 import './styles/liquidGlass.css';
+import './styles/studioHybrid.css';
 import {App} from './app/App';
 import {StudioErrorBoundary} from './components/layout/StudioErrorBoundary';
 import {safeUiFailure} from './domain/ui/uiFailureDomain';
