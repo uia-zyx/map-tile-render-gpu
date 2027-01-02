@@ -16,15 +16,20 @@ impl WeatherOptions{
 /// seasonal albedo changes, not observations of snowfall, plant species,
 /// coverage, or the actual date. Unclassified surfaces stay untouched.
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-pub(super) enum SeasonSurface { Canopy,Foliage,Grass,Scrub,Cropland,BareGround,Roof }
+pub(super) enum SeasonSurface { Canopy,Foliage,Evergreen,Grass,Scrub,Cropland,BareGround,Roof }
 pub(super) fn season_albedo(color:[u8;3],surface:SeasonSurface,season:u8,roof_up:f64)->[u8;3]{
  use SeasonSurface::*;
  let (target,weight):([u8;3],u16)=match(season,surface){
   (1,Canopy|Foliage)=>([102,143,69],68),
+  (1,Evergreen)=>([71,112,65],32),
   (1,Grass|Scrub|Cropland)=>([118,156,79],74),
   (2,Canopy|Foliage)=>([148,107,49],148),
   (2,Grass|Scrub|Cropland)=>([166,137,81],125),
   (3,Canopy|Foliage)=>([239,244,251],140),
+  // Procedural evergreen needles stay green in autumn. In winter, an
+  // upward-facing needled crown facet catches more illustrative snow;
+  // underside facets retain the original pine shade.
+  (3,Evergreen)=>([239,244,251],(154.*roof_up.clamp(0.,1.)).round() as u16),
   (3,Grass|Cropland)=>([239,244,251],218),
   (3,Scrub|BareGround)=>([239,244,251],193),
   // More snow on flatter roofs. Wall faces and transparent roofs have

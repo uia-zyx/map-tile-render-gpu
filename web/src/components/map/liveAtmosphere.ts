@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import type {LiveQuality} from './liveQuality';
 import {LiveClouds} from './liveClouds';
+import {MappedLiveSeason} from './liveSeason';
 import {normalizeSolar,solarDirection,solarProfiles,type SolarPreset} from './solarProfile';
 
 export type LiveWeather='clear'|'cloudy'|'fog'|'rain'|'snow';
@@ -22,15 +23,6 @@ export function normalizeAtmosphere(s:LiveAtmosphereOptions){
  const season=['summer','spring','autumn','winter'].includes(s.season??'')?s.season!:'summer';
  const lighting=normalizeSolar(s.lighting);return{lighting,night:lighting==='night',weather,season,strength:weather==='clear'?0:bounded(s.weatherIntensity,50,0,100)/100,seed:Math.round(bounded(s.weatherSeed,1,0,0xffffffff)),ambient:bounded(s.ambient,50,0,100)/100,ao:bounded(s.ao,0,0,100)/100,shadow:bounded(s.shadow,70,0,100)/100,softness:bounded(s.shadowSoftness,2,0,8),lightQuality:Math.round(bounded(s.lightQuality,2,0,3))};
 }
-export function seasonColor(r:number,g:number,b:number,season:LiveSeason):[number,number,number]{
- // Vertex colors are linear. Restrict tint to green-dominant source colors,
- // avoiding broad false snow/foliage labels on arbitrary building meshes.
- const green=Math.max(0,Math.min(1,(g-Math.max(r,b)-0.025)*4.5));
- if(season==='spring')return[r*(1-green*.17),g*(1+green*.22),b*(1-green*.05)].map(v=>Math.max(0,Math.min(1,v))) as [number,number,number];
- if(season==='autumn')return[r*(1-green*.5)+(g*1.15+.09)*green*.5,g*(1-green*.28),b*(1-green*.25)].map(v=>Math.max(0,Math.min(1,v))) as [number,number,number];
- if(season==='winter'){const t=green*.6;return[r*(1-t)+.72*t,g*(1-t)+.8*t,b*(1-t)+.9*t];}
- return[r,g,b];
-}
 function random(seed:number){let s=seed>>>0;return()=>{s=(s+0x6d2b79f5)>>>0;let t=s;t=Math.imul(t^(t>>>15),t|1);t^=t+Math.imul(t^(t>>>7),t|61);return((t^(t>>>14))>>>0)/4294967296;};}
 function field(seed:number,x:number,y:number,n:number){
  const hx=(i:number,j:number)=>{let h=(Math.imul(i,0x1f123bb5)^Math.imul(j,0x05491333)^seed)>>>0;h=Math.imul(h^(h>>>16),0x7feb352d);h=Math.imul(h^(h>>>15),0x846ca68b);return((h^(h>>>16))>>>0)/4294967295;};
@@ -47,24 +39,23 @@ export function cloudTexturePixels(seed:number,side=128){
  }
  return data;
 }
-const MAX_PARTICLES=768,MAX_COLOR_FLOATS=3_000_000;
-type ColorAttribute=THREE.BufferAttribute|THREE.InterleavedBufferAttribute;
+const MAX_PARTICLES=768;
 export class LiveAtmosphere{
  private hemi=new THREE.HemisphereLight();private sun=new THREE.DirectionalLight();
  private bounds?:THREE.Box3;private size=new THREE.Vector3(1,1,1);private center=new THREE.Vector3();
- private root?:THREE.Object3D;private colors=new Map<ColorAttribute,Float32Array>();private colorFloats=0;private lastSeason:LiveSeason='summer';
+ private root?:THREE.Object3D;private mappedSeason=new MappedLiveSeason();private lastSeason:LiveSeason='summer';
  private cloud?:LiveClouds;
  private rain?:THREE.LineSegments<THREE.BufferGeometry,THREE.LineBasicMaterial>;
  private snow?:THREE.Points<THREE.BufferGeometry,THREE.PointsMaterial>;
  private seed=-1;private mapSize=0;private lightAngle='';private shadowOn=false;
- public stats={shadowMap:0,particles:0,cloud:false,cloudSteps:0,aoSupported:false,seasonalVertices:0};
+ public stats={shadowMap:0,particles:0,cloud:false,cloudSteps:0,aoSupported:false,seasonalVertices:0,seasonalMaterials:0};
  constructor(private renderer:THREE.WebGLRenderer,private scene:THREE.Scene){
   scene.add(this.hemi,this.sun,this.sun.target);renderer.shadowMap.type=THREE.PCFShadowMap;renderer.shadowMap.autoUpdate=false;
   this.sun.shadow.autoUpdate=false;
  }
  setModel(root:THREE.Object3D,bounds:THREE.Box3){
   this.root=root;this.bounds=bounds.clone();bounds.getSize(this.size);bounds.getCenter(this.center);
-  this.colors.clear();this.colorFloats=0;this.lastSeason='summer';this.lightAngle='';this.seed=-1;
+  this.mappedSeason.attach(root);this.lastSeason='summer';this.stats.seasonalVertices=0;this.stats.seasonalMaterials=0;this.lightAngle='';this.seed=-1;
   root.traverse(o=>{if(o instanceof THREE.Mesh){
    o.receiveShadow=true;
    const mats=Array.isArray(o.material)?o.material:[o.material];
@@ -76,15 +67,8 @@ export class LiveAtmosphere{
  }
  private applySeason(season:LiveSeason){
   if(this.lastSeason===season||!this.root)return;
-  if(season!=='summer'&&!this.colors.size){
-   // Share decoded original colors by attribute identity; bounded 12MB
-   // backup avoids leaks and repeated copies on weather slider changes.
-   this.root.traverse(o=>{if(!(o instanceof THREE.Mesh))return;const mats=Array.isArray(o.material)?o.material:[o.material];if(mats.some(m=>m instanceof THREE.MeshStandardMaterial&&m.map&&m.userData.rustmapLeafCutout!==true))return;const a=o.geometry.getAttribute('color');if(!a||a.itemSize<3||this.colors.has(a)||this.colorFloats+a.count*3>MAX_COLOR_FLOATS)return;
-    const c=new Float32Array(a.count*3);for(let i=0;i<a.count;i++){c[i*3]=a.getX(i);c[i*3+1]=a.getY(i);c[i*3+2]=a.getZ(i);}this.colors.set(a,c);this.colorFloats+=c.length;
-   });
-  }
-  for(const [a,source] of this.colors){for(let i=0;i<a.count;i++){const j=i*3;const v=seasonColor(source[j],source[j+1],source[j+2],season);a.setXYZ(i,...v);}a.needsUpdate=true;}
-  this.lastSeason=season;this.stats.seasonalVertices=season==='summer'?0:this.colorFloats/3;
+  const stats=this.mappedSeason.update(season);
+  this.lastSeason=season;this.stats.seasonalVertices=stats.vertices;this.stats.seasonalMaterials=stats.materials;
  }
  private releaseWeather(){
   if(this.cloud){this.cloud.dispose();this.cloud=undefined;}
@@ -146,7 +130,7 @@ export class LiveAtmosphere{
  }
  setMotion(quality:LiveQuality,moving:boolean){this.cloud?.setMotion(quality,moving);this.stats.cloudSteps=this.cloud?.steps??0;}
  dispose(){
-  this.releaseWeather();this.colors.clear();this.colorFloats=0;this.root=undefined;
+  this.releaseWeather();this.mappedSeason.clear();this.root=undefined;
   this.sun.shadow.dispose();this.scene.remove(this.sun,this.sun.target,this.hemi);this.scene.fog=null;
  }
 }

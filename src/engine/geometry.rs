@@ -1735,8 +1735,13 @@ impl Scene {
                     let h=height(item,true,stats);let rad=h*0.24;let c=options.color.unwrap_or([83,125,70]);
                     let trunk=[[p[0]-h*0.05,p[1]-h*0.05],[p[0]+h*0.05,p[1]-h*0.05],[p[0]+h*0.05,p[1]+h*0.05],[p[0]-h*0.05,p[1]+h*0.05]];
                     mesh.prism(&[trunk[0],trunk[1],trunk[2],trunk[0],trunk[2],trunk[3]],&[trunk.to_vec()],h*0.52,[117,86,59],order)?;
+                    let crown_start=mesh.triangles().len();
                     for i in 0..8{let a=i as f64*std::f64::consts::TAU/8.;let b=(i+1) as f64*std::f64::consts::TAU/8.;let pa=[p[0]+a.cos()*rad,p[1]+a.sin()*rad,h*0.54];let pb=[p[0]+b.cos()*rad,p[1]+b.sin()*rad,h*0.54];
                         mesh.triangle([pa,pb,[p[0],p[1],h]],c,order,true)?;mesh.triangle([pb,pa,[p[0],p[1],h*0.31]],c,order,true)?;}
+                    // Existing mapped point, illustrative crown. Do not
+                    // assume deciduous/evergreen status if tags are absent.
+                    let kind=match surface_tag("leaf_cycle"){Some("evergreen")=>r::FoliageFace::SolidEvergreen,Some("deciduous")=>r::FoliageFace::SolidBroadleaf,_=>r::FoliageFace::SolidMixed};
+                    mesh.mark_solid_vegetation_from(crown_start,kind);
                     stats.trees+=1;
                 },_=>{}
             }
@@ -1819,6 +1824,7 @@ impl Scene {
         }else{
             for (i,t) in forest_mesh.triangles().iter().copied().enumerate(){
                 if let Some(uv)=forest_mesh.foliage_uv(i){mesh.add_foliage(t,uv)?;}else{mesh.add(t)?;}
+                mesh.set_foliage_face(mesh.triangles().len()-1,forest_mesh.foliage_face(i));
             }
             stats.asset_instances+=forest_instances;
         }

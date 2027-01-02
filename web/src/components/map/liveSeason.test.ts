@@ -1,0 +1,41 @@
+import * as THREE from 'three';
+import {describe,it,expect} from 'vitest';
+import {mappedSeasonSurface,mappedSeasonSpec,MappedLiveSeason} from './liveSeason';
+describe('semantic Live 3D seasons',()=>{
+ it('changes only explicit mapped materials, never generic green, water or imagery',()=>{
+  expect(mappedSeasonSurface({rustmapSyntheticGround:'grass/meadow'})).toBe('grass');
+  expect(mappedSeasonSurface({rustmapSyntheticGround:'agricultural land'})).toBe('cropland');
+  expect(mappedSeasonSurface({rustmapSyntheticCanopy:true})).toBe('canopy');
+  expect(mappedSeasonSurface({rustmapLeafCutout:true})).toBe('foliage');
+  expect(mappedSeasonSurface({rustmapSyntheticGround:'water'})).toBeUndefined();
+  expect(mappedSeasonSurface({rustmapBuildingProfile:11})).toBeUndefined();
+  expect(mappedSeasonSurface({rustmapSeasonSurface:'evergreen'})).toBe('evergreen');
+  expect(mappedSeasonSurface({rustmapSeasonSurface:'roof'})).toBe('roof');
+  expect(mappedSeasonSpec('evergreen','autumn').weight).toBe(0);
+  expect(mappedSeasonSpec('roof','winter').weight).toBeCloseTo(215/255);
+  expect(mappedSeasonSurface({})).toBeUndefined();
+  expect(mappedSeasonSpec('grass','summer').weight).toBe(0);
+  expect(mappedSeasonSpec('bare','spring').weight).toBe(0);
+  expect(mappedSeasonSpec('cropland','winter').weight).toBeGreaterThan(mappedSeasonSpec('canopy','winter').weight);
+  expect(mappedSeasonSpec('canopy','autumn').target).toEqual([148,107,49]);
+ });
+ it('adds only material uniforms, preserves original vertex/alpha data, restores summer without recompilation',()=>{
+  const geometry=new THREE.BufferGeometry().setAttribute('color',new THREE.BufferAttribute(new Float32Array([.1,.2,.3,.5,.1,.2,.3,.5,.1,.2,.3,.5]),4));
+  const mat=new THREE.MeshStandardMaterial({vertexColors:true});mat.userData.rustmapSyntheticCanopy=true;
+  const water=new THREE.MeshStandardMaterial({vertexColors:true});const oldWater=water.onBeforeCompile;
+  const root=new THREE.Group();root.add(new THREE.Mesh(geometry,mat),new THREE.Mesh(geometry,water));
+  const data=Array.from(geometry.getAttribute('color').array);
+  const c=new MappedLiveSeason();c.attach(root);
+  expect(water.onBeforeCompile).toBe(oldWater);
+  const shader={uniforms:{},fragmentShader:'#include <color_fragment>'} as unknown as Parameters<typeof mat.onBeforeCompile>[0];
+  mat.onBeforeCompile(shader,{} as THREE.WebGLRenderer);
+  expect(shader.fragmentShader).toContain('vColor.a');
+  expect(shader.fragmentShader).toContain('if(rustSeasonWeight<=0.0)return c');
+  expect(shader.uniforms.rustSeasonWeight.value).toBe(0);
+  expect(c.update('winter')).toEqual({materials:1,vertices:3});
+  expect(shader.uniforms.rustSeasonWeight.value).toBeCloseTo(140/255);
+  expect(c.update('summer')).toEqual({materials:0,vertices:0});
+  expect(shader.uniforms.rustSeasonWeight.value).toBe(0);
+  expect(Array.from(geometry.getAttribute('color').array)).toEqual(data);
+ });
+});

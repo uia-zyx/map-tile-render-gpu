@@ -13,10 +13,14 @@ distance fog. Rain and snow are bounded seeded static particles drawn as
 line segments or points, maximum 768 and reduced in performance mode.
 No live meteorological data, animation loop, actual cloud shadow projection,
 physical accumulating snow or snow/water simulation is provided. Scene weather
-and seasonal grading are illustrative. Season alters green-dominant vertex
-colors only, restoring original values when returning to summer. The original
-color backup is capped at 3 million floats (12 MiB) and textured geometry is
-excluded. Cloud/particle resources and shadow targets are disposed on model
+and seasonal grading are illustrative. Season uses explicitly classified GLB material metadata: continuous forest
+canopy, leaf cutouts, solid tree crowns and grass blades, grass, scrub,
+cropland, bare ground and opaque synthetic roofs. Evergreen autumn keeps
+needle color; winter crown and roof snow depend on upward face normals. A per-material
+shader changes the albedo before lighting while retaining texture detail
+and alpha; summer is exact identity. No RGB-based guessing, vertex backup
+or per-vertex eligibility cap is used. Unknown surfaces, ordinary walls, glass and emissive roof materials,
+asphalt, water and source imagery remain unchanged. Cloud/particle resources and shadow targets are disposed on model
 change/unmount. Texture resources follow the existing model cleanup.
 
 The shared viewer uses the native GLB/3D Tiles endpoints. `imagery`,

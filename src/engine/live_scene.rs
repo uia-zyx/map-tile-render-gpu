@@ -143,7 +143,7 @@ pub fn export_with_reference(mesh:&Mesh,bounds:[f64;4],content_uri:&str,referenc
  // physical object: DEM draping deliberately marks overlays lit for shading.
  // Standard glTF readers need no proprietary extension to retain layer order.
  use super::scene_assets::GroundProfile;
- let mut groups:BTreeMap<(Option<u32>,Option<[u8;3]>,bool,Option<Profile>,GroundProfile),Vec<_>>=BTreeMap::new();
+ let mut groups:BTreeMap<(Option<u32>,Option<[u8;3]>,bool,Option<Profile>,GroundProfile,Option<&'static str>),Vec<_>>=BTreeMap::new();
  // Existing ground textures take precedence. Roof variants can have hundreds
  // of paint colors, so share a source texture only for genuinely opaque
  // normal imagery; otherwise preserve paint with bounded per-color textures.
@@ -162,11 +162,23 @@ pub fn export_with_reference(mesh:&Mesh,bounds:[f64;4],content_uri:&str,referenc
    else{image_color=None;roof_budget_omitted+=1;}
   }
   let leaf=mesh.foliage_uv(index).is_some();let ground=if image_color.is_none()&&!leaf{mesh.ground_profile(index)}else{GroundProfile::None};let skin=if leaf||image_color.is_some()||ground!=GroundProfile::None{None}else{mesh.material_surface(index).filter(|s|s.kind!=super::building_material::BuildingMaterial::Auto).map(profile)};
-  groups.entry((draped.then_some(t.order.min(128)),image_color,leaf,skin,ground)).or_default().push((index,t));
+  // Split proven solid crown/blade and roof semantics without changing
+  // any geometry, per-face color, texture, UV or normal. Imagery has
+  // precedence, and glass/emissive roof faces are never seasonal paint.
+  use super::{oblique_raster::FoliageFace,building_material::{BuildingMaterial,NightEmission}};
+  let season_surface=if image_color.is_some()||leaf||ground!=GroundProfile::None{None}else{match mesh.foliage_face(index){
+   FoliageFace::SolidBroadleaf=>Some("broadleaf"),
+   FoliageFace::SolidEvergreen=>Some("evergreen"),
+   FoliageFace::SolidMixed=>Some("mixed"),
+   FoliageFace::SolidGrass=>Some("grass-blades"),
+   _ if mesh.is_roof(index)&&!mesh.material_surface(index).is_some_and(|s|s.kind==BuildingMaterial::Glass||s.night_emission!=NightEmission::Off)=>Some("roof"),
+   _=>None,
+  }};
+  groups.entry((draped.then_some(t.order.min(128)),image_color,leaf,skin,ground,season_surface)).or_default().push((index,t));
  }}
  let mut buffer=Vec::new();let mut views=Vec::new();let mut accessors=Vec::new();let mut primitives=Vec::new();let mut materials=Vec::new();let mut images=Vec::new();let mut textures=Vec::new();let mut image_by_color:BTreeMap<[u8;3],usize>=BTreeMap::new();let mut image_bytes=0usize;let mut leaf_texture_index=None;let mut ground_texture_indices:BTreeMap<GroundProfile,usize>=BTreeMap::new();let mut material_textures:BTreeMap<(&str,u8),[usize;3]>=BTreeMap::new();
  let(mut lo,mut hi)=([f64::INFINITY;3],[f64::NEG_INFINITY;3]);let mut count=0usize;
- for ((order,image_color,foliage,skin,ground),group) in groups{
+ for ((order,image_color,foliage,skin,ground,season_surface),group) in groups{
   let canopy=ground!=GroundProfile::None;
   let photo=skin.filter(|(k,l)|*l>0&&source(*k).is_some());
   let mut pos=Vec::new();let mut norms=Vec::new();let mut colors=Vec::new();let mut uv=Vec::new();let(mut group_lo,mut group_hi)=([f64::INFINITY;3],[f64::NEG_INFINITY;3]);
@@ -256,6 +268,7 @@ pub fn export_with_reference(mesh:&Mesh,bounds:[f64;4],content_uri:&str,referenc
     material["extras"]["illustrativeProxy"]=json!(matches!(kind,6|8|9));
    }
   }
+  if let Some(surface)=season_surface{material["extras"]["rustmapSeasonSurface"]=json!(surface);}
   materials.push(material);primitives.push(json!({"attributes":attrs,"material":mat}));
  }
  if count==0{bail!("region has no supported 3D geometry")}
@@ -324,6 +337,21 @@ pub fn export_with_reference(mesh:&Mesh,bounds:[f64;4],content_uri:&str,referenc
   assert_eq!(j["images"].as_array().unwrap().len(),1);assert!(!j["extras"]["forestCanopy"].is_null());assert!(!j["meshes"][0]["primitives"][0]["attributes"]["TEXCOORD_0"].is_null());
   let a=image::load_from_memory(&canopy_texture(bounds).unwrap()).unwrap().to_rgb8();let b=image::load_from_memory(&canopy_texture([1024.,0.,2048.,1024.]).unwrap()).unwrap().to_rgb8();
   for y in 0..258{assert_eq!(a.get_pixel(256,y),b.get_pixel(0,y));assert_eq!(a.get_pixel(257,y),b.get_pixel(1,y));}
+ }
+ #[test]fn solid_crowns_and_opaque_roofs_export_separate_semantic_primitives(){
+  use super::super::{oblique_raster::FoliageFace,building_material::{BuildingMaterial,MaterialSurface,NightEmission}};
+  let mut m=Mesh::default();let v=[[0.,0.,4.],[1.,0.,4.],[0.,1.,4.]];
+  m.triangle(v,[70,80,40],1,true).unwrap();m.set_foliage_face(0,FoliageFace::SolidEvergreen);
+  m.triangle(v,[70,80,40],1,true).unwrap();
+  m.roof_triangle(v,[120,80,60],1).unwrap();
+  m.roof_triangle(v,[100,120,140],1).unwrap();
+  m.set_material_surface(3,Some(MaterialSurface{kind:BuildingMaterial::Glass,uv:[[0.;2];3],repeat_m:4.,strength:1.,night_emission:NightEmission::Off}));
+  let out=export(&m,[-2.,-2.,2.,2.],"model.glb").unwrap();assert_eq!(out.triangles,4);
+  let n=u32::from_le_bytes(out.glb[12..16].try_into().unwrap())as usize;let j:Value=serde_json::from_slice(&out.glb[20..20+n]).unwrap();
+  let labels=j["materials"].as_array().unwrap().iter().filter_map(|m|m["extras"]["rustmapSeasonSurface"].as_str()).collect::<std::collections::BTreeSet<_>>();
+  assert_eq!(labels,std::collections::BTreeSet::from(["evergreen","roof"]));
+  assert_eq!(j["meshes"][0]["primitives"].as_array().unwrap().len(),4);
+  assert_eq!(m.triangles().iter().map(|t|t.vertices).collect::<Vec<_>>(),vec![v;4]);
  }
  #[test]fn leaf_cards_export_mask_texture_and_clipped_uv(){
   use super::super::oblique_raster::Triangle;

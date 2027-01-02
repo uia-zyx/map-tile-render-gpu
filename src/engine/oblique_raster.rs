@@ -30,7 +30,7 @@ const TRIANGLE_STORAGE_BYTES: usize = std::mem::size_of::<Triangle>()
     + 2 * std::mem::size_of::<bool>()
     + std::mem::size_of::<super::scene_assets::GroundProfile>()
     + std::mem::size_of::<Option<super::building_material::MaterialSurface>>()
-    + std::mem::size_of::<Option<[[f32;2];3]>>();
+    + std::mem::size_of::<FoliageFace>();
 const MAX_SAMPLE_WORK: u64 = 40_000_000;
 const SUN: [f64; 3] = [-0.48, -0.37, 0.794]; // east/north/up, directional, fixed world coordinates
 pub const MAX_HEIGHT_M: f64 = 300.;
@@ -94,8 +94,19 @@ pub struct Triangle {
     /// Shadow geometry is ground-plane, evaluated only against visible ground.
     pub shadow:bool,
 }
+/// Reuses the existing alpha-card metadata allocation; solid vegetation
+/// gets semantics without pretending to have texture UVs or extra geometry.
+#[derive(Clone,Copy,Debug,Default,PartialEq)]
+pub(super) enum FoliageFace {
+    #[default] None,
+    Card([[f32;2];3]),
+    SolidBroadleaf,
+    SolidEvergreen,
+    SolidMixed,
+    SolidGrass,
+}
 #[derive(Default)]
-pub struct Mesh { triangles:Vec<Triangle>, draped:Vec<bool>, roofs:Vec<bool>, material_surfaces:Vec<Option<super::building_material::MaterialSurface>>, foliage:Vec<Option<[[f32;2];3]>>, canopy:Vec<super::scene_assets::GroundProfile>, dem_surface:bool, imagery:Option<super::oblique_imagery::ImageryGrid>, imagery_roofs:bool, roof_relief_requested:bool, roof_relief_known:std::collections::BTreeMap<usize,f64>, raster_capacity_bytes:Option<usize> }
+pub struct Mesh { triangles:Vec<Triangle>, draped:Vec<bool>, roofs:Vec<bool>, material_surfaces:Vec<Option<super::building_material::MaterialSurface>>, foliage:Vec<FoliageFace>, canopy:Vec<super::scene_assets::GroundProfile>, dem_surface:bool, imagery:Option<super::oblique_imagery::ImageryGrid>, imagery_roofs:bool, roof_relief_requested:bool, roof_relief_known:std::collections::BTreeMap<usize,f64>, raster_capacity_bytes:Option<usize> }
 impl Mesh {
     /// Explicit admitted CPU raster storage (flat or measured terrain).
     /// Caller must own exclusive cold-admission and account for resident
@@ -130,7 +141,7 @@ impl Mesh {
             + (self.draped.capacity()+self.roofs.capacity())*std::mem::size_of::<bool>()
             + self.canopy.capacity()*std::mem::size_of::<super::scene_assets::GroundProfile>()
             + self.material_surfaces.capacity()*std::mem::size_of::<Option<super::building_material::MaterialSurface>>()
-            + self.foliage.capacity()*std::mem::size_of::<Option<[[f32;2];3]>>()
+            + self.foliage.capacity()*std::mem::size_of::<FoliageFace>()
     }
     fn reserve_full_source_triangle(&mut self)->Result<(),Error>{
         let Some(bytes)=self.raster_capacity_bytes else{return Ok(())};
@@ -153,7 +164,15 @@ impl Mesh {
     pub fn set_imagery(&mut self,imagery:super::oblique_imagery::ImageryGrid){self.imagery=Some(imagery)}
     pub fn imagery(&self)->Option<&super::oblique_imagery::ImageryGrid>{self.imagery.as_ref()}
     /// Explicit alpha-tested leaf cards; never inferred from vegetation color.
-    pub fn foliage_uv(&self,index:usize)->Option<[[f32;2];3]>{self.foliage.get(index).copied().flatten()}
+    pub fn foliage_uv(&self,index:usize)->Option<[[f32;2];3]>{match self.foliage_face(index){FoliageFace::Card(uv)=>Some(uv),_=>None}}
+    pub(super) fn foliage_face(&self,index:usize)->FoliageFace{self.foliage.get(index).copied().unwrap_or_default()}
+    pub(super) fn set_foliage_face(&mut self,index:usize,face:FoliageFace){
+        if self.triangles.get(index).is_some_and(|t|!t.shadow){if let Some(tag)=self.foliage.get_mut(index){*tag=face;}}
+    }
+    pub(super) fn mark_solid_vegetation_from(&mut self,start:usize,face:FoliageFace){
+        debug_assert!(matches!(face,FoliageFace::SolidBroadleaf|FoliageFace::SolidEvergreen|FoliageFace::SolidMixed|FoliageFace::SolidGrass));
+        for i in start..self.triangles.len(){if self.foliage_face(i)==FoliageFace::None{self.set_foliage_face(i,face);}}
+    }
     /// Original mapped polygon reflectance, not a trunk, road or discrete object.
     /// The repr(u8) profile retains the existing one-byte-per-triangle sidecar.
     pub fn ground_profile(&self,index:usize)->super::scene_assets::GroundProfile{self.canopy.get(index).copied().unwrap_or_default()}
@@ -162,7 +181,7 @@ impl Mesh {
     pub(super) fn set_canopy_surface(&mut self,index:usize,v:bool){self.set_ground_profile(index,if v{super::scene_assets::GroundProfile::Forest}else{super::scene_assets::GroundProfile::None});}
     pub fn add_foliage(&mut self,t:Triangle,uv:[[f32;2];3])->Result<(),Error>{
         if t.shadow||uv.iter().flatten().any(|v|!v.is_finite()||!(0.0..=1.0).contains(v)){return Err(Error("invalid foliage card UV"))}
-        self.add(t)?;if let Some(tag)=self.foliage.last_mut(){*tag=Some(uv);}Ok(())
+        self.add(t)?;if let Some(tag)=self.foliage.last_mut(){*tag=FoliageFace::Card(uv);}Ok(())
     }
     /// Optional orthorectified source projection on explicitly tagged actual
     /// building roofs. Defaults to ground-only; not a facade texture.
@@ -210,7 +229,16 @@ impl Mesh {
                 GroundProfile::Scrub=>SeasonSurface::Scrub,
                 GroundProfile::Cropland=>SeasonSurface::Cropland,
                 GroundProfile::Sand|GroundProfile::Mineral=>SeasonSurface::BareGround,
-                GroundProfile::None if self.foliage_uv(i).is_some()=>SeasonSurface::Foliage,
+                GroundProfile::None if self.foliage_face(i)!=FoliageFace::None=>match self.foliage_face(i){
+                    FoliageFace::SolidEvergreen=>{
+                        let n=normal(t.vertices);let l=n[0].hypot(n[1]).hypot(n[2]);
+                        if l<=1e-14{continue}
+                        up=(n[2]/l).clamp(0.,1.);SeasonSurface::Evergreen
+                    },
+                    FoliageFace::SolidGrass=>SeasonSurface::Grass,
+                    FoliageFace::SolidMixed=>SeasonSurface::Canopy,
+                    _=>SeasonSurface::Foliage,
+                },
                 GroundProfile::None if self.is_roof(i)=>{
                     let n=normal(t.vertices);let l=n[0].hypot(n[1]).hypot(n[2]);
                     if l<=1e-14{continue}
@@ -244,15 +272,15 @@ impl Mesh {
     pub(super) fn truncate(&mut self,start:usize){self.triangles.truncate(start);self.draped.truncate(start);self.roofs.truncate(start);self.material_surfaces.truncate(start);self.foliage.truncate(start);self.canopy.truncate(start);self.roof_relief_known.retain(|i,_|*i<start)}
     pub(super) fn take_tail(&mut self,start:usize)->Vec<Triangle>{self.draped.truncate(start);self.roofs.truncate(start);self.material_surfaces.truncate(start);self.foliage.truncate(start);self.canopy.truncate(start);self.roof_relief_known.retain(|i,_|*i<start);self.triangles.split_off(start)}
     pub(super) fn translate_nonshadow_from(&mut self,start:usize,dz:f64)->Result<(),Error>{
-        let tags:Vec<_>=(start..self.triangles.len()).map(|i|(self.is_roof(i),self.material_surface(i).copied(),self.foliage_uv(i),self.ground_profile(i),self.roof_relief_depth(i))).collect();
-        let tail=self.take_tail(start);for (mut t,(roof,surface,leaf,canopy,relief)) in tail.into_iter().zip(tags).filter(|(t,_)|!t.shadow){for p in &mut t.vertices{p[2]+=dz}if let Some(uv)=leaf{self.add_foliage(t,uv)?}else if roof{self.add_roof(t)?}else{self.add(t)?}self.set_material_surface(self.triangles.len()-1,surface);self.set_ground_profile(self.triangles.len()-1,canopy);if let Some(depth)=relief{self.roof_relief_known.insert(self.triangles.len()-1,depth);}}Ok(())
+        let tags:Vec<_>=(start..self.triangles.len()).map(|i|(self.is_roof(i),self.material_surface(i).copied(),self.foliage_face(i),self.ground_profile(i),self.roof_relief_depth(i))).collect();
+        let tail=self.take_tail(start);for (mut t,(roof,surface,leaf,canopy,relief)) in tail.into_iter().zip(tags).filter(|(t,_)|!t.shadow){for p in &mut t.vertices{p[2]+=dz}if let FoliageFace::Card(uv)=leaf{self.add_foliage(t,uv)?}else if roof{self.add_roof(t)?}else{self.add(t)?}self.set_foliage_face(self.triangles.len()-1,leaf);self.set_material_surface(self.triangles.len()-1,surface);self.set_ground_profile(self.triangles.len()-1,canopy);if let Some(depth)=relief{self.roof_relief_known.insert(self.triangles.len()-1,depth);}}Ok(())
     }
     pub fn add(&mut self, t:Triangle)->Result<(),Error>{
         if self.triangles.len()>=self.triangle_limit(){
             return Err(Error(if self.raster_capacity_bytes.is_some(){"3D triangle byte budget exceeded; physical CPU mesh capacity exhausted"}else{"3D triangle budget exceeded; zoom in"}));
         }
         if t.vertices.iter().flatten().any(|v|!v.is_finite()||v.abs()>WORLD*2.) {return Err(Error("invalid mesh coordinates"));}
-        self.reserve_full_source_triangle()?;self.triangles.push(t);self.draped.push(false);self.roofs.push(false);self.material_surfaces.push(None);self.foliage.push(None);self.canopy.push(super::scene_assets::GroundProfile::None);Ok(())
+        self.reserve_full_source_triangle()?;self.triangles.push(t);self.draped.push(false);self.roofs.push(false);self.material_surfaces.push(None);self.foliage.push(FoliageFace::None);self.canopy.push(super::scene_assets::GroundProfile::None);Ok(())
     }
     pub fn triangle(&mut self, v:[Point3;3], color:[u8;3], order:u32,lit:bool)->Result<(),Error>{self.add(Triangle{vertices:v,color,order,lit,shadow:false})}
     pub fn quad(&mut self, a:Point3,b:Point3,c:Point3,d:Point3,color:[u8;3],order:u32,lit:bool)->Result<(),Error>{

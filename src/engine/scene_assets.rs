@@ -325,6 +325,7 @@ fn natural_foliage_scaled(id:&str,p:[f64;2],elevation:f64,h:f64,hash:u64,detail:
   c.map(|v|(f64::from(v)*factor).round().clamp(0.,255.)as u8)
  };
  let phase=rand(0x8be4)*std::f64::consts::TAU;
+ let foliage_start=mesh.triangles().len();
  if matches!(id,"grass"|"grass_leaves"){
   let n=if detail>=1{9}else{5};
   let grass_base=if rand(0x8879)<0.48{[65,94,37]}else{[97,119,57]};
@@ -333,7 +334,7 @@ fn natural_foliage_scaled(id:&str,p:[f64;2],elevation:f64,h:f64,hash:u64,detail:
    let base=[p[0]+rad*cs,p[1]+rad*sn,elevation];
    let tip=[base[0]+h*0.45*cs,base[1]+h*0.45*sn,elevation+h*(0.48+0.52*rand(0x3870+k))];
    mesh.triangle([[base[0]-ww*sn,base[1]+ww*cs,base[2]],[base[0]+ww*sn,base[1]-ww*cs,base[2]],tip],tone(grass_base,0.84+0.28*rand(0x80e0+k)),order,true)?;
-  }return Ok(())
+  }mesh.mark_solid_vegetation_from(foliage_start,r::FoliageFace::SolidGrass);return Ok(())
  }
  let (base,radius,levels)=match id{
   "pine"=>([42,76,45],0.27_f64,[(0.25,0.70),(0.43,1.0),(0.73,0.48)]),
@@ -369,6 +370,9 @@ fn natural_foliage_scaled(id:&str,p:[f64;2],elevation:f64,h:f64,hash:u64,detail:
   mesh.quad(pair[0][i],pair[0][j],pair[1][j],pair[1][i],facet_tone(layer+1,i),order,true)?;
  }}
  let upper=rings.last().unwrap();for i in 0..n{let j=(i+1)%n;mesh.triangle([upper[i],upper[j],top],facet_tone(rings.len(),i),order,true)?;}
+ // Only crown geometry above, before emitting the woody trunk. The
+ // procedural pine model is evergreen; broadleaf/bush are illustrative.
+ mesh.mark_solid_vegetation_from(foliage_start,if id=="pine"{r::FoliageFace::SolidEvergreen}else{r::FoliageFace::SolidBroadleaf});
  if tree{
   // Closed crown plus small tapered trunk to the exact sampled ground.
   let trunk=h*(0.027+0.013*rand(0x812d));let sides=if detail>=2{5}else{4};let z=elevation+h*0.36;
@@ -515,6 +519,39 @@ fn emit(opts:&AssetPlacement,p:[f64;2],z:u8,order:u32,hash:u64,tint:Option<[u8;3
 #[cfg(test)]
 mod tests{
  use super::*;
+ #[test]fn solid_foliage_seasons_preserve_summer_geometry_stems_and_alpha_contract(){
+  assert_eq!(std::mem::size_of::<r::FoliageFace>(),std::mem::size_of::<Option<[[f32;2];3]>>());
+  let z=20;let rect=r::TileRect::new(z,1<<(z-1),(1<<(z-1))-1,1).unwrap();let camera=r::Camera::new(0,0).unwrap();
+  for id in ["oak","pine","bush","grass"]{
+   let make=||{let mut mesh=Mesh::default();natural_foliage(id,[12.,12.],0.,8.,42,0,9,None,&mut mesh).unwrap();mesh};
+   let reference=make();let mut winter=make();let mut autumn=make();
+   let kind=match id{"pine"=>r::FoliageFace::SolidEvergreen,"grass"=>r::FoliageFace::SolidGrass,_=>r::FoliageFace::SolidBroadleaf};
+   let crown_count=(0..reference.triangles().len()).filter(|&i|reference.foliage_face(i)==kind).count();
+   assert_eq!(crown_count,if id=="grass"{5}else{14});assert!((0..crown_count).all(|i|reference.foliage_face(i)==kind));
+   assert_eq!(reference.triangles().len(),crown_count+if matches!(id,"oak"|"pine"){8}else{0});
+   assert!((crown_count..reference.triangles().len()).all(|i|reference.foliage_face(i)==r::FoliageFace::None));
+   assert!((0..reference.triangles().len()).all(|i|reference.foliage_uv(i).is_none()));
+   let before=r::render(&reference,rect,camera,[0;3]).unwrap().rgba;
+   assert_eq!(winter.apply_mapped_season(0,|_|false),0);
+   assert_eq!(r::render(&winter,rect,camera,[0;3]).unwrap().rgba,before);
+   let winter_count=winter.apply_mapped_season(3,|_|false);
+   assert!(winter_count>0&&winter_count<=crown_count);
+   if id=="pine"{assert!(winter_count<crown_count);assert_eq!(autumn.apply_mapped_season(2,|_|false),0);}
+   else{assert_eq!(autumn.apply_mapped_season(2,|_|false),crown_count);}
+   for (i,t) in reference.triangles().iter().enumerate(){
+    for m in [&winter,&autumn]{
+     let changed=&m.triangles()[i];
+     assert_eq!((t.vertices,t.order,t.lit,t.shadow),(changed.vertices,changed.order,changed.lit,changed.shadow));
+     assert_eq!(m.foliage_face(i),reference.foliage_face(i));assert!(m.foliage_uv(i).is_none());
+     if i>=crown_count{assert_eq!(changed.color,t.color,"woody stem must remain unchanged");}
+    }
+   }
+   assert_ne!(r::render(&winter,rect,camera,[0;3]).unwrap().rgba,before);
+   let mut rigid=make();rigid.translate_nonshadow_from(0,42.).unwrap();
+   assert_eq!((0..rigid.triangles().len()).map(|i|rigid.foliage_face(i)).collect::<Vec<_>>(),(0..reference.triangles().len()).map(|i|reference.foliage_face(i)).collect::<Vec<_>>());
+  }
+ }
+
  #[test]fn registry_is_bounded_and_variants_valid(){
   for m in models(){assert!(m.vertices.len()>3&&m.vertices.len()<10_000&&m.faces.len()>3&&m.faces.len()<10_000);assert!(m.faces.iter().all(|f| f[..3].iter().all(|v|(*v as usize)<m.vertices.len())&&(f[3] as usize)<m.colors.len()));assert_eq!(m.vertices.iter().map(|p|p[2]).min(),Some(0));assert_eq!(m.vertices.iter().map(|p|p[2]).max(),Some(4096));}
   for a in [Asset::ForestMix,Asset::Oak,Asset::Pine,Asset::Broadleaf,Asset::Bush,Asset::Grass,Asset::MeadowMix,Asset::HouseA,Asset::HouseB,Asset::Sedan,Asset::Van,Asset::Streetlight]{for seed in 0..3{assert!(!model(a.model(seed)).faces.is_empty());}}
@@ -695,6 +732,29 @@ mod tests{
  use super::*;
  use crate::engine::{geometry::{Scene,Style},oblique_scene::{Role,SceneStyle,SceneStats}};
  fn rect(b:[f64;4])->Vec<[f64;2]>{let [a,b,c,d]=b;vec![[a,b],[c,b],[c,d],[a,b],[c,d],[a,d]]}
+ #[test]fn mapped_point_and_transactional_woodland_keep_solid_vegetation_tags(){
+  let z=15;let tile=crate::tile::Tile::new(z,1<<(z-1),(1<<(z-1))-1).unwrap();let [a,b,_,_]=tile.bounds();
+  let point=crate::tile::unproject([a+100.,b+100.]);
+  let raw=serde_json::json!({"type":"FeatureCollection","features":[{"type":"Feature","properties":{"natural":"tree","leaf_cycle":"evergreen"},"geometry":{"type":"Point","coordinates":point}}]});
+  let scene=Scene::new(serde_json::from_value(raw).unwrap()).unwrap();
+  let style=Style{scene3d:Some(SceneStyle{role:Role::Tree,source_detail:true,..Default::default()}),..Default::default()};
+  let mut mesh=Mesh::default();let mut stats=SceneStats::default();
+  scene.append_oblique_mesh(tile,32.,&style,false,10.,1,&mut mesh,&mut stats).unwrap();
+  assert_eq!(stats.trees,1);
+  assert_eq!((0..mesh.triangles().len()).filter(|&i|mesh.foliage_face(i)==r::FoliageFace::SolidEvergreen).count(),16);
+  assert!((0..mesh.triangles().len()).any(|i|mesh.foliage_face(i)==r::FoliageFace::None));
+  assert_eq!(mesh.apply_mapped_season(2,|_|false),0);
+  let points=[[a+10.,b+10.],[a+310.,b+10.],[a+310.,b+310.],[a+10.,b+310.],[a+10.,b+10.]].map(crate::tile::unproject);
+  let raw=serde_json::json!({"type":"FeatureCollection","features":[{"type":"Feature","properties":{"natural":"wood"},"geometry":{"type":"Polygon","coordinates":[points]}}]});
+  let scene=Scene::new(serde_json::from_value(raw).unwrap()).unwrap();
+  let style=Style{fill:[0.3,0.5,0.2,1.],scene3d:Some(SceneStyle{role:Role::Ground,source_detail:true,assets:Some(AssetPlacement{asset:Asset::ForestMix,placement:Placement::Scatter,spacing_m:7.,height_m:8.,min_zoom:15,detail_zoom:18,..Default::default()}),..Default::default()}),..Default::default()};
+  let mut mesh=Mesh::default();let mut stats=SceneStats::default();
+  scene.append_oblique_mesh(tile,32.,&style,false,10.,1,&mut mesh,&mut stats).unwrap();
+  assert!(stats.asset_instances>0);assert_eq!(stats.forest_model_limited_layers,0);
+  assert!((0..mesh.triangles().len()).any(|i|matches!(mesh.foliage_face(i),r::FoliageFace::SolidEvergreen|r::FoliageFace::SolidBroadleaf)));
+  assert!((0..mesh.triangles().len()).all(|i|mesh.foliage_uv(i).is_none()));
+ }
+
  #[test]fn exact_source_polygon_canopy_holes_coverage_and_real_png(){
   for z in [5,10,11,13,17,20]{
    let m=r::metres_per_pixel(z);let size=m*256.;let hole=size*0.25;

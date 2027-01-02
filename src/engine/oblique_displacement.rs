@@ -89,7 +89,7 @@ fn copy_face(source:&Mesh,i:usize,out:&mut Mesh)->Result<(),Error>{
  else if source.is_roof(i){out.add_roof(t)?}
  else if source.is_draped(i){out.add_draped(t)?}
  else{out.add(t)?}
- out.set_material_surface(out.triangles().len()-1,source.material_surface(i).copied());out.set_ground_profile(out.triangles().len()-1,source.ground_profile(i));Ok(())
+ out.set_foliage_face(out.triangles().len()-1,source.foliage_face(i));out.set_material_surface(out.triangles().len()-1,source.material_surface(i).copied());out.set_ground_profile(out.triangles().len()-1,source.ground_profile(i));Ok(())
 }
 fn plan(mesh:&Mesh,z:u8,cm:u8)->Result<(Vec<Option<Face>>,ReliefReport),Error>{
  if z>22||cm>MAX_RELIEF_CM{return Err(Error("geometry_relief_cm must be 0..30 cm; zoom 19..22"))}
@@ -149,6 +149,14 @@ pub fn apply(mesh:&mut Mesh,z:u8,cm:u8)->Result<ReliefReport,Error>{
   assert_eq!(m.triangles()[i].vertices,t.vertices);assert!(m.is_draped(i));assert!(m.is_canopy_surface(i));
   assert_eq!(m.triangles()[i+1].vertices,leaf.vertices);assert_eq!(m.foliage_uv(i+1),Some(uv));
   assert_eq!(m.triangles()[i+2].vertices,unknown);
+ }
+ #[test]fn displacement_copy_preserves_solid_crown_without_alpha_uv(){
+  let mut source=Mesh::default();source.triangle([[0.,0.,1.],[4.,0.,1.],[4.,4.,1.]],[80,100,60],1,true).unwrap();
+  let tag=super::super::oblique_raster::FoliageFace::SolidEvergreen;
+  source.mark_solid_vegetation_from(0,tag);
+  let mut output=Mesh::default();copy_face(&source,0,&mut output).unwrap();
+  assert_eq!(output.foliage_face(0),tag);assert_eq!(output.foliage_uv(0),None);
+  assert_eq!(output.triangles()[0].vertices,source.triangles()[0].vertices);
  }
  #[test]fn budget_and_bad_sample_leave_mesh_unchanged(){
   let mut m=Mesh::default();m.enable_roof_relief();
