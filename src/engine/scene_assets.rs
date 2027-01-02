@@ -263,7 +263,7 @@ impl PlacementBudget{
    if z<opts.min_zoom{return Ok(false)}
    let elevation=match ground{Some(sample)=>match sample(p).filter(|e|e.is_finite()){Some(e)=>e,None=>return Ok(false)},None=>0.};
    let hash=cell_hash((p[0]*100.).round() as i64,(p[1]*100.).round() as i64,opts.seed);
-   self.instances+=1;anyhow::ensure!(self.instances<=MAX_INSTANCES,"3D model instance budget; zoom in");
+   self.instances+=1;anyhow::ensure!(self.instances as u64<=mesh.scaled_raster_work_limit(MAX_INSTANCES as u64),"3D model instance work exceeds admitted mesh capacity");
    emit(opts,p,z,order,hash,tint,mesh,false,elevation,ground.is_some(),heading)?;Ok(true)
  }
  pub fn scatter(&mut self,opts:&AssetPlacement,rings:&[Vec<[f64;2]>],bbox:[f64;4],source_bounds:[f64;4],z:u8,order:u32,tint:Option<[u8;3]>,mesh:&mut Mesh)->anyhow::Result<usize>{
@@ -286,7 +286,7 @@ impl PlacementBudget{
   let max_density=step/r::mercator_height(opts.height_m,nearest_equator);
   let max_slots=usize::from(cluster_slots(opts.asset,z,max_density));
   let candidate_slots=n.saturating_mul(max_slots);self.candidates=self.candidates.saturating_add(candidate_slots);
-  anyhow::ensure!(self.candidates<=MAX_CANDIDATES&&candidate_slots.saturating_mul(rings.iter().map(Vec::len).sum::<usize>())<=MAX_RING_WORK,"3D vegetation placement budget; zoom in");
+  anyhow::ensure!(self.candidates as u64<=mesh.scaled_raster_work_limit(MAX_CANDIDATES as u64)&&candidate_slots.saturating_mul(rings.iter().map(Vec::len).sum::<usize>()) as u64<=mesh.scaled_raster_work_limit(MAX_RING_WORK as u64),"3D vegetation placement budget; zoom in");
   let mut count=0;
   for y in y0..=y1{for x in x0..=x1{
    let hash=cell_hash(x,y,opts.seed);
@@ -306,7 +306,7 @@ impl PlacementBudget{
     let elevation=match ground{Some(sample)=>match sample(p).filter(|e|e.is_finite()){Some(e)=>e,None=>continue},None=>0.};
     if visible.is_some_and(|f|!f(p,elevation)){continue}
     self.seen.insert((x,y,slot));
-    self.instances+=1;anyhow::ensure!(self.instances<=MAX_INSTANCES,"3D vegetation instance budget; zoom in");
+    self.instances+=1;anyhow::ensure!(self.instances as u64<=mesh.scaled_raster_work_limit(MAX_INSTANCES as u64),"3D vegetation instance work exceeds admitted mesh capacity");
     let variant=if slot==0{hash}else{mix(hash^(u64::from(slot).wrapping_mul(0x9e3779b97f4a7c15)))};
     emit(opts,p,z,order,variant,tint,mesh,true,elevation,ground.is_some(),None)?;count+=1;
    }

@@ -1243,6 +1243,9 @@ async fn scoped_composite(
 async fn scoped_oblique(State(s):State<Service>,AxPath((k,z,x,y)):AxPath<(String,u8,u32,String)>,axum::extract::ConnectInfo(peer):axum::extract::ConnectInfo<std::net::SocketAddr>,headers:axum::http::HeaderMap,Query(q):Query<super::oblique::Params>)->ApiResult<Response>{
     Ok(no_store(super::oblique::tile(State(s.get(&k).await?),AxPath((z,x,y)),axum::extract::ConnectInfo(peer),headers,Query(q)).await?))
 }
+async fn scoped_viewport3d(State(s):State<Service>,AxPath((k,z)):AxPath<(String,u8)>,peer:axum::extract::ConnectInfo<std::net::SocketAddr>,headers:axum::http::HeaderMap,Query(q):Query<super::oblique::Params>)->ApiResult<Response>{
+    Ok(no_store(super::oblique::viewport(State(s.get(&k).await?),AxPath(z),peer,headers,Query(q)).await?))
+}
 async fn scoped_live3d(State(s):State<Service>,AxPath((k,z,x,y,file)):AxPath<(String,u8,u32,u32,String)>,Query(q):Query<super::oblique::Params>)->ApiResult<Response>{
     Ok(no_store(super::oblique::live(State(s.get(&k).await?),AxPath((z,x,y,file)),Query(q)).await?))
 }
@@ -1874,6 +1877,7 @@ pub(super) fn router_with_default(store:ProjectStore,base:Shared,default_project
         .route("/api/projects/{slug}/mvt-composite/{z}/{x}/{y}", get(scoped_aggregate_mvt))
         .route("/api/projects/{slug}/tiles3d/capabilities",get(super::oblique::capabilities))
         .route("/api/projects/{slug}/tiles3d/{z}/{x}/{y}",get(scoped_oblique))
+        .route("/api/projects/{slug}/viewport3d/{z}",get(scoped_viewport3d))
         .route("/api/projects/{slug}/scene3d/{z}/{x}/{y}/{file}",get(scoped_live3d))
         .route("/api/projects/{slug}/blender/capabilities",get(scoped_blender_caps))
         .route("/api/projects/{slug}/blender/jobs",post(scoped_blender_start).layer(DefaultBodyLimit::max(32*1024)))

@@ -734,7 +734,8 @@ pub(super) async fn oblique_dem_grid(dem:&ObliqueDem,profile:ObliqueDemProfile,t
     let _permit=terrain_permit()?;
     let grid=tokio::time::timeout(TIME_LIMIT,async{
         let m=r::metres_per_pixel(tile.z);let mut step=m*8.;
-        while (512.+2.*pad_px)*m/step+3.>128.{step*=2.;}
+        // Preserve existing native tile lattice; choose the measured grid step from the entire one-shot viewport footprint.
+        while (f64::from(tile.size().max(512))+2.*pad_px)*m/step+3.>128.{step*=2.;}
         let [a,b,c,d]=tile.padded_bounds(pad_px);
         let snap=|v:f64,up:bool|{let v=(v+r::WORLD)/step;if up{v.ceil()}else{v.floor()}};
         let x0=snap(a,false);let y0=snap(b,false);let x1=snap(c,true);let y1=snap(d,true);

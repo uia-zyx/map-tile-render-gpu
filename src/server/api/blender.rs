@@ -179,6 +179,14 @@ async fn run_blender(job:&Job,cfg:&Config,xyz:Option<&XyzSettings>)->Result<Valu
  // readers indefinitely if a driver itself keeps a descriptor open.
  async fn joined(mut task:tokio::task::JoinHandle<Vec<u8>>)->Vec<u8>{match tokio::time::timeout(Duration::from_secs(2),&mut task).await{Ok(Ok(v))=>v,_=>{task.abort();Vec::new()}}}
  let out=joined(stdout).await;let err=joined(stderr).await;
+ // Device status is written by the fixed script before GPU render, so a
+ // cancelled or failed render still reports actual device configuration.
+ let device_path=dir.join("preview.png.device.json");
+ if let Ok(stat)=tokio::fs::metadata(&device_path).await{if stat.len()<=MAX_META{if let Ok(bytes)=tokio::fs::read(&device_path).await{if let Ok(v)=serde_json::from_slice::<Value>(&bytes){
+  let selected=v["selection"].as_str().unwrap_or("unknown");let count=v["devices"].as_array().map_or(0,Vec::len);
+  let names=v["devices"].as_array().into_iter().flatten().filter_map(Value::as_str).filter(|n|!n.is_empty()&&n.len()<=96&&n.bytes().all(|b|b.is_ascii_alphanumeric()||b" ._()-+[]".contains(&b))).take(16).collect::<Vec<_>>();
+  tracing::info!(target:observability::TARGET,request_id,stage="blender_device_configured",engine=req.engine.name(),requested_device=req.device.name(),selected_device=%selected,matching_devices=count,device_names=?names,"Blender device selected before rendering");
+ }}}}
  // Never print the raw Blender/Python/driver output: it may contain local
  // paths and model/source names. Log the verified signature, exit status,
  // signal, bounds, and the request/tile instead.
@@ -216,7 +224,7 @@ pub(super) fn xyz_settings(headers:&HeaderMap,peer:SocketAddr,engine:&str,device
  if matches!(engine,Engine::Eevee)&&denoise{return Err(bad("Cycles denoising not supported by Eevee"))}
  let default_samples=match quality{"auto"=>16,"performance"=>4,"high"=>64,_=>return Err(bad("invalid 3D quality"))};
  let samples=samples.unwrap_or(default_samples);
- if !(1..=4096).contains(&samples)||usize::from(cfg.max_size)<rect.size(){return Err(bad("invalid Blender XYZ samples or 256px capacity"))}
+ if !(1..=4096).contains(&samples)||usize::from(cfg.max_size)<rect.size(){return Err(bad("invalid Blender XYZ samples or render capacity; reduce viewport size or raise configured Blender maximum"))}
  Ok(XyzSettings{cfg,engine,device,samples,denoise,camera,light,span:0.,rect,sensor,weather,cloud,lighting,empty:false})
 }
 pub(super) async fn xyz_slot(s:&XyzSettings)->ApiResult<tokio::sync::MutexGuard<'static,()>>{
@@ -236,17 +244,17 @@ pub(super) async fn xyz_render(app:&Shared,t:map_tile_render_gpu::tile::Tile,ids
  if bytes.len()!=expected{return Err(ApiError(StatusCode::INTERNAL_SERVER_ERROR,"projected GLB length mismatch".into()))}
  if bytes.len()<20||&bytes[..4]!=b"glTF"||u32::from_le_bytes(bytes[8..12].try_into().unwrap())as usize!=bytes.len(){return Err(ApiError(StatusCode::INTERNAL_SERVER_ERROR,"invalid projected native GLB".into()))}
  let b=t.bounds();
- let s=XyzSettings{cfg:s.cfg.clone(),engine:s.engine,device:s.device,samples:s.samples,denoise:s.denoise,camera:s.camera,light:s.light,span:(b[2]-b[0])*s.rect.size() as f64/256.,rect:s.rect,sensor:s.sensor,weather:s.weather,cloud:s.cloud,lighting:s.lighting,empty};
+ let s=XyzSettings{cfg:s.cfg.clone(),engine:s.engine,device:s.device,samples:s.samples,denoise:s.denoise,camera:s.camera,light:s.light,span:(b[2]-b[0])*s.rect.size() as f64/f64::from(t.size()),rect:s.rect,sensor:s.sensor,weather:s.weather,cloud:s.cloud,lighting:s.lighting,empty};
  // Cache exact generated source bytes plus renderer script, selected settings
  // and installed executable identity. This is process-local L1 only; no
  // durable cross-machine GPU reuse without actual adapter/driver attestation.
- let mut h=Sha256::new();h.update(b"blender-xyz-affine-v1");h.update(&bytes);h.update(SCRIPT);h.update(s.cfg.executable.to_string_lossy().as_bytes());
+ let mut h=Sha256::new();h.update(b"blender-xyz-affine-v2");h.update(&bytes);h.update(SCRIPT);h.update(s.cfg.executable.to_string_lossy().as_bytes());
  let exec=std::fs::metadata(&s.cfg.executable).map_err(|_|disabled())?;h.update(exec.len().to_le_bytes());
  if let Ok(modified)=exec.modified().and_then(|v|v.duration_since(std::time::UNIX_EPOCH).map_err(std::io::Error::other)){h.update(modified.as_nanos().to_le_bytes());}
  h.update(s.engine.name());h.update(s.device.name());h.update(s.samples.to_le_bytes());h.update([s.denoise as u8]);h.update(s.span.to_le_bytes());h.update(format!("{:?}",s.light));h.update([s.camera.tilt]);h.update(s.camera.azimuth.to_le_bytes());h.update(s.sensor.bytes());h.update(s.weather.bytes());h.update([s.cloud as u8]);h.update(s.lighting.bytes());
  let key=super::tile_cache::Key::Oblique{version:18,tile:t,layers:ids,tilt:s.camera.tilt,azimuth:s.camera.azimuth,night:!s.light.is_daylight(),fallback:0,render_stamp:h.finalize().into(),source_stamp:None};
  let cacheable=true;
- let reply=|data:Vec<u8>,hit:bool|{let mut r=no_store(([(header::CONTENT_TYPE,"image/png")],data).into_response());let headers=r.headers_mut();headers.insert("x-map-3d-backend",format!("blender-{}",s.engine.name()).parse().unwrap());headers.insert("x-map-3d-cache",if hit{"hit"}else{"rendered"}.parse().unwrap());headers.insert("x-map-3d-projection","EPSG:3857-ground-registered-affine".parse().unwrap());headers.insert("x-map-3d-device",if matches!(s.engine,Engine::Eevee){"graphics-auto"}else{s.device.name()}.parse().unwrap());headers.insert("x-map-imagery",imagery.clone().unwrap_or_else(||"synthetic-scene-not-satellite".parse().unwrap()));headers.insert("x-map-3d-lighting","blender-sun-ambient-approximate;native-ao-inactive".parse().unwrap());headers.insert("x-map-3d-cloud-type",(match s.cloud{CloudType::Auto=>"auto",CloudType::Cumulus=>"cumulus",CloudType::Stratus=>"stratus",CloudType::Cirrus=>"cirrus",CloudType::Cumulonimbus=>"cumulonimbus"}).parse().unwrap());if let Some(v)=faces.clone(){headers.insert("x-map-3d-source-faces",v);}if matches!(s.sensor.mode,1|2|3){let g=s.sensor.sampling(t.z,s.rect.halo);for(key,value)in[("x-map-3d-gsd-requested-m",g.requested_ground_m),("x-map-3d-gsd-effective-ground-m",g.effective_ground_m),("x-map-3d-gsd-effective-projected-m",g.effective_projected_m),("x-map-3d-gsd-source-ground-m",g.source_ground_m)]{headers.insert(key,format!("{value:.4}").parse().unwrap());}headers.insert("x-map-3d-gsd-limit",g.limited.parse().unwrap());}if let Some(v)=surface.clone(){headers.insert("x-map-3d-terrain-surface",v);}if let Some(v)=grounding.clone(){headers.insert("x-map-3d-terrain-grounding",v);}r};
+ let reply=|data:Vec<u8>,hit:bool|{let mut r=no_store(([(header::CONTENT_TYPE,"image/png")],data).into_response());let headers=r.headers_mut();headers.insert("x-map-3d-backend",format!("blender-{}",s.engine.name()).parse().unwrap());headers.insert("x-map-3d-cache",if hit{"hit"}else{"rendered"}.parse().unwrap());headers.insert("x-map-3d-projection","EPSG:3857-ground-registered-affine".parse().unwrap());headers.insert("x-map-3d-device",if matches!(s.engine,Engine::Eevee){"graphics-auto"}else{s.device.name()}.parse().unwrap());headers.insert("x-map-imagery",imagery.clone().unwrap_or_else(||"synthetic-scene-not-satellite".parse().unwrap()));headers.insert("x-map-3d-lighting","blender-sun-ambient-approximate;native-ao-inactive;nadir-local-shadow-horizon".parse().unwrap());headers.insert("x-map-3d-cloud-type",(match s.cloud{CloudType::Auto=>"auto",CloudType::Cumulus=>"cumulus",CloudType::Stratus=>"stratus",CloudType::Cirrus=>"cirrus",CloudType::Cumulonimbus=>"cumulonimbus"}).parse().unwrap());if let Some(v)=faces.clone(){headers.insert("x-map-3d-source-faces",v);}if matches!(s.sensor.mode,1|2|3){let g=s.sensor.sampling(t.z,s.rect.halo);for(key,value)in[("x-map-3d-gsd-requested-m",g.requested_ground_m),("x-map-3d-gsd-effective-ground-m",g.effective_ground_m),("x-map-3d-gsd-effective-projected-m",g.effective_projected_m),("x-map-3d-gsd-source-ground-m",g.source_ground_m)]{headers.insert(key,format!("{value:.4}").parse().unwrap());}headers.insert("x-map-3d-gsd-limit",g.limited.parse().unwrap());}if let Some(v)=surface.clone(){headers.insert("x-map-3d-terrain-surface",v);}if let Some(v)=grounding.clone(){headers.insert("x-map-3d-terrain-grounding",v);}r};
  if cacheable{if let Some(hit)=app.cache.lock().unwrap().get_fresh(&key){return Ok(reply((*hit).clone(),true))}}
  let req=Request{id:"0".repeat(32),z:t.z,x:t.x,y:t.y,layers:Vec::new(),revision:None,engine:s.engine,device:s.device,denoise:s.denoise,view:View::Nadir,size:s.rect.size() as u16,samples:s.samples,fallback_height:10};
  let job=Job::new(app.project_slug.as_deref().unwrap_or("configured"),app.project_revision.clone(),req)?;
@@ -265,13 +273,69 @@ pub(super) async fn xyz_render(app:&Shared,t:map_tile_render_gpu::tile::Tile,ids
   for p in rgba.chunks_exact_mut(4){let a=u32::from(p[3]);for i in 0..3{p[i]=((u32::from(p[i])*a+u32::from([229u8,231,211][i])*(255-a)+127)/255)as u8;}p[3]=255;}
   oblique_weather::apply_with_cloud_type(rect,camera,light,weather,cloud,&mut rgba)?;
   let core=if sensor.mode!=0{oblique_sensor::apply(&rgba,rect,sensor)?}else if rect.halo!=0{
-   let n=rect.size();let halo=usize::from(rect.halo);let mut core=Vec::with_capacity(256*256*4);for y in 0..256{let start=((y+halo)*n+halo)*4;core.extend_from_slice(&rgba[start..start+1024]);}core
+   let n=rect.size();let side=256*usize::from(rect.span);let halo=usize::from(rect.halo);let mut core=Vec::with_capacity(side*side*4);for y in 0..side{let start=((y+halo)*n+halo)*4;core.extend_from_slice(&rgba[start..start+side*4]);}core
   }else{rgba};
-  use image::ImageEncoder;let mut png=Vec::new();image::codecs::png::PngEncoder::new(&mut png).write_image(&core,256,256,image::ExtendedColorType::Rgba8)?;Ok(png)
+  use image::ImageEncoder;let mut png=Vec::new();image::codecs::png::PngEncoder::new(&mut png).write_image(&core,256*u32::from(rect.span),256*u32::from(rect.span),image::ExtendedColorType::Rgba8)?;Ok(png)
  }).await.map_err(|_|disabled())?.map_err(super::fail)?;
 
  if cacheable&&!admission::client_cancelled(){app.cache.lock().unwrap().put(key,Arc::new(data.clone()));}
  Ok(reply(data,false))
+}
+
+/// Exact rectangular EPSG:3857 crop from one larger native-scale Blender render.
+/// No stitched XYZ tiles: the enclosing square is only the camera footprint.
+pub(super) struct ViewportWindow{pub tile:map_tile_render_gpu::tile::Tile,bbox:[f64;4],width:u32,height:u32}
+impl ViewportWindow{
+ pub(super) fn new(z:u8,raw:&str,width:u32,height:u32)->ApiResult<Self>{
+  use map_tile_render_gpu::tile::{ORIGIN,Tile};
+  if !(10..=22).contains(&z)||!(1..=4096).contains(&width)||!(1..=4096).contains(&height)||u64::from(width)*u64::from(height)>16_777_216{return Err(bad("viewport dimensions/zoom exceed supported capacity"))}
+  let values=raw.split(',').map(str::parse::<f64>).collect::<Result<Vec<_>,_>>().map_err(|_|bad("invalid EPSG:3857 viewport bbox"))?;
+  let bbox:[f64;4]=values.try_into().map_err(|_|bad("viewport bbox requires four coordinates"))?;
+  let [w,s,e,n]=bbox;
+  if !bbox.iter().all(|v|v.is_finite()&&v.abs()<=ORIGIN)||!(w<e&&s<n){return Err(bad("viewport bbox outside EPSG:3857 world"))}
+  let count=1u32<<z;let step=2.*ORIGIN/f64::from(count);
+  let minx=((w+ORIGIN)/step).floor()as u32;
+  let miny=((ORIGIN-n)/step).floor()as u32;
+  let maxx=(((e+ORIGIN)/step).ceil()as u32).min(count);
+  let maxy=(((ORIGIN-s)/step).ceil()as u32).min(count);
+  let span=maxx.saturating_sub(minx).max(maxy.saturating_sub(miny)).max(1);
+  if span>16{return Err(bad("viewport footprint exceeds 16 native cells; reduce viewport size"))}
+  let tile=Tile::viewport(z,minx.min(count-span),miny.min(count-span),span as u8).map_err(bad)?;
+  Ok(Self{tile,bbox,width,height})
+ }
+}
+fn viewport_pixels(src:&image::RgbaImage,window:&ViewportWindow)->anyhow::Result<image::RgbaImage>{
+ let [w,s,e,n]=window.bbox;
+ let left=window.tile.pixel([w,n]);let right=window.tile.pixel([e,s]);
+ let side=window.tile.size();
+ if src.dimensions()!=(side,side){anyhow::bail!("invalid enclosing viewport PNG dimensions")}
+ let mut dest=image::RgbaImage::new(window.width,window.height);
+ // Pixel center in the output maps to the identical EPSG:3857 center in
+ // the source square. Interpolate only if the viewport is subpixel shifted.
+ for y in 0..window.height{let sy=(left[1]+(f64::from(y)+0.5)*(right[1]-left[1])/f64::from(window.height)-0.5).clamp(0.,f64::from(side-1));let y0=sy.floor()as u32;let y1=(y0+1).min(side-1);let ty=sy.fract();
+  for x in 0..window.width{let sx=(left[0]+(f64::from(x)+0.5)*(right[0]-left[0])/f64::from(window.width)-0.5).clamp(0.,f64::from(side-1));let x0=sx.floor()as u32;let x1=(x0+1).min(side-1);let tx=sx.fract();
+   let a=src.get_pixel(x0,y0);let b=src.get_pixel(x1,y0);let c=src.get_pixel(x0,y1);let d=src.get_pixel(x1,y1);
+   dest.put_pixel(x,y,image::Rgba(std::array::from_fn(|i|((f64::from(a[i])*(1.-tx)+f64::from(b[i])*tx)*(1.-ty)+(f64::from(c[i])*(1.-tx)+f64::from(d[i])*tx)*ty).round()as u8)));
+  }
+ }
+ Ok(dest)
+}
+pub(super) async fn crop_viewport(response:Response,window:ViewportWindow)->ApiResult<Response>{
+ let (parts,body)=response.into_parts();
+ let bytes=to_bytes(body,128*1024*1024).await.map_err(|_|bad("viewport render PNG exceeds capacity"))?;
+ let bbox=window.bbox;let dimensions=[window.width,window.height];let source_size=window.tile.size();
+ let data=tokio::task::spawn_blocking(move||->anyhow::Result<Vec<u8>>{
+  let image=image::load_from_memory_with_format(&bytes,image::ImageFormat::Png)?.to_rgba8();
+  let cropped=viewport_pixels(&image,&window)?;
+  use image::ImageEncoder;let mut png=Vec::new();image::codecs::png::PngEncoder::new(&mut png).write_image(cropped.as_raw(),window.width,window.height,image::ExtendedColorType::Rgba8)?;Ok(png)
+ }).await.map_err(|_|disabled())?.map_err(super::fail)?;
+ let mut out=Response::from_parts(parts,axum::body::Body::from(data));
+ let headers=out.headers_mut();headers.remove(header::CONTENT_LENGTH);
+ headers.insert("x-map-3d-render-mode","viewport".parse().unwrap());
+ headers.insert("x-map-3d-viewport-bbox",format!("{},{},{},{}",bbox[0],bbox[1],bbox[2],bbox[3]).parse().unwrap());
+ headers.insert("x-map-3d-viewport-size",format!("{}x{}",dimensions[0],dimensions[1]).parse().unwrap());
+ headers.insert("x-map-3d-source-size",source_size.to_string().parse().unwrap());
+ Ok(out)
 }
 
 pub(super) fn status(scope:&str,id:&str,headers:&HeaderMap,peer:SocketAddr)->ApiResult<Response>{authorize(headers,peer,false)?;Ok(no_store(Json(lookup(scope,id)?.status()).into_response()))}
@@ -284,6 +348,27 @@ pub(super) async fn image(scope:&str,id:&str,headers:&HeaderMap,peer:SocketAddr)
 
 #[cfg(test)]mod tests{
  use super::*;
+ #[test]fn viewport_crop_uses_exact_native_pixel_centers(){
+  use map_tile_render_gpu::tile::{Tile,ORIGIN};
+  let z=17u8;let t=Tile::viewport(z,12345,45678,3).unwrap();let [w,_,_,n]=t.bounds();let step=2.*ORIGIN/(256.*f64::from(1u32<<z));
+  let bbox=format!("{},{},{},{}",w+13.*step,n-575.*step,w+613.*step,n-21.*step);
+  let window=ViewportWindow::new(z,&bbox,600,554).ok().expect("valid viewport");
+  assert_eq!(window.tile,t);
+  let src=image::RgbaImage::from_fn(t.size(),t.size(),|x,y|image::Rgba([(x%251) as u8,(y%243)as u8,93,255]));
+  let crop=viewport_pixels(&src,&window).unwrap();
+  assert_eq!(crop.dimensions(),(600,554));
+  for (x,y,p) in crop.enumerate_pixels(){assert_eq!(p,src.get_pixel(x+13,y+21));}
+ }
+ #[test]fn viewport_rejects_bad_bbox_and_accepts_rectangular_edge(){
+  use map_tile_render_gpu::tile::ORIGIN;
+  for bad in ["NaN,0,1,1","0,0,0,1","0,2,1,1","0,0,1","-30000000,0,0,1"]{assert!(ViewportWindow::new(17,bad,100,100).is_err());}
+  assert!(ViewportWindow::new(9,"0,0,1,1",100,100).is_err());
+  assert!(ViewportWindow::new(17,"0,0,1,1",4097,100).is_err());
+  let raw=format!("{},{},{},{}",ORIGIN-30.,ORIGIN-800.,ORIGIN-10.,ORIGIN-10.);
+  let v=ViewportWindow::new(17,&raw,20,790).ok().expect("valid tall viewport");
+  let b=v.tile.bounds();assert!(b[0]<=v.bbox[0]&&b[1]<=v.bbox[1]&&b[2]>=v.bbox[2]&&b[3]>=v.bbox[3]);
+ }
+
  #[test]fn gateway_is_one_canonical_private_ipv4_only(){assert_eq!(parse_gateway("172.18.0.1"),Ok(Ipv4Addr::new(172,18,0,1)));for bad in ["auto-docker-gateway","172.18.0.0/16","8.8.8.8","127.0.0.1","0.0.0.0","169.254.1.1","224.0.0.1","172.018.0.1","::1"]{assert!(parse_gateway(bad).is_err(),"{bad}");}}
  #[test]fn exact_selector_validation_and_bounded_worker_diagnostic(){assert!(valid_id("0123456789abcdef0123456789abcdef"));assert!(!valid_id("../preview.png"));assert!(!valid_layers(&["a,b".into()]));assert!(!valid_layers(&["a".into(),"a".into()]));assert_eq!(worker_failure("Failed to denoise, build has no OpenImageDenoise support"),"denoiser_unavailable");assert_eq!(worker_failure("unsupported device backend"),"device_unavailable");}
  #[test]fn request_cannot_provide_paths_or_commands(){let raw=json!({"id":"a".repeat(32),"z":17,"x":5,"y":6,"layers":["buildings"],"engine":"cycles","device":"cpu","denoise":false,"view":"nadir","size":512,"samples":16,"fallback_height":10});assert!(serde_json::from_value::<Request>(raw.clone()).is_ok());let mut bad=raw;bad["source_path"]=json!("../private");assert!(serde_json::from_value::<Request>(bad).is_err());}

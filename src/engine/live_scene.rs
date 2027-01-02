@@ -161,7 +161,11 @@ fn export_mode(mesh:&Mesh,bounds:[f64;4],content_uri:&str,reference_m:f64,projec
  let max_bytes=projected.map(|(_,n)|n).unwrap_or(usize::MAX);
  let max_vertices=if projected.is_some(){max_bytes/44}else{MAX_VERTICES};
  if projected.is_some()&&max_bytes<1024*1024{bail!("projected GLB memory capacity unavailable; retry after freeing memory")}
- if bounds.iter().any(|v|!v.is_finite())||bounds[0]>=bounds[2]||bounds[1]>=bounds[3]||(bounds[2]-bounds[0])>50_000.||(bounds[3]-bounds[1])>50_000.{bail!("invalid or oversized live 3D region")}
+ // The projected camera footprint can cover up to 16 native cells at z10
+ // (about 626 km in Mercator); GLB memory remains independently admitted.
+ // The legacy earth-fixed Live3D frame keeps its historical 50 km envelope.
+ let max_span=if projected.is_some(){630_000.}else{50_000.};
+ if bounds.iter().any(|v|!v.is_finite())||bounds[0]>=bounds[2]||bounds[1]>=bounds[3]||(bounds[2]-bounds[0])>max_span||(bounds[3]-bounds[1])>max_span{bail!("invalid or oversized live 3D region")}
  let frame=Frame::new(bounds);
  let clip_bounds=projected.map(|(b,_)|b).unwrap_or(bounds);
  if clip_bounds.iter().any(|v|!v.is_finite())||clip_bounds[0]>bounds[0]||clip_bounds[1]>bounds[1]||clip_bounds[2]<bounds[2]||clip_bounds[3]<bounds[3]{bail!("invalid 3D source halo")}

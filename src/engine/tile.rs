@@ -35,6 +35,14 @@ impl Tile {
         }
         Ok(Self { span, ..single })
     }
+    /// Internal square footprint for a viewport. Unlike a cached metatile,
+    /// its anchor need not align to its span; its native source scale is unchanged.
+    pub fn viewport(z:u8,x:u32,y:u32,span:u8)->Result<Self>{
+        let single=Self::new(z,x,y)?;
+        let side=u32::from(span);let world=1u32<<z;
+        if !(1..=16).contains(&span)||x.checked_add(side).is_none_or(|v|v>world)||y.checked_add(side).is_none_or(|v|v>world){bail!("viewport footprint outside native XYZ world")}
+        Ok(Self{span,..single})
+    }
     pub fn span(self) -> u8 { self.span }
     pub fn size(self) -> u32 { SIZE * u32::from(self.span) }
     pub fn is_metatile(self) -> bool { self.span != 1 }

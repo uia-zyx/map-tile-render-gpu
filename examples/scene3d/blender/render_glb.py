@@ -64,6 +64,12 @@ def main():
     a = arguments()
     started = time.monotonic()
     bpy.ops.wm.read_factory_settings(use_empty=True)
+    scene = bpy.context.scene
+    scene.render.engine = "CYCLES" if a.engine == "cycles" else "BLENDER_EEVEE_NEXT"
+    device = configure_device(scene, a.engine, a.device)
+    # Check GPU availability before importing a large GLB. The private
+    # marker survives an expensive import or render being cancelled.
+    Path(a.output + ".device.json").write_text(json.dumps(device) + "\n")
     if not (a.xyz_span is not None and a.xyz_empty):
         bpy.ops.import_scene.gltf(filepath=a.source)
     scene = bpy.context.scene
@@ -82,13 +88,16 @@ def main():
         e,n = math.sin(az),math.cos(az)
         affine = Matrix(((1,0,-e*math.tan(t),0),(0,1,-n*math.tan(t),0),
                          (e*math.sin(t),n*math.sin(t),math.cos(t),0),(0,0,0,1)))
-        for obj in meshes:
-            if obj.data.users > 1:
-                obj.data = obj.data.copy()
-            obj.data.transform(affine @ obj.matrix_world)
-            obj.parent = None
-            obj.matrix_world = Matrix.Identity(4)
-            obj.data.update()
+        # At nadir the affine matrix is identity. Keep object transforms and
+        # shared mesh data; applying every vertex in CPU memory is needless.
+        if a.xyz_tilt != 0:
+            for obj in meshes:
+                if obj.data.users > 1:
+                    obj.data = obj.data.copy()
+                obj.data.transform(affine @ obj.matrix_world)
+                obj.parent = None
+                obj.matrix_world = Matrix.Identity(4)
+                obj.data.update()
         bpy.context.view_layer.update()
     bounds = [o.matrix_world @ Vector(v) for o in meshes for v in o.bound_box]
     if not bounds:
@@ -136,8 +145,6 @@ def main():
         bg.inputs["Color"].default_value = (*a.xyz_ambient_color,1)
         scene.render.film_transparent = True
         scene.render.image_settings.color_mode = "RGBA"
-    scene.render.engine = "CYCLES" if a.engine == "cycles" else "BLENDER_EEVEE_NEXT"
-    device = configure_device(scene, a.engine, a.device)
     if a.engine == "cycles":
         scene.cycles.samples = a.samples
         scene.cycles.use_denoising = not a.no_denoise

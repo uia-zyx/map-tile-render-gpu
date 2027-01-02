@@ -99,6 +99,23 @@ impl TerrainGrid {
         }).collect());
 
     }
+    /// Blender uses its own light ray tracer, not the native coarse shadow
+    /// map. Restrict its receiver envelope to the actual camera footprint
+    /// for an overhead shot. Local terrain and all potentially contributing
+    /// original feature geometry are retained within the configured horizon.
+    pub fn set_projected_visibility(&mut self,rect:TileRect,camera:Camera,halo_px:f64,light:super::oblique_raster::Lighting){
+        self.set_visibility_with_light(rect,camera,halo_px,light);
+        if camera.tilt!=0{return}
+        if let Some(mut v)=self.visibility{
+            if let Some(z)=self.height_bounds(v.bounds){
+                let north=v.bounds[1].abs().max(v.bounds[3].abs());
+                let mut bounds=extent_with_z(v.bounds,[z[0],z[1]+mercator_height(311.,north)],v.light_slope);
+                let m=metres_per_pixel(rect.z);let margin=8.*m;
+                bounds[0]-=margin;bounds[1]-=margin;bounds[2]+=margin;bounds[3]+=margin;
+                v.shadow_bounds=bounds;self.visibility=Some(v);
+            }
+        }
+    }
     /// Local measured elevation envelope. A piecewise planar sample is a
     /// convex combination of neighboring DEM vertices, so including all
     /// intersecting lattice cells (plus one for boundary epsilon) bounds

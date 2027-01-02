@@ -10,8 +10,8 @@ use map_tile_render_gpu::engine::oblique_weather::{self,WeatherOptions,CloudType
 use map_tile_render_gpu::engine::oblique_displacement::{self,ReliefReport};
 #[derive(Deserialize)]
 #[serde(default,deny_unknown_fields)]
-pub(super) struct Params { renderer:String,blender_device:Option<String>,blender_samples:Option<u16>,blender_denoise:bool,ray_relief:u16,geometry_relief_cm:u8,tilt:u8,azimuth:u16,lighting:String,fallback_height:u16,layers:Option<String>,dem:Option<String>,mesh_revision:Option<String>,sensor:String,gsd_cm:u16,blur:u8,haze:u8,noise:u8,noise_kind:u8,imagery:Option<String>,imagery_opacity:u8,imagery_blend:String,imagery_roofs:bool,quality:String,light_quality:u8,ambient:u8,ao:u8,shadow:u8,shadow_softness:u8,motion:u8,motion_angle:u16,weather:String,cloud_type:String,weather_intensity:u8,season:String,weather_seed:u32,gsd_latitude:Option<f64>,contrast:u16,exposure:i16,saturation:u16 }
-impl Default for Params{fn default()->Self {Self{renderer:"auto".into(),blender_device:None,blender_samples:None,blender_denoise:false,ray_relief:100,geometry_relief_cm:0,tilt:45,azimuth:135,lighting:"day".into(),fallback_height:10,layers:None,dem:None,mesh_revision:None,sensor:"none".into(),gsd_cm:100,blur:2,haze:8,noise:3,noise_kind:1,imagery:None,imagery_opacity:100,imagery_blend:"normal".into(),imagery_roofs:false,quality:"auto".into(),light_quality:0,ambient:50,ao:60,shadow:70,shadow_softness:2,motion:0,motion_angle:0,weather:"clear".into(),cloud_type:"auto".into(),weather_intensity:50,season:"summer".into(),weather_seed:1,gsd_latitude:None,contrast:100,exposure:0,saturation:100}}}
+pub(super) struct Params { renderer:String,blender_device:Option<String>,blender_samples:Option<u16>,blender_denoise:bool,ray_relief:u16,geometry_relief_cm:u8,tilt:u8,azimuth:u16,lighting:String,fallback_height:u16,layers:Option<String>,dem:Option<String>,mesh_revision:Option<String>,sensor:String,gsd_cm:u16,blur:u8,haze:u8,noise:u8,noise_kind:u8,imagery:Option<String>,imagery_opacity:u8,imagery_blend:String,imagery_roofs:bool,quality:String,light_quality:u8,ambient:u8,ao:u8,shadow:u8,shadow_softness:u8,motion:u8,motion_angle:u16,weather:String,cloud_type:String,weather_intensity:u8,season:String,weather_seed:u32,gsd_latitude:Option<f64>,contrast:u16,exposure:i16,saturation:u16,viewport_bbox:Option<String>,viewport_width:Option<u32>,viewport_height:Option<u32> }
+impl Default for Params{fn default()->Self {Self{renderer:"auto".into(),blender_device:None,blender_samples:None,blender_denoise:false,ray_relief:100,geometry_relief_cm:0,tilt:45,azimuth:135,lighting:"day".into(),fallback_height:10,layers:None,dem:None,mesh_revision:None,sensor:"none".into(),gsd_cm:100,blur:2,haze:8,noise:3,noise_kind:1,imagery:None,imagery_opacity:100,imagery_blend:"normal".into(),imagery_roofs:false,quality:"auto".into(),light_quality:0,ambient:50,ao:60,shadow:70,shadow_softness:2,motion:0,motion_angle:0,weather:"clear".into(),cloud_type:"auto".into(),weather_intensity:50,season:"summer".into(),weather_seed:1,gsd_latitude:None,contrast:100,exposure:0,saturation:100,viewport_bbox:None,viewport_width:None,viewport_height:None}}}
 static COLD:std::sync::OnceLock<tokio::sync::Mutex<()>>=std::sync::OnceLock::new();
 const VERSION:u8=17;
 #[derive(Clone)]
@@ -231,15 +231,28 @@ async fn prepare_scenes(app:&Shared,view:Tile,pad:f64,ids:&[usize],has_measured_
  checkpoint()?;
  Ok((scenes,flat_clipped,sql_halo_fallbacks))
 }
+pub(super) async fn viewport(State(app):State<Shared>,AxPath(z):AxPath<u8>,peer:axum::extract::ConnectInfo<std::net::SocketAddr>,headers:axum::http::HeaderMap,Query(p):Query<Params>)->ApiResult<Response>{
+ if p.viewport_bbox.is_none()||p.viewport_width.is_none()||p.viewport_height.is_none(){return Err(bad("3D viewport requires bbox, width and height"));}
+ tile(State(app),AxPath((z,0,"0.png".into())),peer,headers,Query(p)).await
+}
 pub(super) async fn tile(State(app):State<Shared>,AxPath((z,x,y)):AxPath<(u8,u32,String)>,axum::extract::ConnectInfo(peer):axum::extract::ConnectInfo<std::net::SocketAddr>,headers:axum::http::HeaderMap,Query(mut p):Query<Params>)->ApiResult<Response>{
  if request_guard::public_viewer_enabled(){return Err(disabled())}
  checkpoint()?;
  let y=y.strip_suffix(".png").ok_or_else(||bad("3D tile must end with .png"))?.parse::<u32>().map_err(bad)?;
- let t=Tile::new(z,x,y).map_err(bad)?;let camera=r::Camera::new(p.tilt,p.azimuth).map_err(bad)?;
+ let t=Tile::new(z,x,y).map_err(bad)?;
+ let viewport=match (&p.viewport_bbox,p.viewport_width,p.viewport_height){
+  (None,None,None)=>None,
+  (Some(b),Some(w),Some(h))=>Some(super::blender::ViewportWindow::new(z,b,w,h)?),
+  _=>return Err(bad("3D viewport requires bbox, width and height together"))
+ };
+ let camera=r::Camera::new(p.tilt,p.azimuth).map_err(bad)?;
  if p.renderer=="auto"{p.renderer=if super::blender::configured(){"cycles"}else{"raster"}.into();}
  if matches!(p.renderer.as_str(),"cycles"|"eevee"){
   super::blender::check_operator(&headers,peer,false)?;
-  return blender_tile(app,t,p,camera,&headers,peer).await;
+  let t=viewport.as_ref().map_or(t,|v|v.tile);
+  return blender_tile(app,t,p,camera,&headers,peer,viewport).await;
+ }
+ if viewport.is_some(){return Err(bad("Whole-screen 3D rendering requires Blender"));
  }
  let light=r::Lighting::from_name(&p.lighting).map_err(bad)?;
  if !(1..=300).contains(&p.fallback_height){return Err(bad("estimated building height must be 1..300 m"))}
@@ -473,7 +486,7 @@ pub(super) async fn tile(State(app):State<Shared>,AxPath((z,x,y)):AxPath<(u8,u32
 
 /// Same saved layers and authorized source geometry as PNG, not a tilted raster.
 /// Native source/export and Blender rendering use separate worker leases.
-async fn blender_tile(app:Shared,t:Tile,mut p:Params,camera:r::Camera,headers:&axum::http::HeaderMap,peer:std::net::SocketAddr)->ApiResult<Response>{
+async fn blender_tile(app:Shared,t:Tile,mut p:Params,camera:r::Camera,headers:&axum::http::HeaderMap,peer:std::net::SocketAddr,viewport:Option<super::blender::ViewportWindow>)->ApiResult<Response>{
  let light=r::Lighting::from_name(&p.lighting).map_err(bad)?;
  if p.geometry_relief_cm>oblique_displacement::MAX_RELIEF_CM{return Err(bad("geometry_relief_cm must be 0..30"))}
  let reference_lat=p.gsd_latitude.or(app.view.map(|v|v.lat)).unwrap_or(0.);
@@ -484,7 +497,7 @@ async fn blender_tile(app:Shared,t:Tile,mut p:Params,camera:r::Camera,headers:&a
  let ids=layer_ids(&app,&p,t.z)?;
  let imagery=oblique_imagery::select(&app,p.imagery.as_deref(),p.imagery_opacity,&p.imagery_blend,t.z)?;
  let mapped_season=if weather.season!=0&&imagery.empty()&&ids.iter().any(|&i|app.layers[i].cfg.style.scene3d.as_ref().is_some_and(|s|s.source_detail)){let season=weather.season;weather.season=0;season}else{0};
- let rect=r::TileRect::new(t.z,t.x,t.y,1).map_err(bad)?.with_halo(sensor.required_halo(t.z).max(if weather.active(){32}else{0})).map_err(bad)?;
+ let rect=r::TileRect::new(t.z,t.x,t.y,t.span()).map_err(bad)?.with_halo(sensor.required_halo(t.z).max(if weather.active(){32}else{0})).map_err(bad)?;
  let lighting=LightingOptions{quality:p.light_quality,ambient:p.ambient,ao:p.ao,shadow:p.shadow,softness:p.shadow_softness}.validate().map_err(bad)?;
  let settings=super::blender::xyz_settings(headers,peer,&p.renderer,p.blender_device.as_deref(),p.blender_samples,p.blender_denoise,p.quality.as_str(),camera,light,rect,sensor,weather,cloud,lighting)?;
  let generation=app.source_cache.final_cache_generation();
@@ -494,17 +507,17 @@ async fn blender_tile(app:Shared,t:Tile,mut p:Params,camera:r::Camera,headers:&a
  let _external=super::blender::xyz_slot(&settings).await?;
  checkpoint()?;
  p.renderer="raster".into();
- let response=live_impl(app.clone(),t.z,t.x,t.y,"model.glb".into(),p,Some((camera,light,rect.halo,mapped_season))).await?;
+ let response=live_impl(app.clone(),t.z,t.x,t.y,"model.glb".into(),p,Some((camera,light,rect.halo,mapped_season)),Some(t)).await?;
  checkpoint()?;
  let output=super::blender::xyz_render(&app,t,ids.clone(),response,&settings).await?;
  if generation!=app.source_cache.final_cache_generation()||stamp!=composite::final_source_stamp(&app,t,&ids).ok(){return Err(ApiError(StatusCode::CONFLICT,"3D source revised; retry tile".into()))}
- Ok(output)
+ if let Some(window)=viewport{super::blender::crop_viewport(output,window).await}else{Ok(output)}
 }
 
 pub(super) async fn live(State(app):State<Shared>,AxPath((z,x,y,file)):AxPath<(u8,u32,u32,String)>,Query(p):Query<Params>)->ApiResult<Response>{
- live_impl(app,z,x,y,file,p,None).await
+ live_impl(app,z,x,y,file,p,None,None).await
 }
-async fn live_impl(app:Shared,z:u8,x:u32,y:u32,file:String,p:Params,projected:Option<(r::Camera,r::Lighting,u8,u8)>)->ApiResult<Response>{
+async fn live_impl(app:Shared,z:u8,x:u32,y:u32,file:String,p:Params,projected:Option<(r::Camera,r::Lighting,u8,u8)>,projected_view:Option<Tile>)->ApiResult<Response>{
  if request_guard::public_viewer_enabled(){return Err(disabled())}
  checkpoint()?;
  if !matches!(p.renderer.as_str(),"raster"|"auto"){return Err(bad("external or ray renderers are available only for server PNG tiles, not live GLB"));}
@@ -513,7 +526,7 @@ async fn live_impl(app:Shared,z:u8,x:u32,y:u32,file:String,p:Params,projected:Op
  if !matches!(file.as_str(),"model.glb"|"tileset.json"){return Err(bad("unknown live 3D resource"))}
  if !(if projected.is_some(){10..=22}else{11..=22}).contains(&z){return Err(bad("unsupported 3D export zoom"))}
  if !(1..=300).contains(&p.fallback_height){return Err(bad("estimated building height must be 1..300 m"))}
- let view=Tile::new(z,x,y).map_err(bad)?;let ids=layer_ids(&app,&p,z)?;
+ let view=match projected_view{Some(t)=>t,None=>Tile::new(z,x,y).map_err(bad)?};let ids=layer_ids(&app,&p,z)?;
  let imagery=oblique_imagery::select(&app,p.imagery.as_deref(),p.imagery_opacity,&p.imagery_blend,z)?;
  let _flight=cold_guard().await?;
  checkpoint()?;
@@ -525,7 +538,13 @@ async fn live_impl(app:Shared,z:u8,x:u32,y:u32,file:String,p:Params,projected:Op
  checkpoint()?;
  let pad=if let Some((camera,light,halo,_))=projected{
   let b=view.bounds();let max_h=r::mercator_height(r::MAX_HEIGHT_M,b[1].abs().max(b[3].abs())+10_000.);
-  (if let Some(profile)=profile{(profile.max_relative_projected_m+profile.max_structure_projected_m)*(f64::from(camera.tilt).to_radians().tan()+light.shadow_slope().max(1.54)*2.)/r::metres_per_pixel(z)+128.}else{camera.query_pad_px_with_light(z,max_h,light)+128.})+f64::from(halo)
+  // Nadir geometry never shifts horizontally with height. A mountain in
+  // a different part of a regional DEM therefore must not expand an urban
+  // tile into a multi-kilometre query. Use an explicitly local shadow
+  // horizon (1000 ground metres, or full bounded structure projection if
+  // greater); very distant terrain shadows are an approximation.
+  let local_shadow=r::mercator_height(1000.,b[1].abs().max(b[3].abs())+10_000.);
+  (if camera.tilt==0{(local_shadow.max(max_h*light.shadow_slope())/r::metres_per_pixel(z))+32.}else if let Some(profile)=profile{(profile.max_relative_projected_m+profile.max_structure_projected_m)*(f64::from(camera.tilt).to_radians().tan()+light.shadow_slope().max(1.54)*2.)/r::metres_per_pixel(z)+128.}else{camera.query_pad_px_with_light(z,max_h,light)+128.})+f64::from(halo)
  }else{32.};
  // Projected Blender footprints are geographic: a fixed number of pixels
  // becomes a tiny physical distance at z21–22. Admit the full conservative
@@ -539,11 +558,14 @@ async fn live_impl(app:Shared,z:u8,x:u32,y:u32,file:String,p:Params,projected:Op
  checkpoint()?;
  let flat_preview=terrain_grid.as_ref().is_some_and(|g|!g.has_faces());
  if flat_preview&&!imagery.empty(){return Err(work_limit("selected DEM provides no measured terrain facets at this tile scale; zoom in or turn off imagery"));}
- let terrain_grid=terrain_grid.filter(|g|g.has_faces());
+ let mut terrain_grid=terrain_grid.filter(|g|g.has_faces());
+ if let (Some((camera,light,halo,_)),Some(grid))=(projected,terrain_grid.as_mut()){
+  grid.set_projected_visibility(r::TileRect::new(z,view.x,view.y,view.span()).map_err(bad)?,camera,f64::from(halo),light);
+ }
  let reference=if flat_preview{0.}else{profile.map(|p|p.reference_m).unwrap_or(0.)};
  let image_grid=imagery.warp(&app,view.padded_bounds(pad),z).await?;
  checkpoint()?;
- let (mut scenes,flat_clipped,sql_halo_fallbacks)=prepare_scenes(&app,view,pad,&ids,true,flat_preview,None).await?;
+ let (mut scenes,flat_clipped,sql_halo_fallbacks)=prepare_scenes(&app,view,pad,&ids,true,flat_preview,terrain_grid.as_ref()).await?;
  if flat_preview{for (_,style,hint,_) in &mut scenes{flat_preview_style(style,hint);}}
  // The selected immutable source remains authoritative. Explicitly authorized
  // SQL halo fallback uses whole features, never artificial tile-edge rings.
@@ -563,7 +585,12 @@ async fn live_impl(app:Shared,z:u8,x:u32,y:u32,file:String,p:Params,projected:Op
   let mut mesh=capacity.map_or_else(r::Mesh::default,|c|r::Mesh::for_full_source_raster(c.mesh_bytes));
   if let Some(c)=capacity{tracing::debug!(target:"map_tile_render_gpu::blender",request_id,zoom=z,pad,mesh_triangle_limit=mesh.triangle_limit(),mesh_budget_bytes=c.mesh_bytes,glb_budget_bytes=c.glb_bytes,"Blender source preparation capacity");}
   if let Some(im)=image_grid{mesh.set_imagery(im);mesh.set_imagery_roofs(roof_imagery);}
-  let mut stats=SceneStats::default();if let Some(d)=&terrain_grid{d.append(&mut mesh,[166,170,144])?;}
+  let mut stats=SceneStats::default();
+  // Keep the entire bounded DEM query as Blender shadow occluders, even
+  // where it does not intersect the viewport. Only material overlays are
+  // clipped to camera-visible faces; distant hills beyond horizon remain
+  // explicitly approximate.
+  if let Some(d)=&terrain_grid{d.append_with_occluders(&mut mesh,[166,170,144],projected.is_some())?;}
   let protected= scenes.iter().filter_map(|(_,style,_,order)|style.scene3d.as_ref().and_then(|o|o.material).filter(|m|matches!(m.kind,MaterialKind::Water|MaterialKind::Asphalt|MaterialKind::Unlit)).map(|_|*order)).collect::<std::collections::BTreeSet<_>>();
   for(scene,style,hint,order)in scenes{
    native_checkpoint(worker_cancel.as_deref())?;
@@ -578,7 +605,7 @@ async fn live_impl(app:Shared,z:u8,x:u32,y:u32,file:String,p:Params,projected:Op
   if let Some(c)=capacity{
    let result=map_tile_render_gpu::engine::live_scene::export_mercator(&mesh,view.bounds(),view.padded_bounds(pad),reference,c);
    match &result{
-    Ok(out)=>tracing::debug!(target:"map_tile_render_gpu::blender",request_id,stage="glb_export",mesh_triangles=mesh.triangles().len(),exported_faces=out.triangles,glb_bytes=out.glb.len(),buildings=stats.buildings,trees=stats.trees,mesh_reserved_bytes=mesh.reserved_triangle_bytes(),glb_budget_bytes=c.glb_bytes,"Blender source mesh exported"),
+    Ok(out)=>tracing::debug!(target:"map_tile_render_gpu::blender",request_id,stage="glb_export",mesh_triangles=mesh.triangles().len(),exported_faces=out.triangles,glb_bytes=out.glb.len(),buildings=stats.buildings,trees=stats.trees,asset_instances=stats.asset_instances,visibility_culled_features=stats.visibility_culled_features,visibility_culled_assets=stats.visibility_culled_assets,mesh_reserved_bytes=mesh.reserved_triangle_bytes(),glb_budget_bytes=c.glb_bytes,"Blender source mesh exported"),
     Err(e)=>tracing::warn!(target:"map_tile_render_gpu::blender",request_id,stage="glb_export",mesh_triangles=mesh.triangles().len(),glb_budget_bytes=c.glb_bytes,error=%e,"Blender source export failed")
    }
    result

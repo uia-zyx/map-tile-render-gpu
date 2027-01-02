@@ -83,6 +83,7 @@ fn operation(path: Option<&str>, method: &Method) -> &'static str {
     match first {
         "tiles" => "tile",
         "tiles3d" => "tile_3d",
+        "viewport3d" => "viewport_3d",
         "composite" if method == &Method::POST => "composite_preview",
         "composite" => "composite",
         "metatiles" => "metatile",

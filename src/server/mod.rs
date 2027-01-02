@@ -1270,6 +1270,7 @@ pub(crate) async fn run() -> Result<()> {
         .route("/mvt-composite/{z}/{x}/{y}", get(mvt::aggregate))
         .route("/tiles3d/capabilities", get(oblique::capabilities))
         .route("/tiles3d/{z}/{x}/{y}", get(oblique::tile))
+        .route("/viewport3d/{z}", get(oblique::viewport))
         .route("/scene3d/{z}/{x}/{y}/{file}", get(oblique::live))
         .route("/scene3d/gallery/{file}", get(scene_gallery::serve))
         .route("/api/store/pbf/resolve", get(store_pbf::resolve))

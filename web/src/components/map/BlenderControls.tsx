@@ -4,7 +4,7 @@ import type {HomeView,Layer} from '../../domain/types';
 import {useTranslation} from '../../i18n';
 import './blenderPreview.css';
 
-export type BlenderCapability={available:boolean;reason?:string;local_operator_only?:boolean;max_size?:number;timeout_secs?:number;cycles_devices?:string[]};
+export type BlenderCapability={available:boolean;reason?:string;local_operator_only?:boolean;max_size?:number;timeout_secs?:number;cycles_devices?:string[];default_device?:string;default_engine?:string};
 type Job={id:string;state:string;error?:string|null;xyz?:number[];metadata?:{source_sha256?:string;terrain_surface?:string;terrain_grounding?:string;render?:{engine?:string;blender?:string;device?:{selection?:string};render_seconds?:number;source_faces?:number;unique_mesh_faces?:number;unique_meshes?:number;size?:number;denoise?:boolean}}};
 type Props={prefix:string;revision?:string;capability:BlenderCapability;layers:Layer[];getView:()=>HomeView;fallbackHeight:number;visible:boolean;defaultTilt:number};
 const busyStates=new Set(['preparing','rendering','cancelling']);

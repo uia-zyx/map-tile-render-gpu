@@ -66,7 +66,7 @@ impl Camera {
 pub struct TileRect { pub z:u8, pub x:u32, pub y:u32, pub span:u8, pub halo:u8 }
 impl TileRect {
     pub fn new(z:u8,x:u32,y:u32,span:u8)->Result<Self,Error>{
-        if z>22||!matches!(span,1|2|4){return Err(Error("invalid 3D tile zoom/span"));}
+        if z>22||!(1..=16).contains(&span){return Err(Error("invalid 3D tile zoom/span"));}
         let n=1u32<<z;let s=span as u32;
         if x.checked_add(s).is_none_or(|v|v>n)||y.checked_add(s).is_none_or(|v|v>n){return Err(Error("invalid 3D tile coordinates"));}
         Ok(Self{z,x,y,span,halo:0})

@@ -14,6 +14,10 @@ on:
       - 'src/server/security/request_guard.rs'
       - 'tests/blender_preview_http_smoke.py'
       - 'tests/blender_dense_xyz_http_smoke.py'
+      - 'tests/blender_regional_nadir_http_smoke.py'
+      - 'tests/blender_viewport_http_smoke.py'
+      - 'src/engine/oblique_terrain.rs'
+      - 'src/engine/scene_assets.rs'
       - 'tests/test_blender_device_entrypoint.py'
       - 'src/server/api/oblique.rs'
       - '.github/workflows/blender-preview.yml'
@@ -64,3 +68,7 @@ jobs:
           # generated local dense scene, the packaged Blender and GDAL.
           docker cp tests/blender_dense_xyz_http_smoke.py "$container:/tmp/blender_dense_xyz_http_smoke.py"
           docker exec "$container" python3 /tmp/blender_dense_xyz_http_smoke.py /usr/local/bin/map-tile-render-gpu /tmp/blender-dense-proof /opt/blender/blender
+          docker cp tests/blender_regional_nadir_http_smoke.py "$container:/tmp/blender_regional_nadir_http_smoke.py"
+          docker exec "$container" python3 /tmp/blender_regional_nadir_http_smoke.py /usr/local/bin/map-tile-render-gpu /tmp/blender-regional-proof /opt/blender/blender
+          docker cp tests/blender_viewport_http_smoke.py "$container:/tmp/blender_viewport_http_smoke.py"
+          docker exec "$container" python3 /tmp/blender_viewport_http_smoke.py /usr/local/bin/map-tile-render-gpu /tmp/blender-viewport-proof /opt/blender/blender

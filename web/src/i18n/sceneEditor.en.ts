@@ -1,4 +1,16 @@
 export default {
+ "Не настроено":"Not configured","запрошено":"requested","графический драйвер автоматически":"automatic graphics driver","драйвер авто":"auto driver",
+ "Область рендера":"Render extent",
+ "Тайлы XYZ":"XYZ tiles",
+ "Весь экран · одним кадром":"Full viewport · one image",
+ "Одно изображение видимой области без мозаики. После перемещения карты рассчитывается новый кадр; предыдущая работа отменяется. Размер зависит от лимита памяти и разрешения Blender.":"Render one image of the visible map instead of a mosaic. Moving the map cancels the previous render and computes a new frame. Size depends on memory and Blender resolution capacity.",
+ "Blender · EPSG:3857 · один геопривязанный кадр карты. Рельеф и растровая подложка могут использовать более крупную сетку по площади.":"Blender · EPSG:3857 · one georeferenced map image. Terrain and imagery may use a coarser sampling grid across the larger area.",
+ "Рендер всего экрана…":"Rendering viewport…",
+ "Весь экран · готово":"Viewport · ready",
+ "Ошибка кадра":"Frame error",
+ "Кадр отменён":"Frame cancelled",
+ "Весь экран":"Full viewport",
+
  '3D-сетка превышает доступный бюджет памяти.':'3D mesh exceeds the available memory budget.',
  'Превышен бюджет обработки пересечений объектов с рельефом.':'Terrain intersection work budget exceeded.',
  'Превышен бюджет работы растеризации 3D.':'3D rasterization work budget exceeded.',

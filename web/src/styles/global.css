@@ -580,3 +580,7 @@
 /* The wider 3D profile toolbar owns the first lane. GSD and zoom status
    retain their own visible lane instead of hiding under the selector. */
 .map-output-switch:has(.photo-profile-select)~.maplibre-panel .map-top{top:58px}
+
+/* Viewport status remains interactive even inside the passive map chip row. */
+.map-top .viewport-render-chip{pointer-events:auto;gap:6px;max-width:100%;flex-wrap:wrap}
+.viewport-render-chip button{min-height:24px;padding:2px 6px;font-size:10px}

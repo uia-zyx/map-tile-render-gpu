@@ -1,6 +1,6 @@
 """Reproduce the fixed 180k Blender XYZ regression (actual Cycles CPU).
 Usage: python3 tests/blender_dense_xyz_http_smoke.py BIN OUT [BLENDER]
-Requires gdal_create and Blender; no network or user data.
+Requires gdal_create, Blender and Pillow; no network or user data.
 """
 import hashlib, json, math, os, socket, struct, subprocess, sys, time
 from pathlib import Path
@@ -70,6 +70,36 @@ for z in (13,21):
     r=results[str(z)]
     assert r.get("status")==200,r
     assert r["headers"]["x-map-3d-backend"]=="blender-cycles",r
-    assert int(r["headers"]["x-map-3d-source-faces"])>180_000,r
-assert len(records)==2 and all(r["buildings"]==22500 and r["mesh_triangles"]>180_000 for r in records),records
-print("Blender XYZ z13/z21 rendered all 22,500 original buildings above former static mesh cap",flush=True)
+    assert int(r["headers"]["x-map-3d-source-faces"])>0,r
+assert len(records)==2 and records[0]["buildings"]==22500 and records[0]["mesh_triangles"]>180_000,records
+# Independently compute the conservative local shadow candidate set: flat
+# 100m DTM, fixed daytime sun, 6m building caster height, 311m upper
+# receiver envelope. Include the 32px sensor halo, 2px projection margin
+# and 8px receiver margin. No reliance on server reporting its own answer.
+from PIL import Image
+size=2*math.pi*6378137/2**21
+m=size/256
+left,top=2*size,-25*size
+west,south=left-34*m,top-size-34*m
+east,north=left+size+34*m,top+34*m
+sx,sy=.48/.794,.37/.794
+receiver=[west-8*m,south-8*m,east+311*sx+8*m,north+311*sy+8*m]
+expected=0
+visible_centers=[]
+for j in range(150):
+    for i in range(150):
+        x,y=40+i*6.,-40-j*6.
+        if x+2.6+6*sx>=receiver[0] and y+2.6+6*sy>=receiver[1] and x<=receiver[2] and y<=receiver[3]:
+            expected+=1
+        if left<x+1.3<left+size and top-size<y+1.3<top:
+            visible_centers.append((int((x+1.3-left)/m),int((top-y-1.3)/m)))
+assert expected==1015 and records[1]["buildings"]==expected,records
+# Check the actual final PNG, not merely metadata: every independently
+# expected visible roof center has the warm roof material instead of
+# the gray-green underlying DTM. These nine centers are well inside roofs.
+image=Image.open(out/"z21.png").convert("RGB")
+assert len(visible_centers)==9
+for x,y in visible_centers:
+    r,g,b=image.getpixel((x,y))
+    assert r-g>15 and r-b>20,(x,y,r,g,b)
+print("Blender XYZ z13 rendered all 22,500 original buildings; z21 exact 1015 contributing buildings and all 9 visible roofs verified",flush=True)
