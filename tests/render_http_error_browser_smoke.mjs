@@ -69,8 +69,8 @@ try{
   await until('location.href==='+JSON.stringify(url)+' && document.readyState==="complete"','navigation '+path);
  }
  async function retireScenario(){
-  // Unload the previous page before changing the mock's global response
-  // mode. Otherwise late requests can be counted against the next case.
+  // Unload between scenarios. The mock independently attributes every
+  // request to its originating document, even if a late request arrives.
   await send('Page.navigate',{url:'about:blank'});
   await until("location.href==='about:blank'&&document.readyState==='complete'",'retire previous fixture page');
  }
@@ -85,7 +85,7 @@ try{
  await send('Page.enable');await send('Runtime.enable');await viewport(1440,900);
  const scenarios=[['filter',422,'invalid_filter','validate_style','en','The filter no longer matches'],['timeout',504,'query_timeout','vector_source','ru','Источник не ответил'],['connection',503,'connection_unavailable','source','en','Data source unavailable'],['fatal',500,'internal_error','geometry','ru','Внутренняя ошибка рендера'],['unknown',500,null,null,'en','Tile rendering failed']];
  for(const [mode,status,code,stage,lang,message] of scenarios){
-  await retireScenario();await fetch(base+'/test-mode/'+mode);await viewport(mode==='timeout'?390:1440,900);
+  await retireScenario();await viewport(mode==='timeout'?390:1440,900);
   await navigate('/studio?project=react-fixture&lang='+lang+'&fixture='+mode);
   await until(`document.querySelector('.render-http-notice')?.textContent.includes('HTTP ${status}')`,'HTTP '+status+' '+mode);
   await until('document.querySelector("#tileStatus")?.textContent.includes("ошибок")||document.querySelector("#tileStatus")?.textContent.includes("errors")','tile error counter');
@@ -102,14 +102,16 @@ try{
   }
   if(mode==='timeout'){
    await until("document.querySelector('.render-http-retry')&&!document.querySelector('.render-http-retry').disabled",'manual retry ready');
-   await fetch(base+'/test-mode/partial');await click('.render-http-retry');
-   await until("!document.querySelector('.render-http-notice')&&document.querySelector('#tileStatus')?.textContent.includes('получено')",'manual typed retry recovery');
+   assert.equal((await (await fetch(base+'/test-timeout-recovery')).json()).fresh,0,'no automatic fresh retry before manual action');
+   await click('.render-http-retry');
+   await waitFor(async()=>(await (await fetch(base+'/test-timeout-recovery')).json()).fresh>0,'fresh HTTP request after manual retry');
+   await until("!document.querySelector('.render-http-notice')&&!document.querySelector('#tileStatus .spinning')&&/ [1-9]\\d* получено/.test(document.querySelector('#tileStatus')?.textContent??'')",'manual typed retry recovery');
   }
  }
- await retireScenario();await fetch(base+'/test-mode/partial');await viewport(1440,900);await navigate('/studio?project=react-fixture&lang=en&fixture=partial');
+ await retireScenario();await viewport(1440,900);await navigate('/studio?project=react-fixture&lang=en&fixture=partial');
  await until("document.querySelector('.render-diagnostics')?.textContent.includes('Map partially rendered')",'true partial PNG receipt');
  await click('.render-diagnostics button');await until("!document.querySelector('.render-diagnostics')&&!document.querySelector('.render-http-notice')",'manual fresh recovery');
- await retireScenario();await fetch(base+'/test-mode/admission');await navigate('/studio?project=react-fixture&lang=ru&fixture=admission');
+ await retireScenario();await navigate('/studio?project=react-fixture&lang=ru&fixture=admission');
  const zoom=z=>until(`document.querySelector('#zoomLabel')?.textContent==='z${z}'`,'native zoom '+z);
  const loading=()=>evaluate("Boolean(document.querySelector('#tileStatus .spinning'))");
  const settled=()=>until("!document.querySelector('#tileStatus .spinning')&&/ [1-9]\\d* получено/.test(document.querySelector('#tileStatus')?.textContent??'')",'exact tiles settled');
