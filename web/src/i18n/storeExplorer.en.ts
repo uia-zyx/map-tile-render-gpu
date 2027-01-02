@@ -60,6 +60,8 @@ export default {
  "Пустой файл":"Empty file",
  "GeoJSON слишком велик для прямого подключения":"GeoJSON is too large to link directly",
  "Не распознан физический TIFF":"Physical TIFF was not recognized",
+ "Не распознан физический MBTiles":"Physical MBTiles was not recognized",
+ "Растровый архив проверяется при подключении":"Raster archive is checked when linked",
  "Нужен региональный импорт Osmium":"Regional Osmium import required",
  "Нужен импорт с проверкой формата":"Validated dataset import required",
 };

@@ -53,6 +53,10 @@ fn resolve_in(root:&Path,token:&str)->Result<PathBuf>{
 }
 pub(crate) fn resolve(token:&str)->Result<PathBuf>{resolve_in(&root()?,token)}
 pub(crate) fn physical_input(path:&Path)->bool{root().is_ok_and(|root|ROOTS.iter().any(|name|path.starts_with(root.join(name))))&&path.extension().and_then(|v|v.to_str()).is_some_and(|v|v.eq_ignore_ascii_case("tif")||v.eq_ignore_ascii_case("tiff"))}
+/// Only canonical, authorized physical MBTiles in shared namespaces opt in
+/// to uncapped archive length; SQLite's bounded indexed reader owns I/O.
+pub fn physical_mbtiles(path:&Path)->bool{root().is_ok_and(|root|ROOTS.iter().any(|name|path.starts_with(root.join(name))))&&path.extension().and_then(|v|v.to_str()).is_some_and(|v|v.eq_ignore_ascii_case("mbtiles"))&&path.canonicalize().is_ok_and(|p|p==path)}
+
 
 #[derive(Debug,Serialize)]
 pub(crate) struct StoreFile{
@@ -83,10 +87,17 @@ pub(crate) fn describe(token:&str,file:&Path)->Result<StoreFile>{
             if File::open(file)?.read_exact(&mut magic).is_err()||![b"II*\0",b"MM\0*",b"II+\0",b"MM\0+"].iter().any(|m|magic==**m){Some("not_a_physical_tiff")}else{None}
         },
         "osm_pbf"=>Some("regional_osmium_import_required"),
-        "mbtiles"|"other_vector"=>Some("validated_dataset_import_required"),
+        "mbtiles"=>{
+            let mut magic=[0u8;16];
+            // Header-only readiness; the native SQLite reader validates
+            // immutable physical tables, indexes, metadata and raster sample
+            // at activation. Never route an untrusted archive through GDAL.
+            if size<100||File::open(file)?.read_exact(&mut magic).is_err()||&magic!=b"SQLite format 3\0"{Some("not_a_physical_mbtiles")}else{None}
+        },
+        "other_vector"=>Some("validated_dataset_import_required"),
         _=>Some("unsupported_format"),
     }};
-    Ok(StoreFile{id:token.into(),name,path:token.into(),kind,size_bytes:size,ready:reason.is_none(),import_required:matches!(kind,"osm_pbf"|"mbtiles"|"other_vector"),unsupported_reason:reason})
+    Ok(StoreFile{id:token.into(),name,path:token.into(),kind,size_bytes:size,ready:reason.is_none(),import_required:matches!(kind,"osm_pbf"|"other_vector"),unsupported_reason:reason})
 }
 pub(crate) fn resolve_ready(token:&str)->Result<PathBuf>{
     let p=resolve(token)?;

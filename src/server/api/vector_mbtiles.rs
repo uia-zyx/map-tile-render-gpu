@@ -38,6 +38,11 @@ pub(super) enum ArchiveDiscovery{
  Raster{title:Option<String>,metadata:RasterMetadata},
 }
 pub(super) async fn discover(path:&Path)->Result<ArchiveDiscovery>{native::discover(path).await}
+/// Project build already runs on a blocking worker. The same indexed SQLite
+/// reader admits raster archives only, not client-selected vector contracts.
+pub(super) fn discover_shared_raster(path:&Path)->Result<RasterMetadata>{
+ match native::discover_blocking(path)?{ArchiveDiscovery::Raster{metadata,..}=>Ok(metadata),_=>anyhow::bail!("shared vector MBTiles requires a selected vector layer; only raster MBTiles is attachable directly")}
+}
 pub(super) fn verify_revision(path:&Path,settings:&Settings)->Result<()>{
  if settings.full_features{return Ok(());}
  let revision=settings.metadata.as_ref().and_then(|v|v.archive_revision.as_deref()).context("missing MBTiles file revision")?;
@@ -53,7 +58,7 @@ fn path_ok(path:&Path,full:bool)->Result<PathBuf>{
     let original=path.to_string_lossy();ensure!(!original.contains("://")&&!original.starts_with("/vsi"),"vector MBTiles requires configured local path");
     let p=path.canonicalize().map_err(|_|anyhow::anyhow!("configured vector MBTiles unavailable"))?;
     let meta=p.metadata().map_err(|_|anyhow::anyhow!("configured vector MBTiles unavailable"))?;
-    let max=if full{8192u64*1024*1024*1024}else{MAX_FILE};
+    let max=if full{8192u64*1024*1024*1024}else if map_tile_render_gpu::project::shared_store_physical_mbtiles(&p){u64::MAX}else{MAX_FILE};
     let extension=if full{"rmsvector"}else{"mbtiles"};
     ensure!(meta.is_file()&&(100..=max).contains(&meta.len())&&p.extension().and_then(|v|v.to_str()).is_some_and(|v|v.eq_ignore_ascii_case(extension)),"invalid configured vector archive path/size");
     Ok(p)

@@ -125,7 +125,7 @@ enum Source {
     Query(saved_select_api::SavedQueryBinding,String),
     Local(Arc<Scene>),
     Drawing(Arc<Scene>,DrawingGeometry),
-    Raster(PathBuf, Kind),
+    Raster(PathBuf, Kind, Option<vector_mbtiles::RasterMetadata>),
 }
 fn local_scene(store: &ProjectStore, k: &str, path: &str, budget: &mut u64) -> Result<Arc<Scene>> {
     // Limit this first slice to GeoJSON decoded directly (no GDAL / VSI / external drivers).
@@ -164,6 +164,7 @@ fn build(
     let mut budget = ASSET_MAX;
     let mut local_scenes: HashMap<String, Arc<Scene>> = HashMap::new();
     let mut local_rasters: HashMap<String, PathBuf> = HashMap::new();
+    let mut shared_mbtiles:HashMap<String,vector_mbtiles::RasterMetadata>=HashMap::new();
     let mut raster_budget = 256 * 1024 * 1024u64;
     let mut shared_store_files=Vec::new();
     if let Some(dem)=&draft.shared_dem{shared_store_files.push(map_tile_render_gpu::project::SharedFileIdentity::from_token(&dem.path)?);}
@@ -211,7 +212,7 @@ fn build(
                 if let Some(identity)=identity.as_ref(){if !shared_store_files.contains(identity){shared_store_files.push(identity.clone());}}
                 if (path.starts_with("images/") || path.starts_with("data/") || shared)
                     && (ext.ends_with(".tif") || ext.ends_with(".tiff")
-                        || (path.starts_with("images/uploads/") && ext.ends_with(".mbtiles")))
+                        || ((path.starts_with("images/uploads/")||shared) && ext.ends_with(".mbtiles")))
                 {
                     let file = if let Some(file) = local_rasters.get(path) {
                         file.clone()
@@ -231,7 +232,13 @@ fn build(
                         local_rasters.insert(path.clone(), file.clone());
                         file
                     };
-                    (id, Source::Raster(file, if path.starts_with("images/dem/") || elevation.is_some() { Kind::Hillshade } else { Kind::Raster }))
+                    let archive=if shared&&ext.ends_with(".mbtiles"){
+                        if let Some(meta)=shared_mbtiles.get(path){Some(meta.clone())}else{
+                            let meta=vector_mbtiles::discover_shared_raster(&file)?;
+                            shared_mbtiles.insert(path.clone(),meta.clone());Some(meta)
+                        }
+                    }else{None};
+                    (id, Source::Raster(file, if path.starts_with("images/dem/") || elevation.is_some() { Kind::Hillshade } else { Kind::Raster },archive))
                 } else {
                     let scene = if let Some(scene) = local_scenes.get(path) {
                         scene.clone()
@@ -384,7 +391,7 @@ fn build(
                             query=Some(binding);
                             (Kind::Postgis,None,Some(dsn.clone()),None,None,None,None,None)
                         }
-                        Source::Raster(path, kind) => {
+                        Source::Raster(path, kind, _) => {
                             anyhow::ensure!(
                                 inherited.is_empty(),
                                 "local raster filters are not supported"
@@ -437,7 +444,10 @@ fn build(
                     );
                     anyhow::ensure!(raster_display.is_none()||matches!(kind,Kind::Raster),"raster display settings require a raster source");
                     let effective_raster_display=raster_display.clone().or_else(|| if let Source::Configured(i)=input{base.layers[*i].cfg.raster_display.clone()}else{None});
-                    if matches!(input,Source::Configured(i) if base.layers[*i].cfg.raster_mbtiles.is_some()){anyhow::ensure!(effective_raster_display.as_ref().is_none_or(|v|v.black>=0.&&v.white<=255.&&v.bands.is_none_or(|b|b.iter().all(|n|(1..=3).contains(n)))),"mounted raster MBTiles supports RGB bands 1..3");}
+                    let raster_mbtiles=match input{Source::Configured(i)=>base.layers[*i].cfg.raster_mbtiles.clone(),Source::Raster(_,_,archive)=>archive.clone(),_=>None};
+                    if raster_mbtiles.is_some(){anyhow::ensure!(effective_raster_display.as_ref().is_none_or(|v|v.black>=0.&&v.white<=255.&&v.bands.is_none_or(|b|b.iter().all(|n|(1..=3).contains(n)))),"mounted raster MBTiles supports RGB bands 1..3");}
+                    let native_min=raster_mbtiles.as_ref().map_or(0,|m|m.min_zoom);
+                    let native_max=raster_mbtiles.as_ref().map_or(map_tile_render_gpu::tile::MAX_ZOOM,|m|m.max_zoom);
                     // An absent override inherits the operator's configured values.
                     // Each activation creates a fresh scoped tile cache.
                     let effective_hillshade = hillshade.clone().or_else(|| {
@@ -459,7 +469,7 @@ fn build(
                             table,
                             geometry_column,
                             vector_mbtiles,
-                            raster_mbtiles:if let Source::Configured(i)=input{base.layers[*i].cfg.raster_mbtiles.clone()}else{None},
+                            raster_mbtiles,
                             source_store,
                             postgis_simplify_m: if let Source::Configured(i) = input {
                                 base.layers[*i].cfg.postgis_simplify_m
@@ -471,8 +481,8 @@ fn build(
                             blend_mode: *blend_mode,
                             // Disjoint valid group/leaf ranges are intentionally
                             // empty: no renderer path can satisfy both bounds.
-                            min_zoom: zooms.0.max(*min_zoom),
-                            max_zoom: zooms.1.min(*max_zoom),
+                            min_zoom: zooms.0.max(*min_zoom).max(native_min),
+                            max_zoom: zooms.1.min(*max_zoom).min(native_max),
                             min_scale_denominator: effective.min,
                             max_scale_denominator: effective.max,
                             style: style.clone(),
@@ -732,7 +742,7 @@ impl Projects {
             // sanitized; filesystem/DB secrets must not reach HTTP clients.
             let mut app=build(&base,&store,&k,&draft,cache_budget.clone()).map_err(|_e|{
                 tracing::warn!(target: "map_tile_render_gpu::live_projects", "project activation invalid");
-                bad("invalid active project: check configured aliases, local GeoJSON/GeoTIFF, project symbol assets, filters and zoom limits")
+                if draft.sources.iter().any(|s|matches!(s,ProjectSource::Asset{path,..} if path.starts_with("store:")&&path.to_ascii_lowercase().ends_with(".mbtiles"))){bad("invalid active project: shared MBTiles requires an indexed read-only raster archive with PNG/JPEG/WebP tiles; check file and layer settings")}else{bad("invalid active project: check configured aliases, local GeoJSON/GeoTIFF, project symbol assets, filters and zoom limits")}
             })?;
             if create && !app.patterns.enabled() {
                 let root=store.prepare_pattern_root(&k).map_err(fail)?;

@@ -6,7 +6,7 @@ mod cog_jobs;
 mod online_data;
 mod shared_store;
 mod shared_store_upload;
-pub use shared_store::SharedFileIdentity;
+pub use shared_store::{SharedFileIdentity,physical_mbtiles as shared_store_physical_mbtiles};
 pub fn resolve_shared_store_file(token:&str)->Result<PathBuf>{shared_store::resolve(token)}
 pub fn resolve_shared_store_layer(token:&str)->Result<PathBuf>{shared_store::resolve_ready(token)}
 pub(crate) fn shared_store_physical_tiff(path:&Path)->bool{shared_store::physical_input(path)}

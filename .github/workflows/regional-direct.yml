@@ -371,7 +371,26 @@ jobs:
           pointer | cmp - "$dir/first-tegola-pointer.json"
           docker compose exec -T renderer cat "$first_export/.regions/$second/example-tegola-base/active.json" | cmp - "$dir/second-tegola-pointer.json"
           # Both source generations remain selectable; second edits survive too.
-          OSM_PBF= MAP_PBF_DIRECTORY="$dir" MAP_PBF_FILE=other-region.osm.pbf docker compose up -d --no-build renderer
+          # Use the actual browser Store launch token on a nested shared bind.
+          # This runs against the same DB and prepared PBF; it must not import
+          # again, change the existing project revisions, or use a custom path.
+          shared_dir="$dir/shared-inbox"
+          mkdir -p "$shared_dir/новые карты"
+          cp "$dir/other-region.osm.pbf" "$shared_dir/новые карты/region & demo.pbf"
+          token=$(python3 -c 'import base64; print(base64.urlsafe_b64encode("store:data/новые карты/region & demo.pbf".encode()).decode().rstrip("="))')
+          export MAP_SHARED_DATA_HOST_DIR="$shared_dir"
+          # Invalid headers fail a one-shot preflight without touching the live renderer or active pointer.
+          printf 'not PBF' > "$shared_dir/bad.pbf"
+          bad_token=$(python3 -c 'import base64; print(base64.urlsafe_b64encode(b"store:data/bad.pbf").decode().rstrip("="))')
+          if MAP_PBF_STORE_ID="$bad_token" OSM_PBF= MAP_PBF_DIRECTORY= MAP_PBF_FILE= docker compose run --rm --no-deps -T importer check-store; then
+            echo 'Invalid Store PBF passed header validation'; exit 1
+          fi
+          test "$(generation)" = "$direct"
+          renderer_ready
+          MAP_PBF_STORE_ID="$token" OSM_PBF= MAP_PBF_DIRECTORY= MAP_PBF_FILE= docker compose run --rm --no-deps -T importer check-store | tee "$RUNNER_TEMP/direct-result/shared-store-pbf-header.log"
+          grep -F 'Store PBF header checked:' "$RUNNER_TEMP/direct-result/shared-store-pbf-header.log"
+          docker compose stop renderer
+          MAP_PBF_STORE_ID="$token" OSM_PBF= MAP_PBF_DIRECTORY= MAP_PBF_FILE= docker compose up -d --no-build renderer
           renderer_ready
           test "$(generation)" = "$second"
           docker compose logs --no-color importer | grep -F 'STARTUP REUSE: previously committed selected PBF; no download or import'

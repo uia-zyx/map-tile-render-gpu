@@ -55,16 +55,16 @@ static API:OnceLock<Option<Api>>=OnceLock::new();
 fn api()->Result<&'static Api>{API.get_or_init(||Api::load().ok()).as_ref().context("native SQLite runtime unavailable or incompatible")}
 
 #[derive(Clone,Debug,PartialEq,Eq)]
-struct Fingerprint{len:u64,modified:SystemTime,#[cfg(unix)]dev:u64,#[cfg(unix)]ino:u64}
+struct Fingerprint{len:u64,modified:SystemTime,#[cfg(unix)]dev:u64,#[cfg(unix)]ino:u64,#[cfg(unix)]ctime:i64,#[cfg(unix)]ctime_nsec:i64}
 fn fingerprint(path:&Path)->Result<Fingerprint>{
     let m=fs::metadata(path)?;ensure!(m.is_file(),"invalid vector archive");
     // A published archive never has a writer journal/WAL. Do not silently
     // attach stale or operator-mutated sidecars to an immutable snapshot.
     for suffix in ["-wal","-shm","-journal"]{
-        let mut p=path.as_os_str().to_os_string();p.push(suffix);ensure!(!Path::new(&p).exists(),"vector archive has writer sidecar");
+        let mut p=path.as_os_str().to_os_string();p.push(suffix);ensure!(matches!(fs::symlink_metadata(&p),Err(e) if e.kind()==std::io::ErrorKind::NotFound),"vector archive has writer sidecar");
     }
     #[cfg(unix)]use std::os::unix::fs::MetadataExt;
-    Ok(Fingerprint{len:m.len(),modified:m.modified()?,#[cfg(unix)]dev:m.dev(),#[cfg(unix)]ino:m.ino()})
+    Ok(Fingerprint{len:m.len(),modified:m.modified()?,#[cfg(unix)]dev:m.dev(),#[cfg(unix)]ino:m.ino(),#[cfg(unix)]ctime:m.ctime(),#[cfg(unix)]ctime_nsec:m.ctime_nsec()})
 }
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 enum Schema{Flat,Normalized}
@@ -91,7 +91,7 @@ fn revision(key:&Fingerprint)->String{
  let mut h=Sha256::new();h.update(b"external-mbtiles-file-v1");h.update(key.len.to_le_bytes());
  let elapsed=key.modified.duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
  h.update(elapsed.as_secs().to_le_bytes());h.update(elapsed.subsec_nanos().to_le_bytes());
- #[cfg(unix)]{h.update(key.dev.to_le_bytes());h.update(key.ino.to_le_bytes());}
+ #[cfg(unix)]{h.update(key.dev.to_le_bytes());h.update(key.ino.to_le_bytes());h.update(key.ctime.to_le_bytes());h.update(key.ctime_nsec.to_le_bytes());}
  h.finalize().iter().map(|b|format!("{b:02x}")).collect::<String>()
 }
 pub(super) fn verify_revision(path:&Path,expected:&str)->Result<()>{
@@ -334,8 +334,15 @@ pub(super) async fn inspect(path:&Path,settings:&Settings)->Result<Metadata>{
 }
 pub(super) async fn discover(path:&Path)->Result<super::ArchiveDiscovery>{
  let p=path_ok(path,false)?;let permit=permit().await?;
- tokio::task::spawn_blocking(move||{
-  let _permit=permit;let lease=Lease::get(&p)?;let c=lease.conn();let m=c.metadata.as_ref().context("missing MBTiles metadata")?;
+ tokio::task::spawn_blocking(move||{let _permit=permit;discover_inner(&p)}).await?
+}
+pub(super) fn discover_blocking(path:&Path)->Result<super::ArchiveDiscovery>{
+ let p=path_ok(path,false)?;
+ let _permit=PERMITS.get_or_init(||Arc::new(tokio::sync::Semaphore::new(16))).clone().try_acquire_owned().context("MBTiles metadata reader busy")?;
+ discover_inner(&p)
+}
+fn discover_inner(p:&Path)->Result<super::ArchiveDiscovery>{
+  let lease=Lease::get(p)?;let c=lease.conn();let m=c.metadata.as_ref().context("missing MBTiles metadata")?;
   let format=m.get("format").and_then(Value::as_str).context("missing MBTiles format")?.to_ascii_lowercase();
   let title=m.get("name").and_then(Value::as_str).filter(|s|valid_name(s)).map(str::to_owned);
   let discovery=if format=="pbf"{
@@ -372,7 +379,6 @@ pub(super) async fn discover(path:&Path)->Result<super::ArchiveDiscovery>{
    super::ArchiveDiscovery::Raster{title,metadata:super::RasterMetadata{format,min_zoom:lo,max_zoom:hi,bounds,tile_size:img.width(),xyz:scheme.eq_ignore_ascii_case("xyz"),revision:revision(&lease.key)}}
   }else{bail!("unsupported MBTiles format")};
   lease.finish()?;Ok(discovery)
- }).await?
 }
 // Counts: nontransparent present, fully transparent present, missing within
 // declared/unknown coverage, outside declared/native coverage. A transparent

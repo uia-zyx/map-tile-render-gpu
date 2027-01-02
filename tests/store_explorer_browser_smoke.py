@@ -42,6 +42,7 @@ def store_file(path,name,kind,ready=True):
  token='store:'+path;return dict(id=token,path=token,name=name,kind=kind,size_bytes=32768,ready=ready,import_required=not ready)
 original_store=[store_file('vector/city.geojson','city.geojson','geojson'), store_file('vector/parks.geojson','parks.geojson','geojson'),store_file('raster/terrain.tif','terrain.tif','geotiff'),store_file('vector/world.osm.pbf','world.osm.pbf','osm_pbf',False)]
 original_store.append(store_file("data/новая карта & sample.pbf","новая карта & sample.pbf",'osm_pbf',False))
+original_store.append(store_file('data/ready.mbtiles','ready.mbtiles','mbtiles'))
 original_store += [store_file(f'data/batch/item-{i:02}.geojson',f'item-{i:02}.geojson','geojson') for i in range(30)]
 store=copy.deepcopy(original_store)
 def route(r):
@@ -150,6 +151,12 @@ with sync_playwright() as pw:
   assert any(call[0]=='PUT' and any(x.get('path')=='store:vector/city.geojson' for x in call[1]['sources']) and any(x.get('source_id')=='city' for x in call[1]['nodes']) for call in calls),calls
   e=p.get_by_role('region',name='Хранилище файлов');e.get_by_role('button',name='vector',exact=False).click();e.get_by_role('button',name='city.geojson',exact=False).click()
   assert e.get_by_role('button',name='Добавить в проект').is_disabled()
+  e.get_by_role('textbox',name='Поиск файлов').fill('ready.mbtiles');e.get_by_role('button',name='ready.mbtiles',exact=False).click()
+  assert e.get_by_text('Растровый архив проверяется при подключении',exact=False).is_visible()
+  p.screenshot(path=str(out/f'{width}-shared-mbtiles.png'))
+  e.get_by_role('button',name='Добавить в проект').click();p.wait_for_function("()=>document.body.textContent.includes('Изменения сохранены.')")
+  assert any(call[0]=='PUT' and any(x.get('path')=='store:data/ready.mbtiles' for x in call[1]['sources']) and any(x.get('source_id')=='ready' for x in call[1]['nodes']) for call in calls),calls
+  e=p.get_by_role('region',name='Хранилище файлов')
   e.get_by_role('textbox',name='Поиск файлов').fill('новая карта');e.get_by_role('button',name='новая карта & sample.pbf',exact=False).click()
   e.get_by_role('button',name='Проверить импорт').click();command=e.get_by_label('Команда запуска');command.wait_for()
   from base64 import urlsafe_b64decode
