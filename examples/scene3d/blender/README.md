@@ -27,11 +27,27 @@ Cycles device choices: CPU, CUDA, OptiX, HIP, oneAPI, Metal (only if supported b
 
 Both engines receive identical local geometry, materials, orthographic camera, sun, background and tone mapping. `--view nadir` looks straight down; `--view oblique` tilts the camera. The image is an illustrative render, **not an observed satellite image**. Camera fitting is to the exported geometry bounds, not yet georeferenced pixel-exact to RustMap PNG tile bounds. The input GLB's provenance and SHA-256, bounds, geometry counts, device selection, render elapsed time and camera are stored in `comparison.json`. Partial failures are recorded; a failed engine returns nonzero. Its companion PNG JSON records settings. Engine timing excludes Blender launch but includes writing the PNG; no physical GPU benchmark is implied.
 
+## Local job with cache and provenance
+
+If RustMap is running on the same computer, you can skip exporting the GLB by hand. This experimental **local CLI**, not a public HTTP worker, accepts XYZ tile coordinates, an optional project slug, selected layer IDs, and a DEM selector. It only connects to `127.0.0.1` and builds the exact Live3D endpoint internally. No arbitrary URL, remote file path, proxy or redirect is accepted; the server must return a self-contained RustMap GLB. Use a private job directory you control.
+
+```sh
+python examples/scene3d/blender/local_job.py 16 34119 23896 --port 8082 \
+  --project scene-natural --job-root ./blender-jobs --engine cycles \
+  --cycles-device cpu --size 512 --samples 16 --view oblique --no-denoise
+```
+
+Substitute actual project/XYZ values; omit `--project` for the default unscoped server. Use `--layer forest --layer buildings` to select named layers, and `--dem off`, `--dem auto` (default project choice), or `--dem registry:regional-dem`. Select the existing scene project for style; the current GLB exporter does not export the PNG-only weather/sensor effects. `--engine both` compares Cycles and EEVEE; `--cycles-device optix` is explicit GPU selection and will fail, not silently use the CPU, if unavailable.
+
+A successful job publishes its directory atomically only after the requested engine(s) finish: `scene.glb`, `manifest.json`, `render.log`, and `result/{cycles,eevee}.png` with per-render JSON. The manifest contains the source tile request, exact GLB SHA-256, server terrain headers, source provenance, Blender/version/binary and script hashes, render settings, and output checksums. The CLI reports `rendered` or `cache-hit` with the directory. It always fetches the source again to detect changes; CPU Cycles may reuse a complete checksum-verified local render of the same identity. Changing a render setting or source bytes creates a different identity. Use `--fresh` to force a new job after changes to local system libraries/hardware. EEVEE and explicit GPU jobs retain identities but are not reused until graphics adapter/driver identity can be attested. Never share this job directory with an untrusted process.
+
+`--max-glb-mib` controls transfer capacity (default 512 MiB), `--fetch-timeout` controls GLB transfer, and `--render-timeout` controls each engine subprocess (default 3600 seconds). Exceeding capacity or timing out fails the job without publishing a successful cache entry; geometry is never silently trimmed. Disk and memory usage still depend on the scene. The job runner deliberately does not implement a public endpoint, permission delegation, GPU job queue, or automatic eviction. Existing offline `render.py` remains available for a specific local GLB.
+
 ## Instancing and eventual UI integration
 
 The current RustMap GLB exporter emits one baked mesh with material groups; this deliberately preserves geometry but does **not** make new instances out of that mesh. Blender's glTF importer supports `EXT_mesh_gpu_instancing` as shared mesh data. A next step is to extend the native exporter to emit stable reusable asset meshes and instance transforms for repeated tree, shrub and vehicle geometry (keep individually shaped buildings/roads/relief untouched). Record source attribution and synthetic-object flags; verify counts and silhouette equivalence before replacing the baked path. This avoids trying to infer object identity from triangulated output. The current comparison reports source faces, object count and unique meshes rather than claiming memory savings.
 
-Do not add an online toggle until a worker contract is established: fixed local scene manifest, controlled Blender subprocess (no arbitrary script/file paths), private job directories, bounded scheduling by free system/device memory without silent content omission, cancellation/timeouts, GPU discovery and independent cache identity including engine/version/device/camera/samples/denoiser. Compare same exact world bounds and scene revision; preserve existing RustMap renderer as default. The current Live3D endpoint only supports zoom 11–22, so this experiment does not override zoom acceptance or resolve detail missing from upstream geometry.
+The local CLI establishes a fixed local scene manifest, controlled Blender subprocess, private job directories, deadlines and independent cache identity. Do not add an online toggle until a server-side worker contract also includes authenticated job submission, bounded scheduling by free system/device memory without silent content omission, cancellation, GPU discovery, verified device/driver identity and cache eviction. Compare same exact world bounds and scene revision; preserve existing RustMap renderer as default. The current Live3D endpoint only supports zoom 11–22, so this experiment does not override zoom acceptance or resolve detail missing from upstream geometry.
 
 ## Official references
 

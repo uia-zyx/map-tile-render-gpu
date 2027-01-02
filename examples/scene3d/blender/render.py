@@ -7,6 +7,7 @@ from pathlib import Path
 import shutil
 import struct
 import subprocess
+import sys
 
 
 def inspect_glb(path):
@@ -46,9 +47,10 @@ def main():
     p.add_argument("--threads", type=int, default=min(4, os.cpu_count() or 1))
     p.add_argument("--view", choices=("nadir", "oblique"), default="nadir")
     p.add_argument("--no-denoise", action="store_true")
+    p.add_argument("--timeout", type=int, help="Optional maximum seconds for each Blender subprocess")
     a = p.parse_args()
-    if not 64 <= a.size <= 8192 or not 1 <= a.samples <= 4096 or a.threads < 1:
-        p.error("size 64–8192, samples 1–4096 and positive thread count")
+    if not 64 <= a.size <= 8192 or not 1 <= a.samples <= 4096 or a.threads < 1 or (a.timeout is not None and a.timeout < 1):
+        p.error("size 64–8192, samples 1–4096, positive thread count and timeout")
     source = a.source.resolve(strict=True)
     document = inspect_glb(source)
     blender = shutil.which("blender")
@@ -70,10 +72,16 @@ def main():
                    "--size", str(a.size), "--samples", str(a.samples), "--view", a.view]
         if a.no_denoise:
             command.append("--no-denoise")
-        proc = subprocess.run(command, cwd=output, check=False, env={**os.environ,
-                              "BLENDER_USER_CONFIG": str(output / "blender-config"),
-                              "XDG_CONFIG_HOME": str(output / "config"),
-                              "XDG_CACHE_HOME": str(output / "cache")})
+        try:
+            proc = subprocess.run(command, cwd=output, check=False, timeout=a.timeout, env={**os.environ,
+                                  "BLENDER_USER_CONFIG": str(output / "blender-config"),
+                                  "XDG_CONFIG_HOME": str(output / "config"),
+                                  "XDG_CACHE_HOME": str(output / "cache")})
+        except subprocess.TimeoutExpired:
+            print(f"{engine}: render_timeout after {a.timeout} seconds", file=sys.stderr)
+            result["runs"][engine] = {"status": "failed", "reason": "render_timeout"}
+            (output / "comparison.json").write_text(json.dumps(result, indent=2) + "\n")
+            continue
         meta = Path(str(target) + ".json")
         if proc.returncode or not target.is_file() or not meta.is_file():
             result["runs"][engine] = {"status": "failed", "exit_code": proc.returncode}
