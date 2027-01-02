@@ -2388,7 +2388,13 @@ impl Scene {
         let mut raster=None;
         let mut count=0usize;
         let mut paint=|vertices:&[Vertex]|->Result<()>{
-            if raster.is_none(){raster=Some(crate::cpu_raster::OrderedCpuRaster::new(tile.size())?);}
+            if raster.is_none(){
+                raster=Some(crate::cpu_raster::OrderedCpuRaster::new(tile.size()).map_err(|e|->anyhow::Error{
+                    if e.kind()==std::io::ErrorKind::OutOfMemory{
+                        crate::render_failure::RenderWorkLimit("geometry_budget","insufficient memory for ordered CPU samples").into()
+                    }else{e.into()}
+                })?);
+            }
             raster.as_mut().unwrap().paint(vertices);
             count=count.saturating_add(vertices.len());
             Ok(())

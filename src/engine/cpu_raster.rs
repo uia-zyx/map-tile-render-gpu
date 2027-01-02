@@ -241,18 +241,23 @@ pub fn cpu_viewport(vertices: &[Vertex], size: u32) -> std::io::Result<Vec<u8>> 
 }
 
 /// Ordered chunks paint the *same* floating-point multisample image.
- /// Resolve only once: alpha blending across chunk boundaries is identical
- /// to a single ordered triangle list, not composited 8-bit intermediate PNGs.
+/// Resolve only once: alpha blending across chunk boundaries is identical
+/// to a single ordered triangle list, not composited 8-bit intermediate PNGs.
 pub(crate) struct OrderedCpuRaster {
     size: usize,
     image: Vec<[f32; 4]>,
 }
 impl OrderedCpuRaster {
-    pub(crate) fn new(size: u32) -> anyhow::Result<Self> {
-        anyhow::ensure!(matches!(size, 256 | 512 | 1024), "unsupported CPU viewport size");
+    pub(crate) fn new(size: u32) -> std::io::Result<Self> {
+        if !matches!(size, 256 | 512 | 1024) {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "unsupported CPU viewport size"));
+        }
         let size = size as usize;
         let mut image = Vec::new();
-        image.try_reserve_exact(size * size * 4).map_err(|_| crate::render_failure::RenderWorkLimit("geometry_budget", "insufficient memory for ordered CPU samples"))?;
+        // Keep this module independent of server error types: the standalone
+        // optimized raster oracle compiles the very same source using rustc.
+        image.try_reserve_exact(size * size * 4).map_err(|_| std::io::Error::new(
+            std::io::ErrorKind::OutOfMemory, "insufficient memory for ordered CPU samples"))?;
         image.resize(size * size * 4, [0.; 4]);
         Ok(Self { size, image })
     }
@@ -770,6 +775,21 @@ mod tests {
 
     // Functional test uses only two representative skinny triangles and two
     // broad triangles. The full optimized benchmark is a separate CI step.
+    #[test]
+    fn ordered_raster_matches_independent_reference_across_chunks() {
+        let mut mesh = broad_mesh();
+        mesh.extend(skinny_mesh().into_iter().take(12));
+        let reference = reference::<false>(&mesh, &[]).0;
+        assert!(matches!(OrderedCpuRaster::new(1), Err(e) if e.kind() == std::io::ErrorKind::InvalidInput));
+        for batch in [3, 6, 15, 30] {
+            let mut raster = OrderedCpuRaster::new(SIZE).unwrap();
+            for chunk in mesh.chunks(batch) {
+                raster.paint(chunk);
+            }
+            assert_eq!(raster.finish(), reference);
+        }
+    }
+
     #[test]
     fn deterministic_work_reduction() {
         for (mesh, count) in [(skinny_mesh(), 6), (broad_mesh(), 6)] {
