@@ -179,22 +179,26 @@ pub fn canopy_reflectance(x:f64,y:f64,footprint:f64)->[f64;3]{
 /// Synthetic optical reflectance categories on original mapped polygons.
 #[repr(u8)]
 #[derive(Clone,Copy,Debug,Default,PartialEq,Eq,PartialOrd,Ord)]
-pub enum GroundProfile{#[default] None=0,Forest=1,Grass=2,Scrub=3,Sand=4,Mineral=5,Cropland=6}
+pub enum GroundProfile{#[default] None=0,Forest=1,Grass=2,Scrub=3,Sand=4,Mineral=5,Cropland=6,BareSoil=7,Wetland=8,Background=9,Settlement=10}
 impl GroundProfile{
- pub fn label(self)->&'static str{match self{Self::None=>"none",Self::Forest=>"forest",Self::Grass=>"grass/meadow",Self::Scrub=>"scrub/heath",Self::Sand=>"sand/beach",Self::Mineral=>"bare rock/scree",Self::Cropland=>"agricultural land"}}
- pub fn mapped(category:Option<&str>,natural:Option<&str>,landuse:Option<&str>)->Self{
-  // Explicit forest/water tags are never converted to an alternate surface
-  // merely because a redundant category has an inconsistent value.
-  if matches!(natural,Some("wood"|"water"|"wetland"|"bay"|"glacier"))||matches!(landuse,Some("forest"|"reservoir"|"basin")){return Self::None}
+ pub fn label(self)->&'static str{match self{Self::None=>"none",Self::Forest=>"forest",Self::Grass=>"grass/meadow",Self::Scrub=>"scrub/heath",Self::Sand=>"sand/beach",Self::Mineral=>"bare rock/scree",Self::Cropland=>"agricultural land",Self::BareSoil=>"bare soil",Self::Wetland=>"wetland",Self::Background=>"unclassified backdrop",Self::Settlement=>"settlement ground"}}
+ pub fn mapped(category:Option<&str>,natural:Option<&str>,landuse:Option<&str>)->Self{Self::mapped_with_surface(category,natural,landuse,None)}
+ pub fn mapped_with_surface(category:Option<&str>,natural:Option<&str>,landuse:Option<&str>,surface:Option<&str>)->Self{
+  // Preserve explicit water, glacier and forest tags over inconsistent
+  // redundant categories. Wetland is a distinct mapped class, not open water.
+  if matches!(natural,Some("wood"|"water"|"bay"|"glacier"))||matches!(landuse,Some("forest"|"reservoir"|"basin")){return Self::None}
+  if natural==Some("wetland")||category==Some("wetland"){return Self::Wetland}
   let classify=|tag|match tag{
-   Some("grassland"|"grass"|"meadow")=>Self::Grass,
+   Some("grassland"|"grass"|"meadow"|"recreation_ground"|"park"|"garden"|"golf_course"|"village_green")=>Self::Grass,
    Some("scrub"|"heath"|"shrubbery")=>Self::Scrub,
    Some("sand"|"beach"|"dune")=>Self::Sand,
-   Some("bare_rock"|"scree"|"shingle")=>Self::Mineral,
+   Some("bare_rock"|"scree"|"shingle"|"quarry"|"rock")=>Self::Mineral,
    Some("farmland"|"orchard"|"vineyard"|"plant_nursery"|"allotments")=>Self::Cropland,
+   Some("bare_earth"|"earth"|"dirt"|"ground"|"soil"|"mud"|"construction")=>Self::BareSoil,
+   Some("residential"|"industrial"|"commercial"|"retail"|"railway"|"brownfield"|"garages")=>Self::Settlement,
    _=>Self::None,
   };
-  [classify(natural),classify(landuse),classify(category)].into_iter().find(|p|*p!=Self::None).unwrap_or_default()
+  [classify(natural),classify(surface),classify(landuse),classify(category)].into_iter().find(|p|*p!=Self::None).unwrap_or_default()
  }
 }
 /// Subtle class-specific procedural albedo, never a measured crop boundary,
@@ -219,11 +223,23 @@ pub fn ground_reflectance(profile:GroundProfile,x:f64,y:f64,footprint:f64)->[f64
   let light=0.96+0.23*n+0.035*grad;
   return [light*(0.94+0.07*n),light*(1.05+0.04*n),light*(0.80+0.09*n)].map(|v|v.clamp(0.65,1.35));
  }
+ // Distinguish mapped surface classes with optical albedo, not inferred
+ // observed moisture, actual dark soil, or a cadastral soil map.
+ if profile==GroundProfile::BareSoil{
+  let light=0.76+0.40*smooth(-0.65,0.55,n)+0.08*grad;
+  return [light*(1.02+0.10*n),light*(0.90+0.06*n),light*(0.77+0.09*n)].map(|v|v.clamp(0.45,1.35));
+ }
+ if profile==GroundProfile::Wetland{
+  let light=0.69+0.30*smooth(-0.55,0.55,n)+0.06*grad;
+  return [light*0.88,light*1.03,light*0.84].map(|v|v.clamp(0.45,1.35));
+ }
  let (lighting,chroma)=match profile{
   GroundProfile::Grass=>(1.+0.21*n+0.045*grad,[0.055,-0.018,0.04]),
   GroundProfile::Scrub=>(0.91+0.27*smooth(-0.45,0.45,n)+0.085*grad,[0.065,-0.024,0.06]),
   GroundProfile::Sand=>(1.+0.12*n+0.025*grad,[0.028,0.008,-0.035]),
   GroundProfile::Mineral=>(1.+0.30*n+0.065*grad,[0.018,0.0,-0.025]),
+  GroundProfile::Background=>(0.95+0.25*n+0.045*grad,[0.035,0.015,-0.025]),
+  GroundProfile::Settlement=>(0.91+0.24*n+0.04*grad,[0.025,0.0,-0.025]),
   _=>unreachable!()
  };
  std::array::from_fn(|i|(lighting*(1.+chroma[i]*n)).clamp(0.65,1.35))
@@ -462,7 +478,11 @@ fn emit(opts:&AssetPlacement,p:[f64;2],z:u8,order:u32,hash:u64,tint:Option<[u8;3
  // Kenney vehicle long axis is local Y. Clockwise from north on the source
  // maps to clockwise XY rotation. Other point assets retain seeded orientation.
  let angle=heading.filter(|h|matches!(opts.asset,Asset::Sedan|Asset::Van)&&h.is_finite()&&(0.0..360.).contains(h)).map(|h|-h.to_radians()).unwrap_or_else(||unit(mix(hash^0x9876))*std::f64::consts::TAU);let(s,c)=angle.sin_cos();
- let coord=|v:[i16;3]|{let x=v[0] as f64/4096.*h;let y=v[1] as f64/4096.*h;
+ // The source sedan mesh has cartoon-short proportions. Preserve its
+ // height and width but bring the longitudinal silhouette to ~4.2 m for
+ // a 1.55 m sedan; the van's ~4.5 m shape already has realistic proportions.
+ let longitudinal=if opts.asset==Asset::Sedan{1.38}else{1.};
+ let coord=|v:[i16;3]|{let x=v[0] as f64/4096.*h;let y=v[1] as f64/4096.*h*longitudinal;
   [p[0]+x*c-y*s,p[1]+x*s+y*c,elevation+v[2] as f64/4096.*h]};
  let full=z>=opts.detail_zoom&&(!scatter||effective_spacing(opts,z)>=8.||z>=21);
  let col=|color:[u8;3]|if let Some(t)=tint{std::array::from_fn(|i|((u16::from(color[i])+u16::from(t[i]))/2) as u8)}else{color};
@@ -492,6 +512,38 @@ fn emit(opts:&AssetPlacement,p:[f64;2],z:u8,order:u32,hash:u64,tint:Option<[u8;3
     use super::building_material::{MaterialSurface,NightEmission};
     mesh.set_material_surface(mesh.triangles().len()-1,Some(MaterialSurface::emitter(NightEmission::StreetLamp)));
    }
+  }
+ }else if matches!(opts.asset,Asset::Sedan|Asset::Van){
+  // At z15–19 a physical car is small in the image. Keep the actual source
+  // bounds and roof paint with a deterministic 20-triangle car silhouette,
+  // rather than using the first palette slot (the source dark tire color)
+  // for an opaque box. The original licensed mesh returns at detail zoom.
+  let mut min=[i16::MAX;3];let mut max=[i16::MIN;3];
+  let mut roof_min=[i16::MAX;2];let mut roof_max=[i16::MIN;2];
+  for v in &model.vertices{
+   for i in 0..3{min[i]=min[i].min(v[i]);max[i]=max[i].max(v[i]);}
+   if v[2]>=2867{for i in 0..2{roof_min[i]=roof_min[i].min(v[i]);roof_max[i]=roof_max[i].max(v[i]);}}
+  }
+  // Weighted by actual horizontal upper-face area, not model palette order.
+  let mut sum=[0.;3];let mut area=0.;
+  for f in &model.faces{
+   let [a,b,c]=[model.vertices[f[0] as usize],model.vertices[f[1] as usize],model.vertices[f[2] as usize]];
+   if a[2].min(b[2]).min(c[2])<2867{continue}
+   let dx=f64::from(b[0])-f64::from(a[0]);let dy=f64::from(b[1])-f64::from(a[1]);let ux=f64::from(c[0])-f64::from(a[0]);let uy=f64::from(c[1])-f64::from(a[1]);
+   let weight=(dx*uy-dy*ux).abs();area+=weight;
+   for i in 0..3{sum[i]+=weight*f64::from(model.colors[f[3] as usize][i]);}
+  }
+  let body=col(if area>0.{sum.map(|v|(v/area).round().clamp(0.,255.)as u8)}else{model.colors[0]});
+  let window=col([105,119,131]);
+  let body_height=2458; // approximately 60 percent of normalized model height
+  let ring=|lo:[i16;2],hi:[i16;2],z|[coord([lo[0],lo[1],z]),coord([hi[0],lo[1],z]),coord([hi[0],hi[1],z]),coord([lo[0],hi[1],z])];
+  let lower=[min[0],min[1]];let upper=[max[0],max[1]];
+  let base=ring(lower,upper,0);let belt=ring(lower,upper,body_height);
+  let glass_base=ring([roof_min[0].saturating_sub(160).max(lower[0]),roof_min[1].saturating_sub(340).max(lower[1])],[roof_max[0].saturating_add(160).min(upper[0]),roof_max[1].saturating_add(340).min(upper[1])],body_height);
+  let top=ring(roof_min,roof_max,4096);
+  for (low,high,color) in [(base,belt,body),(glass_base,top,window)]{
+   for i in 0..4{let j=(i+1)%4;mesh.triangle([low[i],low[j],high[j]],color,order,true)?;mesh.triangle([low[i],high[j],high[i]],color,order,true)?;}
+   mesh.triangle([high[0],high[1],high[2]],body,order,true)?;mesh.triangle([high[0],high[2],high[3]],body,order,true)?;
   }
  }else{
   // Simplified oriented bounding box; actual imported mesh replaces it at
@@ -717,6 +769,19 @@ mod tests{
   assert!(m.triangles().iter().all(|t|t.vertices.iter().all(|v|v[2]>=5.&&v[2]<=6.47)));
   assert!(m.triangles().iter().map(|t|t.color).collect::<HashSet<_>>().len()>10);
  }
+ #[test]fn low_zoom_vehicle_uses_roof_paint_and_true_proportions(){
+  let opts=AssetPlacement{asset:Asset::Sedan,placement:Placement::Points,min_zoom:15,detail_zoom:20,height_m:1.55,..Default::default()};
+  let mut m=Mesh::default();let mut b=PlacementBudget::default();
+  assert!(b.point_grounded_heading(&opts,[0.,0.],15,1,None,&mut m,Some(&|_|Some(5.)),Some(90.)).unwrap());
+  assert_eq!(m.triangles().len(),20);
+  let xy:Vec<_>=m.triangles().iter().flat_map(|t|t.vertices).collect();
+  let length=xy.iter().map(|p|p[0]).fold(f64::NEG_INFINITY,f64::max)-xy.iter().map(|p|p[0]).fold(f64::INFINITY,f64::min);
+  let width=xy.iter().map(|p|p[1]).fold(f64::NEG_INFINITY,f64::max)-xy.iter().map(|p|p[1]).fold(f64::INFINITY,f64::min);
+  assert!((4.1..4.3).contains(&length));assert!((1.7..1.9).contains(&width));
+  assert!(xy.iter().all(|p|p[2]>=5.&&p[2]<=6.55));
+  let roofs:Vec<_>=m.triangles().iter().filter(|t|t.vertices.iter().all(|p|p[2]>6.5)).collect();
+  assert_eq!(roofs.len(),2);assert!(roofs.iter().all(|t|t.color[0]>200&&t.color[1]>90));
+ }
  #[test]fn source_vehicle_heading_aligns_long_axis(){
   let opts=AssetPlacement{asset:Asset::Sedan,placement:Placement::Points,min_zoom:15,detail_zoom:18,..Default::default()};
   let mut n=Mesh::default();let mut e=Mesh::default();let mut budget=PlacementBudget::default();
@@ -788,7 +853,11 @@ mod tests{
   assert_eq!(GroundProfile::mapped(None,Some("scree"),None),GroundProfile::Mineral);
   assert_eq!(GroundProfile::mapped(Some("scrub"),Some("wood"),None),GroundProfile::None);
   assert_eq!(GroundProfile::mapped(Some("grass"),Some("water"),None),GroundProfile::None);
-  assert_eq!(GroundProfile::mapped(Some("residential"),None,None),GroundProfile::None);
+  assert_eq!(GroundProfile::mapped(Some("residential"),None,None),GroundProfile::Settlement);
+  assert_eq!(GroundProfile::mapped(None,Some("wetland"),None),GroundProfile::Wetland);
+  assert_eq!(GroundProfile::mapped_with_surface(None,None,Some("construction"),Some("mud")),GroundProfile::BareSoil);
+  assert_eq!(GroundProfile::mapped_with_surface(None,Some("water"),None,Some("mud")),GroundProfile::None);
+  assert_eq!(GroundProfile::mapped(Some("park"),None,None),GroundProfile::Grass);
   for tag in ["farmland","orchard","vineyard","plant_nursery","allotments"]{
    assert_eq!(GroundProfile::mapped(Some(tag),None,Some(tag)),GroundProfile::Cropland);
   }
@@ -797,7 +866,7 @@ mod tests{
   for z in [10,13,15]{
    let m=r::metres_per_pixel(z);
    let mut seen=std::collections::BTreeSet::new();
-   for profile in [GroundProfile::Grass,GroundProfile::Scrub,GroundProfile::Sand,GroundProfile::Mineral,GroundProfile::Cropland]{
+   for profile in [GroundProfile::Grass,GroundProfile::Scrub,GroundProfile::Sand,GroundProfile::Mineral,GroundProfile::Cropland,GroundProfile::BareSoil,GroundProfile::Wetland,GroundProfile::Background,GroundProfile::Settlement]{
     let samples=(0..128).map(|i|shade_ground(profile,[150,140,110],1001234.5+i as f64*m*3.1,-5001234.25+(i%17)as f64*m*4.3,m)).collect::<Vec<_>>();
     let colors=samples.iter().copied().collect::<std::collections::BTreeSet<_>>();
     assert!(colors.len()>10,"uniform or aliased ground at z{z}: {profile:?}");

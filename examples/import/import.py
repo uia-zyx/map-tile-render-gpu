@@ -473,6 +473,8 @@ def main():
     expected_generation=os.environ.get('RMS_BOOTSTRAP_EXPECTED_GENERATION','')
     if expected_generation and (not automatic or not re.fullmatch(r'[a-f0-9]{16}',expected_generation)):
         raise ValueError('Invalid Compose region selection guard')
+    dem_recovery=os.environ.get("RMS_BOOTSTRAP_DEM_RECOVERY")=="1"
+    if dem_recovery and not expected_generation:raise ValueError("DEM recovery requires the validated generation guard")
     mode=('replace' if expected_generation else 'append') if automatic else requested_mode
     analyze_target=bounded_int(os.environ.get("REGION_PG_ANALYZE_STATISTICS_TARGET","250"),"REGION_PG_ANALYZE_STATISTICS_TARGET",100,1000)
     phase_start=time.monotonic();timings={}
@@ -593,6 +595,8 @@ def main():
                                     if old_profile=="osmium" and not automatic else None)
                 retry_old_licence=retry_previous_dem_licence(old.get("terrain",{}),old["bbox"],settings)
                 retry_old_terrain=retry_old_licence or retry_previous_tile_cap(old.get("terrain",{}),old["bbox"],settings)
+                if dem_recovery and (not retry_old_terrain or len(old["inputs"])!=1 or not same_extent or source["sha256"]!=old["snapshot"]["sha256"] or source["region_bbox"]!=old["bbox"]):
+                    raise RuntimeError("Stale or changed DEM recovery selection; previous generation preserved")
                 # This one operator-approved setting change may keep a valid
                 # vector-only generation running until an explicit import.
                 reuse_exceptions={"render_mode","max_tiles","download_max_bytes"}
@@ -657,6 +661,7 @@ def main():
                     print("WARNING: automatic DEM unavailable for selected extent: "+dem_fallback+
                           ". Importing the complete vector snapshot without relief; no heights fabricated. "
                           "Set REGION_BBOX or use DEM_MODE=off. Re-run with selected DEM area to enable relief.",flush=True)
+                if dem_recovery and effective_settings["dem_mode"]!="auto":raise RuntimeError("DEM recovery must stage real automatic terrain; prior generation preserved")
                 if effective_settings["dem_mode"]=="auto":
                     cells=dem_tiles(bbox,effective_settings["max_tiles"])
                     print("Selected DEM cells:",[name for _,_,name in cells],flush=True)
@@ -732,7 +737,10 @@ def main():
                 osmium_thematic.validate_inventory(cur,schemas(g)[3],managed_inventory,contour_store.expected_relations(schemas(g)[2],terrain))
                 phase("reader_and_validation")
                 state={"render_mode":"direct","stage_seconds":timings,"generation":g,"inputs":inputs,"snapshot":snapshot,"bbox":bbox,"selected_input_union_bbox":source_union,"resources":{"pbf_limit_bytes":max_pbf,"node_store":node_store,"flat_nodes_estimate_bytes":flat_estimate,"pg_required_estimate_bytes":pg_required,"pg_measured_free_bytes":pg_available,"job_timeout_secs":job_seconds},"bbox_basis":"explicit REGION_BBOX" if override is not None else "union of input selected extents","settings":settings,"terrain":terrain,"merge":merge_stats,"inventory":managed_inventory}
-                if expected_generation or (old and old.get("example_project_scope")):state["example_project_scope"]=g
+                if dem_recovery:
+                    if old.get("example_project_scope"):state["example_project_scope"]=old["example_project_scope"]
+                    state["dem_recovery_from"]=old["generation"]
+                elif expected_generation or (old and old.get("example_project_scope")):state["example_project_scope"]=g
                 if contour_details:state["contours"]=contour_details
                 state["artifacts"]=artifact_records(folder,terrain,deadline)
                 osmium_details["style_routes"]=osmium_thematic.style_routes(json.loads((HERE/"config.json").read_text()))

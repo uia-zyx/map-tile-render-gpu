@@ -438,7 +438,7 @@ assert compat_mounts["/data/source.osm.pbf"]["read_only"]
 assert compat_mounts["/data-input"]["source"].replace("\\","/").endswith("/store/vector")
 assert environment(compat)["RMS_COMPAT_IMPORTER"]=="1"
 importer=environment(regional_import["services"]["importer"])
-assert importer["IMPORT_MODE"]=="auto" and importer["OSM_CACHE_MB"]=="auto" and importer["OSM_THREADS"]=="auto" and importer["DEM_ACCEPT_COPERNICUS_LICENSE"]=="0"
+assert importer["IMPORT_MODE"]=="auto" and importer["OSM_CACHE_MB"]=="auto" and importer["OSM_THREADS"]=="auto" and importer["DEM_ACCEPT_COPERNICUS_LICENSE"]=="1"
 assert environment(regional["services"]["db"])["REGION_PG_PROFILE"]=="auto"
 assert environment(regional["services"]["db"])["REGION_PG_STORAGE"]=="auto"
 assert environment(regional["services"]["db"])["REGION_PG_MAX_CONNECTIONS"]=="auto"

@@ -2,6 +2,7 @@
 import argparse
 import json
 import math
+import struct
 from pathlib import Path
 import sys
 import time
@@ -60,6 +61,228 @@ def configure_device(scene, engine, device):
     return {"selection": device, "devices": [d.name for d in devices]}
 
 
+
+# Only classified native GLB ground polygons receive this optional material
+# enhancement. Source geometry, measured imagery, mapped trees, leaf alpha
+# cutouts, roofs and water are not altered. World-aligned shader coordinates
+# restore the detail previously lost when a whole viewport was baked into
+# the single 258px glTF canopy/ground reflectance texture.
+GROUND_STYLES = {
+    # (fixed projected scale ladder, dark/light albedo multipliers, bump)
+    "forest": ((6, 18, 54, 162, 486, 1458), (0.24, 0.30, 0.22), (0.98, 1.0, 0.92), 0.65),
+    "grass/meadow": ((0.8, 2.4, 7.2, 21.6, 64.8, 194.4, 583.2, 1749.6), (0.46, 0.55, 0.39), (1.0, 0.99, 0.88), 0.12),
+    "scrub/heath": ((2, 6, 18, 54, 162, 486, 1458), (0.34, 0.40, 0.28), (1.0, 0.99, 0.88), 0.25),
+    "sand/beach": ((1, 3, 9, 27, 81, 243, 729, 2187), (0.66, 0.61, 0.51), (1.0, 0.99, 0.95), 0.08),
+    "bare rock/scree": ((1, 3, 9, 27, 81, 243, 729, 2187), (0.43, 0.44, 0.43), (1.0, 0.99, 0.96), 0.18),
+    "agricultural land": ((2, 6, 18, 54, 162, 486, 1458), (0.38, 0.34, 0.27), (1.0, 0.98, 0.91), 0.11),
+    "bare soil": ((0.8, 2.4, 7.2, 21.6, 64.8, 194.4, 583.2, 1749.6), (0.34, 0.30, 0.26), (1.0, 0.98, 0.91), 0.11),
+    "wetland": ((2, 6, 18, 54, 162, 486, 1458), (0.35, 0.40, 0.36), (0.98, 1.0, 0.90), 0.08),
+    "unclassified backdrop": ((3, 9, 27, 81, 243, 729, 2187), (0.68, 0.65, 0.61), (1.0, 0.99, 0.95), 0.06),
+    "settlement ground": ((2, 6, 18, 54, 162, 486, 1458), (0.66, 0.65, 0.62), (1.0, 0.99, 0.96), 0.06),
+}
+GROUND_PHOTOS = {
+    "grass/meadow": ("grass-rock.jpg", 16.0),
+    "scrub/heath": ("grass-rock.jpg", 16.0),
+    "bare soil": ("forest-ground.jpg", 8.0),
+    "agricultural land": ("forest-ground.jpg", 8.0),
+}
+
+
+def projected_ground_bounds(source):
+    """Read only the native binary GLB's bounded metadata (no external URI)."""
+    with Path(source).open("rb") as f:
+        header = f.read(20)
+        if len(header) != 20:
+            raise ValueError("Invalid projected ground GLB header")
+        magic, version, total, size, chunk = struct.unpack("<4sIII4s", header)
+        if magic != b"glTF" or version != 2 or total != Path(source).stat().st_size or chunk != b"JSON" or size > min(32 * 1024 * 1024, total - 20):
+            raise ValueError("Invalid projected ground GLB metadata")
+        document = json.loads(f.read(size))
+    projection = document.get("extras", {}).get("rustmapProjectedTile", {})
+    bounds = projection.get("sourceBounds")
+    if (projection.get("crs") != "EPSG:3857" or not isinstance(bounds, list) or len(bounds) != 4
+            or not all(isinstance(v, (int, float)) and math.isfinite(v) for v in bounds)
+            or not bounds[0] < bounds[2] or not bounds[1] < bounds[3]):
+        raise ValueError("Missing or invalid projected ground texture coordinates")
+    return bounds
+
+
+def ground_scale_pair(scales, footprint):
+    """Crossfade adjacent fixed sizes; no fine detail below visible pixels."""
+    if scales[0] >= footprint * 6:
+        return [(scales[0], 1.0)]
+    target = footprint * 6
+    for lower, upper in zip(scales, scales[1:]):
+        if target <= upper:
+            w = math.log(target / lower) / math.log(upper / lower)
+            w = max(0.0, min(1.0, w))
+            # Easing makes transitions continuous across render zooms.
+            w = w * w * (3 - 2 * w)
+            return [(s, wgt) for s, wgt in ((lower, 1-w), (upper, w)) if wgt > 1e-6]
+    return [(scales[-1], 1.0)]
+
+
+def ground_uv_transform(bounds, repeat, periodic=False):
+    # glTF texture uses a 1px gutter and 256px interior. Blender reverses
+    # glTF's vertical UV; v=1-(1+(north-y)/dy)/258. Reconstruct the original
+    # EPSG:3857 position even after non-nadir camera-space geometry shear.
+    w, s, e, n = bounds
+    dx, dy = (e-w)/256, (n-s)/256
+    origin = (w-dx, s-dy)
+    offset = tuple((v % repeat if periodic else v)/repeat for v in origin)
+    return (dx*258/repeat, dy*258/repeat, 0), (*offset, 0)
+
+
+def enhance_projected_ground(meshes, source, span, size):
+    # Use only recognized material extras actually imported on source meshes.
+    targets = {}
+    for obj in meshes:
+        for material in obj.data.materials:
+            if material is None or not material.use_nodes:
+                continue
+            profile = "forest" if material.get("rustmapSyntheticCanopy") is True else material.get("rustmapSyntheticGround")
+            if isinstance(profile, str) and profile in GROUND_STYLES:
+                targets[material.name] = (material, profile)
+    if not targets:
+        return {"mode": "original_glb", "classified_materials": 0}
+    bounds = projected_ground_bounds(source)
+    footprint = span / size
+    images = {}
+    reports = {}
+    for material, profile in targets.values():
+        scales, dark, light, bump_strength = GROUND_STYLES[profile]
+        weights = ground_scale_pair(scales, footprint)
+        tree = material.node_tree
+        nodes, links = tree.nodes, tree.links
+        bsdfs = [node for node in nodes if node.type == "BSDF_PRINCIPLED"]
+        if len(bsdfs) != 1:
+            raise ValueError("Expected one native classified ground BSDF")
+        bsdf = bsdfs[0]
+        base = bsdf.inputs["Base Color"]
+        if len(base.links) != 1:
+            raise ValueError("Missing native classified ground reflectance")
+        original = base.links[0].from_socket
+        uv = nodes.new("ShaderNodeTexCoord").outputs["UV"]
+
+        def coord(repeat, periodic=False):
+            scale, offset = ground_uv_transform(bounds, repeat, periodic)
+            mul = nodes.new("ShaderNodeVectorMath")
+            mul.operation = "MULTIPLY"
+            links.new(uv, mul.inputs[0])
+            mul.inputs[1].default_value = scale
+            add = nodes.new("ShaderNodeVectorMath")
+            add.operation = "ADD"
+            links.new(mul.outputs["Vector"], add.inputs[0])
+            add.inputs[1].default_value = offset
+            return add.outputs["Vector"]
+
+        def math_node(op, a, b):
+            node = nodes.new("ShaderNodeMath")
+            node.operation = op
+            for i, v in enumerate((a,b)):
+                if isinstance(v, (int,float)):
+                    node.inputs[i].default_value = v
+                else:
+                    links.new(v, node.inputs[i])
+            return node.outputs[0]
+
+        fac = None
+        for scale, weight in weights:
+            # Rounded, overlapping crown optical clumps (not tree positions).
+            # Other ground classes use smooth fractal albedo, never patch
+            # geometry or a supposed observed soil/crop boundary.
+            if profile == "forest":
+                noise = nodes.new("ShaderNodeTexVoronoi")
+                noise.voronoi_dimensions = "2D"
+                noise.feature = "F1"
+                noise.distance = "EUCLIDEAN"
+                field = noise.outputs["Distance"]
+            else:
+                noise = nodes.new("ShaderNodeTexNoise")
+                noise.noise_dimensions = "2D"
+                noise.inputs["Detail"].default_value = 1.5
+                noise.inputs["Roughness"].default_value = 0.55
+                field = noise.outputs["Fac"]
+            noise.inputs["Scale"].default_value = 1.0
+            links.new(coord(scale), noise.inputs["Vector"])
+            weighted = math_node("MULTIPLY", field, weight)
+            fac = weighted if fac is None else math_node("ADD", fac, weighted)
+
+        ramp = nodes.new("ShaderNodeValToRGB")
+        ramp.color_ramp.interpolation = "EASE"
+        ends = ramp.color_ramp.elements
+        if profile == "forest":
+            ends[0].position, ends[0].color = 0.23, (*light, 1)
+            ends[1].position, ends[1].color = 0.65, (*dark, 1)
+        else:
+            ends[0].position, ends[0].color = 0.29, (*dark, 1)
+            ends[1].position, ends[1].color = 0.71, (*light, 1)
+        links.new(fac, ramp.inputs["Fac"])
+        tint = nodes.new("ShaderNodeMixRGB")
+        tint.blend_type = "MULTIPLY"
+        tint.inputs[0].default_value = 1.0
+        links.new(original, tint.inputs[1])
+        links.new(ramp.outputs["Color"], tint.inputs[2])
+        color = tint.outputs["Color"]
+
+        asset_used = None
+        photo_status = "not_applicable"
+        photo = GROUND_PHOTOS.get(profile)
+        if photo:
+            filename, period = photo
+            # Fixed trusted CC0 derivative staged by the Rust worker, never
+            # a URL or arbitrary input path. At distant zoom its detail fades.
+            path = Path(__file__).with_name(filename)
+            f = max(0.0, min(1.0, (0.48 - footprint / period) / 0.28))
+            influence = 0.28*f*f*(3-2*f)
+            photo_status = "footprint_filtered" if influence <= 0.001 else "unavailable"
+            if path.is_file() and influence > 0.001:
+                if filename not in images:
+                    images[filename] = bpy.data.images.load(str(path), check_existing=True)
+                tex = nodes.new("ShaderNodeTexImage")
+                tex.image = images[filename]
+                tex.extension = "REPEAT"
+                tex.interpolation = "Linear"
+                links.new(coord(period, periodic=True), tex.inputs["Vector"])
+                bw = nodes.new("ShaderNodeRGBToBW")
+                links.new(tex.outputs["Color"], bw.inputs["Color"])
+                # Only a lightness multiplier, preserving the original
+                # classified/seasonal tint rather than replacing it with a
+                # repeated ground photo from another location.
+                factor = math_node("ADD", math_node("MULTIPLY", bw.outputs[0], 1.3), 0.60)
+                mix = nodes.new("ShaderNodeMixRGB")
+                mix.blend_type = "MULTIPLY"
+                mix.inputs[0].default_value = influence
+                links.new(color, mix.inputs[1])
+                links.new(factor, mix.inputs[2])
+                color = mix.outputs["Color"]
+                asset_used = filename
+                photo_status = "bundled_cc0"
+        links.new(color, base)
+
+        # A shading normal only: no displaced/made-up DEM, height or silhouette.
+        authored_normal = material.get("rustmapPbrNormalStrength", 0.5)
+        if not isinstance(authored_normal, (int, float)) or not math.isfinite(authored_normal) or not 0 <= authored_normal <= 4:
+            raise ValueError("Invalid native ground normal-strength")
+        if authored_normal > 0:
+            bump = nodes.new("ShaderNodeBump")
+            bump.inputs["Strength"].default_value = 0.24
+            bump.inputs["Distance"].default_value = bump_strength * authored_normal / 0.5
+            links.new(fac, bump.inputs["Height"])
+            normal = bsdf.inputs["Normal"]
+            if normal.is_linked:
+                links.new(normal.links[0].from_socket, bump.inputs["Normal"])
+            links.new(bump.outputs["Normal"], normal)
+        report = reports.setdefault(profile, {"materials": 0, "projected_scales_m": [scale for scale, _ in weights],
+                                               "source_asset": asset_used, "source_asset_status": photo_status,
+                                               "normal_strength_range": [authored_normal, authored_normal]})
+        report["materials"] += 1
+        report["normal_strength_range"][0] = min(report["normal_strength_range"][0], authored_normal)
+        report["normal_strength_range"][1] = max(report["normal_strength_range"][1], authored_normal)
+    return {"mode": "mapped-ground-procedural-optical-not-measured", "classified_materials": len(targets),
+            "projected_footprint_m": footprint, "profiles": reports}
+
+
 def main():
     a = arguments()
     started = time.monotonic()
@@ -99,6 +322,13 @@ def main():
                 obj.matrix_world = Matrix.Identity(4)
                 obj.data.update()
         bpy.context.view_layer.update()
+    ground_detail = (enhance_projected_ground(meshes, a.source, a.xyz_span, a.size)
+                     if a.xyz_span is not None and not a.xyz_empty else {"mode": "original_glb", "classified_materials": 0})
+    water_report = {"mode": "original_glb"}
+    if a.xyz_span is not None and not a.xyz_empty:
+        sys.path.insert(0,str(Path(__file__).parent))
+        from water_material import enhance_projected_water
+        water_report = enhance_projected_water(a.source,a.xyz_span,a.size,a.xyz_tilt,a.xyz_azimuth)
     bounds = [o.matrix_world @ Vector(v) for o in meshes for v in o.bound_box]
     if not bounds:
         bounds = [Vector((-a.xyz_span/2,-a.xyz_span/2,0)),Vector((a.xyz_span/2,a.xyz_span/2,0))]
@@ -166,7 +396,7 @@ def main():
                 "unique_mesh_vertices": sum(len(data.vertices) for data in source_meshes.values()),
                 "camera": {"view": a.view, "location": list(camera.location),
                            "rotation": list(camera.rotation_euler), "ortho_scale": camera.data.ortho_scale},
-                "source_bounds": [list(lo), list(hi)]}
+                "source_bounds": [list(lo), list(hi)], "ground_material_detail": ground_detail, "water": water_report}
     if a.xyz_span is not None:
         metadata["xyz_projection"] = {"crs":"EPSG:3857","span":a.xyz_span,"tilt":a.xyz_tilt,"azimuth":a.xyz_azimuth}
     before = time.monotonic()

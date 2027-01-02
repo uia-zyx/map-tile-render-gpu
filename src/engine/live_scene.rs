@@ -136,7 +136,7 @@ fn ground_texture(bounds:[f64;4],profile:super::scene_assets::GroundProfile)->Re
 pub struct Export {pub glb:Vec<u8>,pub tileset:Value,pub triangles:usize}
 pub fn export(mesh:&Mesh,bounds:[f64;4],content_uri:&str)->Result<Export>{export_with_reference(mesh,bounds,content_uri,0.)}
 pub fn export_with_reference(mesh:&Mesh,bounds:[f64;4],content_uri:&str,reference_m:f64)->Result<Export>{
- export_mode(mesh,bounds,content_uri,reference_m,None)
+ export_mode(mesh,bounds,content_uri,reference_m,None,None)
 }
 /// Local projected mesh for a ground-registered Blender tile, with source halo.
 /// Not an ECEF/3D Tiles resource; XYZ camera is fixed at the actual tile centre.
@@ -154,9 +154,18 @@ pub fn projected_capacity()->ProjectedCapacity{
  }
 }
 pub fn export_mercator(mesh:&Mesh,bounds:[f64;4],source_bounds:[f64;4],reference_m:f64,capacity:ProjectedCapacity)->Result<Export>{
- export_mode(mesh,bounds,"model.glb",reference_m,Some((source_bounds,capacity.glb_bytes)))
+ export_mode(mesh,bounds,"model.glb",reference_m,Some((source_bounds,capacity.glb_bytes)),None)
 }
-fn export_mode(mesh:&Mesh,bounds:[f64;4],content_uri:&str,reference_m:f64,projected:Option<([f64;4],usize)>)->Result<Export>{
+/// Pass the explicitly authored, validated layer material palette through to
+/// the same GLB used by Blender; keep legacy exporters and tests unchanged.
+pub fn export_mercator_with_materials(mesh:&Mesh,bounds:[f64;4],source_bounds:[f64;4],reference_m:f64,capacity:ProjectedCapacity,palette:&super::oblique_pbr::MaterialPalette)->Result<Export>{
+ export_mode(mesh,bounds,"model.glb",reference_m,Some((source_bounds,capacity.glb_bytes)),Some(palette))
+}
+pub fn export_with_reference_materials(mesh:&Mesh,bounds:[f64;4],content_uri:&str,reference_m:f64,palette:&super::oblique_pbr::MaterialPalette)->Result<Export>{
+ export_mode(mesh,bounds,content_uri,reference_m,None,Some(palette))
+}
+fn export_mode(mesh:&Mesh,bounds:[f64;4],content_uri:&str,reference_m:f64,projected:Option<([f64;4],usize)>,palette:Option<&super::oblique_pbr::MaterialPalette>)->Result<Export>{
+ if let Some(p)=palette{for m in p.values(){m.validate()?;}}
  if projected.is_none(){mesh.validate_standard_triangle_budget()?;}
  let max_bytes=projected.map(|(_,n)|n).unwrap_or(usize::MAX);
  let max_vertices=if projected.is_some(){max_bytes/44}else{MAX_VERTICES};
@@ -179,7 +188,7 @@ fn export_mode(mesh:&Mesh,bounds:[f64;4],content_uri:&str,reference_m:f64,projec
  // physical object: DEM draping deliberately marks overlays lit for shading.
  // Standard glTF readers need no proprietary extension to retain layer order.
  use super::scene_assets::GroundProfile;
- let mut groups:BTreeMap<(Option<u32>,Option<[u8;3]>,bool,Option<Profile>,GroundProfile,Option<&'static str>),Vec<_>>=BTreeMap::new();
+ let mut groups:BTreeMap<(Option<u32>,Option<[u8;3]>,bool,Option<Profile>,GroundProfile,Option<&'static str>,Option<u32>),Vec<_>>=BTreeMap::new();
  // Existing ground textures take precedence. Roof variants can have hundreds
  // of paint colors, so share a source texture only for genuinely opaque
  // normal imagery; otherwise preserve paint with bounded per-color textures.
@@ -210,11 +219,11 @@ fn export_mode(mesh:&Mesh,bounds:[f64;4],content_uri:&str,reference_m:f64,projec
    _ if mesh.is_roof(index)&&!mesh.material_surface(index).is_some_and(|s|s.kind==BuildingMaterial::Glass||s.night_emission!=NightEmission::Off)=>Some("roof"),
    _=>None,
   }};
-  groups.entry((draped.then_some(t.order.min(128)),image_color,leaf,skin,ground,season_surface)).or_default().push((index,t));
+  groups.entry((draped.then_some(t.order.min(128)),image_color,leaf,skin,ground,season_surface,palette.and_then(|p|p.contains_key(&t.order).then_some(t.order)))).or_default().push((index,t));
  }}
  let mut buffer=Vec::new();let mut views=Vec::new();let mut accessors=Vec::new();let mut primitives=Vec::new();let mut materials=Vec::new();let mut images=Vec::new();let mut textures=Vec::new();let mut image_by_color:BTreeMap<[u8;3],usize>=BTreeMap::new();let mut image_bytes=0usize;let mut leaf_texture_index=None;let mut ground_texture_indices:BTreeMap<GroundProfile,usize>=BTreeMap::new();let mut material_textures:BTreeMap<(&str,u8),[usize;3]>=BTreeMap::new();
  let(mut lo,mut hi)=([f64::INFINITY;3],[f64::NEG_INFINITY;3]);let mut count=0usize;
- for ((order,image_color,foliage,skin,ground,season_surface),group) in groups{
+ for ((order,image_color,foliage,skin,ground,season_surface,material_order),group) in groups{
   let canopy=ground!=GroundProfile::None;
   let photo=skin.filter(|(k,l)|*l>0&&source(*k).is_some());
   let mut pos=Vec::new();let mut norms=Vec::new();let mut colors=Vec::new();let mut uv=Vec::new();let(mut group_lo,mut group_hi)=([f64::INFINITY;3],[f64::NEG_INFINITY;3]);
@@ -312,11 +321,39 @@ fn export_mode(mesh:&Mesh,bounds:[f64;4],content_uri:&str,reference_m:f64,projec
    }
   }
   if let Some(surface)=season_surface{material["extras"]["rustmapSeasonSurface"]=json!(surface);}
+  if let Some(mut authored)=material_order.and_then(|o|palette.and_then(|p|p.get(&o))).copied(){
+   use super::oblique_pbr::{MaterialKind,PbrMaterial};
+   // A mapped wetland is not a water surface; an inherited water alias
+   // must not give its vegetation/soil specular open-water behavior.
+   if ground==GroundProfile::Wetland&&authored.kind==MaterialKind::Water{authored=PbrMaterial::preset(MaterialKind::Ground);}
+   let extras=&mut material["extras"];
+   extras["rustmapPbrKind"]=json!(authored.kind);
+   if image_color.is_some(){extras["rustmapMeasuredImagery"]=json!(true);}
+   extras["rustmapPbrNormalStrength"]=json!(authored.normal_strength);
+   extras["rustmapPbrAo"]=json!(authored.ao);
+   extras["rustmapPbrRoughness"]=json!(authored.roughness);
+   extras["rustmapPbrMetallic"]=json!(authored.metallic);
+   material["pbrMetallicRoughness"]["roughnessFactor"]=json!(authored.roughness);
+   material["pbrMetallicRoughness"]["metallicFactor"]=json!(authored.metallic);
+   if material.get("normalTexture").is_some(){material["normalTexture"]["scale"]=json!(authored.normal_strength);}
+   if material.get("occlusionTexture").is_some(){material["occlusionTexture"]["strength"]=json!(1.0-authored.ao);}
+   let peak=authored.emissive.into_iter().fold(1.0_f32,f32::max);
+   if authored.emissive.iter().any(|&v|v>0.){
+    material["emissiveFactor"]=json!(authored.emissive.map(|v|v/peak));
+    if peak>1.{material["extensions"]["KHR_materials_emissive_strength"]=json!({"emissiveStrength":peak});}
+   }
+   if authored.kind==MaterialKind::Unlit{material["extensions"]["KHR_materials_unlit"]=json!({});}
+  }
   materials.push(material);primitives.push(json!({"attributes":attrs,"material":mat}));
  }
  if count==0&&projected.is_none(){bail!("region has no supported 3D geometry")}
  if count==0{lo=[0.;3];hi=[0.;3];}
  let mut root=json!({"asset":{"version":"2.0","generator":"RustMap Studio · live experimental 3D"},"scene":0,"scenes":[{"nodes":[0]}],"nodes":[{"mesh":0}],"meshes":[{"primitives":primitives}],"materials":materials,"buffers":[{"byteLength":buffer.len()}],"bufferViews":views,"accessors":accessors,"extras":{"verticalReference":"source-relative vertices, source elevation reference restored in tileset; no independent ellipsoid datum correction","referenceMetres":reference_m,"cartographicDisplayBias":"2 centimetres per saved layer rank; none for physical terrain and raised objects"}});
+ let mut extensions=Vec::new();
+ for name in ["KHR_materials_emissive_strength","KHR_materials_unlit"]{
+  if root["materials"].as_array().is_some_and(|m|m.iter().any(|v|v["extensions"].get(name).is_some())){extensions.push(name);}
+ }
+ if !extensions.is_empty(){root["extensionsUsed"]=json!(extensions);}
  if count==0{root["scenes"]=json!([{"nodes":[]}]);for key in ["nodes","meshes","materials","buffers","bufferViews","accessors"]{root.as_object_mut().unwrap().remove(key);}}
  if projected.is_some(){root["extras"]["rustmapProjectedTile"]=json!({"crs":"EPSG:3857","bounds":bounds,"sourceBounds":clip_bounds});}
  if !textures.is_empty(){root["images"]=json!(images);root["textures"]=json!(textures);root["samplers"]=json!([{"magFilter":9729,"minFilter":9987,"wrapS":33071,"wrapT":33071},{"magFilter":9729,"minFilter":9987,"wrapS":10497,"wrapT":10497}]);if !image_by_color.is_empty(){root["extras"]["imagery"]=json!("georeferenced raster projected on measured terrain; optional source-colored roofs; not synthetic satellite");}if leaf_texture_index.is_some(){root["extras"]["foliage"]=json!("Alpha-tested photographed leaf atlas; illustrative canopy, not surveyed species");}}
@@ -334,6 +371,28 @@ fn export_mode(mesh:&Mesh,bounds:[f64;4],content_uri:&str,reference_m:f64,projec
  Ok(Export{glb,tileset,triangles:count/3})
 }
 #[cfg(test)]mod tests{use super::*;
+ #[test]fn authored_layer_materials_survive_projected_glb_without_merging_layers(){
+  use super::super::{oblique_pbr::{MaterialKind,MaterialPalette,PbrMaterial},scene_assets::GroundProfile};
+  let mut m=Mesh::default();
+  for (i,order) in [1,2,3].into_iter().enumerate(){let x=i as f64*2.;m.triangle([[x,0.,0.],[x+1.,0.,0.],[x,1.,0.]],[70,80,90],order,true).unwrap();}
+  m.set_ground_profile(2,GroundProfile::Wetland);
+  let mut water=PbrMaterial::preset(MaterialKind::Water);water.roughness=0.37;water.normal_strength=1.6;water.ao=0.8;
+  let mut asphalt=PbrMaterial::preset(MaterialKind::Asphalt);asphalt.metallic=0.2;asphalt.emissive=[2.,0.5,0.];
+  let p=MaterialPalette::from([(1,water),(2,asphalt),(3,water)]);
+  let cap=ProjectedCapacity{mesh_bytes:8*1024*1024,glb_bytes:8*1024*1024};
+  let e=export_mercator_with_materials(&m,[-1.,-1.,6.,3.],[-1.,-1.,6.,3.],0.,cap,&p).unwrap();
+  assert_eq!(e.triangles,3);
+  let len=u32::from_le_bytes(e.glb[12..16].try_into().unwrap())as usize;let j:Value=serde_json::from_slice(&e.glb[20..20+len]).unwrap();
+  let materials=j["materials"].as_array().unwrap();assert_eq!(materials.len(),3);
+  let w=materials.iter().find(|m|m["extras"]["rustmapPbrKind"]=="water").unwrap();
+  let near=|v:&Value,n:f64|assert!((v.as_f64().unwrap()-n).abs()<1e-6);
+  near(&w["pbrMetallicRoughness"]["roughnessFactor"],0.37);near(&w["extras"]["rustmapPbrNormalStrength"],1.6);near(&w["extras"]["rustmapPbrAo"],0.8);
+  let a=materials.iter().find(|m|m["extras"]["rustmapPbrKind"]=="asphalt").unwrap();near(&a["pbrMetallicRoughness"]["metallicFactor"],0.2);near(&a["extensions"]["KHR_materials_emissive_strength"]["emissiveStrength"],2.);assert_eq!(a["emissiveFactor"],json!([1.,0.25,0.]));
+  let wet=materials.iter().find(|m|m["extras"]["rustmapSyntheticGround"]=="wetland").unwrap();assert_eq!(wet["extras"]["rustmapPbrKind"],"ground");
+  assert!(j["extensionsUsed"].as_array().unwrap().contains(&json!("KHR_materials_emissive_strength")));
+  assert_eq!(m.triangles().len(),3);
+ }
+
  #[test]fn clips_and_exports_valid_glb(){let mut m=Mesh::default();m.triangle([[-10.,0.,0.],[8.,0.,0.],[0.,12.,4.]],[180,120,0],1,true).unwrap();let a=export(&m,[-5.,-5.,5.,5.],"model.glb").unwrap();assert_eq!(&a.glb[..4],b"glTF");assert_eq!(u32::from_le_bytes(a.glb[8..12].try_into().unwrap())as usize,a.glb.len());assert!(a.triangles>=2);assert_eq!(a.tileset["asset"]["version"],"1.1");assert_eq!(a.tileset["root"]["transform"][12],R);assert!(export(&m,[-1e6,-1e6,1e6,1e6],"model.glb").is_err());}
  #[test]fn flat_road_glb_normals_face_up_without_changing_pickable_geometry(){
   let mut m=Mesh::default();m.road(&[[-40.,0.],[0.,0.],[45.,20.]],8.,[170,120,70],1).unwrap();

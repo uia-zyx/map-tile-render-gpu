@@ -75,7 +75,7 @@ class ReadyProjectTests(unittest.TestCase):
     self.assertEqual(byid['lamps']['style']['scene3d']['assets']['min_zoom'],15)
     for id in ('illustrative-park-trees','illustrative-sedans','illustrative-vans'):
         self.assertFalse(byid[id]['style']['scene3d'].get('source_detail',False))
-        self.assertGreaterEqual(byid[id]['style']['scene3d']['assets']['min_zoom'],17)
+        self.assertGreaterEqual(byid[id]['style']['scene3d']['assets']['min_zoom'],15 if id.startswith('illustrative-') and id.endswith(('sedans','vans')) else 17)
     draft={'title':'Configured','sources':[{'kind':'configured','id':l['id'],'layer_id':l['id']} for l in raw], 'nodes':[dict(copy.deepcopy(l),kind='layer',source_id=l['id']) for l in raw]}
     def geometry(d):
         nodes=copy.deepcopy(d['nodes']);nodes=[n for g in nodes for n in g['children']]

@@ -158,6 +158,8 @@ class ReleaseTests(unittest.TestCase):
         self.assertFalse(rel.allowed_path("examples/.env",True))
         self.assertFalse(rel.allowed_path("examples/store/vector/region.osm.pbf",True))
         self.assertTrue(rel.allowed_path("examples/scene3d/blender/render_glb.py",False))
+        self.assertTrue(rel.allowed_path("examples/scene3d/blender/water_material.py",False))
+        self.assertFalse(rel.allowed_path("examples/scene3d/blender/water_material.py",True))
         self.assertFalse(rel.allowed_path("examples/scene3d/blender/render_glb.py",True))
         self.assertFalse(rel.allowed_path("examples/scene3d/blender/local_job.py",False))
 

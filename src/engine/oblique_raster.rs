@@ -228,7 +228,8 @@ impl Mesh {
                 GroundProfile::Grass=>SeasonSurface::Grass,
                 GroundProfile::Scrub=>SeasonSurface::Scrub,
                 GroundProfile::Cropland=>SeasonSurface::Cropland,
-                GroundProfile::Sand|GroundProfile::Mineral=>SeasonSurface::BareGround,
+                GroundProfile::Sand|GroundProfile::Mineral|GroundProfile::BareSoil|GroundProfile::Background|GroundProfile::Settlement=>SeasonSurface::BareGround,
+                GroundProfile::Wetland=>SeasonSurface::Scrub,
                 GroundProfile::None if self.foliage_face(i)!=FoliageFace::None=>match self.foliage_face(i){
                     FoliageFace::SolidEvergreen=>{
                         let n=normal(t.vertices);let l=n[0].hypot(n[1]).hypot(n[2]);

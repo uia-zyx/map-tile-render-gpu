@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import tempfile
+import subprocess
 import types
 import unittest
 from unittest.mock import patch, Mock
@@ -29,6 +30,38 @@ class TestBootstrap(unittest.TestCase):
         self.history=patch.object(bootstrap,"reactivate_previous",return_value=None);self.reactivate=self.history.start();self.addCleanup(self.history.stop)
         FAKE_IMPORTER.main.reset_mock()
         FAKE_STORE.prepare_assets.reset_mock()
+
+    def test_recovery_renderer_keeps_project_directory_and_rotates_data_epoch(self):
+        # Execute the real entrypoint with only absolute container paths
+        # redirected into a fixture; never start the renderer itself.
+        g="b"*16;old="a"*16;digest="f"*64
+        generations=self.root/"generations";folder=generations/g
+        (folder/"style").mkdir(parents=True)
+        (generations/"active").write_text(g)
+        (folder/"source.sha256").write_text(digest)
+        (folder/"source.json").write_text(json.dumps({"sha256":digest}))
+        (folder/"dem-registry.json").write_text("[]")
+        (folder/"style"/"config.json").write_text('{"layers":[1]}')
+        manifest={"generation":g,"snapshot":{"sha256":digest},"terrain":{"mode":"auto"},"dem_recovery_from":old,"example_project_scope":old}
+        m=folder/"manifest.json";m.write_text(json.dumps(manifest))
+        project_base=self.root/"projects";edited=project_base/".regions"/old/"edited-project.json"
+        edited.parent.mkdir(parents=True);edited.write_text("user settings")
+        stub=self.root/"map-entrypoint";stub.write_text('#!/bin/sh\nprintf "%s\\n%s\\n%s\\n" "$MAP_PROJECTS_DIR" "$MAP_SOURCE_REVISION" "$MAP_TEGOLA_REGIONAL_EXPORT_SCOPE"\n');stub.chmod(0o755)
+        actual=Path(__file__).resolve().parents[1]/"scripts"/"renderer-entrypoint.sh"
+        redirected=actual.read_text().replace("/generations",str(generations)).replace("/usr/local/bin/map-entrypoint",str(stub))
+        script=self.root/"renderer.sh";script.write_text(redirected)
+        env={**os.environ,"MAP_PROJECTS_DIR":str(project_base)}
+        result=subprocess.run(["sh",str(script)],env=env,capture_output=True,text=True,check=True)
+        self.assertEqual(result.stdout.strip().splitlines(),[str(edited.parent),"regional-"+g,old])
+        self.assertEqual(edited.read_text(),"user settings")
+        self.assertFalse((project_base/".regions"/g).exists())
+        m.write_text(json.dumps({**manifest,"dem_recovery_from":"c"*16}))
+        result=subprocess.run(["sh",str(script)],env=env,capture_output=True,text=True)
+        self.assertNotEqual(result.returncode,0)
+        self.assertIn("invalid regional project scope",result.stderr)
+        m.write_text(json.dumps({k:v for k,v in manifest.items() if k not in {"dem_recovery_from","example_project_scope"}}))
+        result=subprocess.run(["sh",str(script)],env=env,capture_output=True,text=True,check=True)
+        self.assertEqual(result.stdout.splitlines()[0],str(project_base))
 
     def test_existing_generation_never_reads_or_downloads_pbf(self):
         with patch.object(bootstrap,"committed_generation",return_value="a"*16),patch.object(bootstrap,"prepare_input",side_effect=AssertionError("PBF touched")) as source:
@@ -70,6 +103,55 @@ class TestBootstrap(unittest.TestCase):
                     "sha256":lambda p,_:hashlib.sha256(p.read_bytes()).hexdigest()}.items():
             fake=patch.object(FAKE_IMPORTER,k,v,create=True);fake.start();self.addCleanup(fake.stop)
         return folder
+
+    def _relief_recovery_fixture(self, terrain=None, extra=None):
+        folder=self._active()
+        settings={"dem_mode":"auto","copernicus_license":True,"max_tiles":0,"download_max_bytes":0}
+        digest=(folder/"source.sha256").read_text()
+        source=folder/"source.osm.pbf";source.write_bytes(b"old")
+        state={"generation":"a"*16,"terrain":terrain or {"mode":"off","requested_mode":"auto","reason":"licence skip"},"bbox":[1,2,3,4],"inputs":[{"sha256":digest}],"snapshot":{"sha256":digest},"settings":{**settings,"copernicus_license":False},**(extra or {})}
+        (folder/"manifest.json").write_text(json.dumps(state))
+        os.environ["DEM_ACCEPT_COPERNICUS_LICENSE"]="1"
+        for k,v in {"settings_from_env":Mock(return_value=("auto",None,settings)),"retry_previous_dem_licence":Mock(side_effect=lambda t,*_:t.get("reason")=="licence skip"),"retry_previous_tile_cap":Mock(return_value=False),"snapshot_path":Mock(return_value=source)}.items():
+            pa=patch.object(FAKE_IMPORTER,k,v,create=True);pa.start();self.addCleanup(pa.stop)
+        return source
+
+    def test_auto_relief_retry_from_committed_pbf_without_download(self):
+        source=self._relief_recovery_fixture(extra={"bbox_basis":"explicit REGION_BBOX"})
+        def stage():
+            self.assertEqual(FAKE_IMPORTER.SOURCE,source)
+            self.assertEqual(os.environ["RMS_BOOTSTRAP_EXPECTED_GENERATION"],"a"*16)
+            self.assertEqual(os.environ["RMS_BOOTSTRAP_DEM_RECOVERY"],"1")
+            self.assertEqual(os.environ["REGION_BBOX"],"1,2,3,4")
+        with patch.object(bootstrap,"committed_generation",side_effect=["a"*16,"b"*16]),patch.object(bootstrap,"prepare_input",side_effect=AssertionError("unexpected PBF download")),patch.object(FAKE_IMPORTER,"main",side_effect=stage) as importer:
+            bootstrap.main([])
+            importer.assert_called_once()
+            self.assertNotIn("REGION_BBOX",os.environ)
+            self.assertNotIn("RMS_BOOTSTRAP_DEM_RECOVERY",os.environ)
+
+    def test_auto_relief_network_error_keeps_vector_generation(self):
+        self._relief_recovery_fixture()
+        with patch.object(bootstrap,"committed_generation",side_effect=["a"*16,"a"*16]),patch.object(FAKE_IMPORTER,"main",side_effect=TimeoutError("DEM failed")) as importer:
+            bootstrap.main([])
+            importer.assert_called_once()
+        self.assertNotIn("RMS_BOOTSTRAP_DEM_RECOVERY",os.environ)
+
+    def test_auto_relief_respects_opt_out_and_explicit_off(self):
+        self._relief_recovery_fixture()
+        with patch.object(bootstrap,"committed_generation",return_value="a"*16):
+            os.environ["DEM_ACCEPT_COPERNICUS_LICENSE"]="0";bootstrap.main([])
+            os.environ["DEM_ACCEPT_COPERNICUS_LICENSE"]="1";os.environ["DEM_MODE"]="off";bootstrap.main([])
+        FAKE_IMPORTER.main.assert_not_called()
+
+    def test_auto_relief_never_recovers_explicitly_disabled_generation(self):
+        self._relief_recovery_fixture({"mode":"off","reason":"explicitly disabled by operator"})
+        with patch.object(bootstrap,"committed_generation",return_value="a"*16):bootstrap.main([])
+        FAKE_IMPORTER.main.assert_not_called()
+
+    def test_auto_relief_does_not_change_multi_source_history(self):
+        self._relief_recovery_fixture(extra={"inputs":[{"sha256":"a"*64},{"sha256":"b"*64}]})
+        with patch.object(bootstrap,"committed_generation",return_value="a"*16):bootstrap.main([])
+        FAKE_IMPORTER.main.assert_not_called()
 
     def test_explicit_selected_file_change_is_guarded_replacement(self):
         self._active()

@@ -5,6 +5,10 @@ describe('semantic Live 3D seasons',()=>{
  it('changes only explicit mapped materials, never generic green, water or imagery',()=>{
   expect(mappedSeasonSurface({rustmapSyntheticGround:'grass/meadow'})).toBe('grass');
   expect(mappedSeasonSurface({rustmapSyntheticGround:'agricultural land'})).toBe('cropland');
+  expect(mappedSeasonSurface({rustmapSyntheticGround:'bare soil'})).toBe('bare');
+  expect(mappedSeasonSurface({rustmapSyntheticGround:'wetland'})).toBe('scrub');
+  expect(mappedSeasonSurface({rustmapSyntheticGround:'unclassified backdrop'})).toBe('bare');
+  expect(mappedSeasonSurface({rustmapSyntheticGround:'settlement ground'})).toBe('bare');
   expect(mappedSeasonSurface({rustmapSyntheticCanopy:true})).toBe('canopy');
   expect(mappedSeasonSurface({rustmapLeafCutout:true})).toBe('foliage');
   expect(mappedSeasonSurface({rustmapSyntheticGround:'water'})).toBeUndefined();

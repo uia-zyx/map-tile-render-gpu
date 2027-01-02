@@ -10,6 +10,13 @@ use tokio::{io::{AsyncRead,AsyncReadExt},process::Command,sync::Notify};
 use map_tile_render_gpu::engine::{oblique_raster::TileRect,oblique_sensor::{self,Sensor},oblique_weather::{self,WeatherOptions,CloudType},oblique_lighting::LightingOptions};
 
 const SCRIPT:&str=include_str!("../../../examples/scene3d/blender/render_glb.py");
+const WATER_SCRIPT:&str=include_str!("../../../examples/scene3d/blender/water_material.py");
+// Fixed CC0 derivatives already bundled with native PBR materials; no
+// request-supplied paths. Stage them alongside the isolated worker script.
+const GROUND_ASSETS:[(&str,&[u8]);2]=[
+ ("grass-rock.jpg",include_bytes!("../../engine/material_assets/aerial_grass_rock-diff.jpg")),
+ ("forest-ground.jpg",include_bytes!("../../engine/material_assets/forest_ground_04-diff.jpg")),
+];
 const MAX_GLB:usize=128*1024*1024;
 const MAX_PNG:u64=128*1024*1024;
 const MAX_META:u64=32*1024;
@@ -123,6 +130,7 @@ pub(super) async fn start(scope:&str,headers:&HeaderMap,peer:SocketAddr,app:Shar
  let source_hash=Sha256::digest(&bytes).iter().map(|b|format!("{b:02x}")).collect::<String>();
  tokio::fs::write(job.dir.path().join("scene.glb"),&bytes).await.map_err(|_|ApiError(StatusCode::SERVICE_UNAVAILABLE,"could not stage native Blender GLB".into()))?;
  tokio::fs::write(job.dir.path().join("render.py"),SCRIPT).await.map_err(|_|ApiError(StatusCode::SERVICE_UNAVAILABLE,"could not stage fixed Blender worker".into()))?;
+ tokio::fs::write(job.dir.path().join("water_material.py"),WATER_SCRIPT).await.map_err(|_|disabled())?;
  if job.cancelled()||admission::client_cancelled(){job.set("cancelled",None,None);return Ok(no_store((StatusCode::ACCEPTED,Json(job.status())).into_response()))}
  job.set("rendering",None,None);guard.handed_off=true;
  let task=job.clone();tokio::spawn(async move{
@@ -149,7 +157,9 @@ fn blender_worker_error_classifies_safe_signatures(){
 }
 async fn run_blender(job:&Job,cfg:&Config,xyz:Option<&XyzSettings>)->Result<Value,&'static str>{
  if job.cancelled(){return Err("cancelled")}
- let dir=job.dir.path();let source=dir.join("scene.glb");let script=dir.join("render.py");let output=dir.join("preview.png");let req=&job.req;
+ let dir=job.dir.path();
+ for (name,data) in GROUND_ASSETS{tokio::fs::write(dir.join(name),data).await.map_err(|_|"ground_asset_staging_failed")?;}
+ let source=dir.join("scene.glb");let script=dir.join("render.py");let output=dir.join("preview.png");let req=&job.req;
  let mut cmd=Command::new(&cfg.executable);cmd.current_dir(dir).kill_on_drop(true).env_clear().stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
  // Preserve only normal OS/graphics loader settings. Database/API
  // credentials must never be inherited by the render subprocess.
@@ -200,7 +210,7 @@ async fn run_blender(job:&Job,cfg:&Config,xyz:Option<&XyzSettings>)->Result<Valu
  let meta:Value=serde_json::from_slice(&tokio::fs::read(meta_path).await.map_err(|_|"missing_blender_metadata")?).map_err(|_|"invalid_blender_metadata")?;
  if meta.get("engine").and_then(Value::as_str)!=Some(req.engine.name())||meta.get("size").and_then(Value::as_u64)!=Some(req.size as u64)||meta.get("samples").and_then(Value::as_u64)!=Some(req.samples as u64)||meta.get("source_faces").and_then(Value::as_u64).is_none(){return Err("invalid_blender_metadata")}
  check_png(&output,req.size).await?;
- tracing::debug!(target:observability::TARGET,request_id,stage="blender_worker",engine=req.engine.name(),device=req.device.name(),tile_z=req.z,tile_x=req.x,tile_y=req.y,samples=req.samples,source_faces=meta["source_faces"].as_u64().unwrap_or(0),elapsed_ms=started.elapsed().as_secs_f64()*1000.,"blender_worker_complete");Ok(meta)
+ tracing::debug!(target:observability::TARGET,request_id,stage="blender_worker",engine=req.engine.name(),device=req.device.name(),tile_z=req.z,tile_x=req.x,tile_y=req.y,samples=req.samples,source_faces=meta["source_faces"].as_u64().unwrap_or(0),classified_ground_materials=meta["ground_material_detail"]["classified_materials"].as_u64().unwrap_or(0),water_materials=meta["water"]["water_materials"].as_u64().unwrap_or(0),shore_mode=meta["water"]["shore_mode"].as_str().unwrap_or("unknown"),elapsed_ms=started.elapsed().as_secs_f64()*1000.,"blender_worker_complete");Ok(meta)
 }
 async fn check_png(path:&std::path::Path,size:u16)->Result<(),&'static str>{
  let mut f=tokio::fs::File::open(path).await.map_err(|_|"missing_blender_png")?;let len=f.metadata().await.map_err(|_|"invalid_blender_png")?.len();if !(24..=MAX_PNG).contains(&len){return Err("invalid_blender_png")}
@@ -248,7 +258,7 @@ pub(super) async fn xyz_render(app:&Shared,t:map_tile_render_gpu::tile::Tile,ids
  // Cache exact generated source bytes plus renderer script, selected settings
  // and installed executable identity. This is process-local L1 only; no
  // durable cross-machine GPU reuse without actual adapter/driver attestation.
- let mut h=Sha256::new();h.update(b"blender-xyz-affine-v2");h.update(&bytes);h.update(SCRIPT);h.update(s.cfg.executable.to_string_lossy().as_bytes());
+ let mut h=Sha256::new();h.update(b"blender-xyz-affine-v2");h.update(&bytes);h.update(SCRIPT);h.update(WATER_SCRIPT);for(_,data)in GROUND_ASSETS{h.update(data);}h.update(s.cfg.executable.to_string_lossy().as_bytes());
  let exec=std::fs::metadata(&s.cfg.executable).map_err(|_|disabled())?;h.update(exec.len().to_le_bytes());
  if let Ok(modified)=exec.modified().and_then(|v|v.duration_since(std::time::UNIX_EPOCH).map_err(std::io::Error::other)){h.update(modified.as_nanos().to_le_bytes());}
  h.update(s.engine.name());h.update(s.device.name());h.update(s.samples.to_le_bytes());h.update([s.denoise as u8]);h.update(s.span.to_le_bytes());h.update(format!("{:?}",s.light));h.update([s.camera.tilt]);h.update(s.camera.azimuth.to_le_bytes());h.update(s.sensor.bytes());h.update(s.weather.bytes());h.update([s.cloud as u8]);h.update(s.lighting.bytes());
@@ -260,6 +270,7 @@ pub(super) async fn xyz_render(app:&Shared,t:map_tile_render_gpu::tile::Tile,ids
  let job=Job::new(app.project_slug.as_deref().unwrap_or("configured"),app.project_revision.clone(),req)?;
  tokio::fs::write(job.dir.path().join("scene.glb"),bytes).await.map_err(|_|disabled())?;
  tokio::fs::write(job.dir.path().join("render.py"),SCRIPT).await.map_err(|_|disabled())?;
+ tokio::fs::write(job.dir.path().join("water_material.py"),WATER_SCRIPT).await.map_err(|_|disabled())?;
  let meta=run_blender(&job,&s.cfg,Some(&s)).await.map_err(|code|ApiError(StatusCode::SERVICE_UNAVAILABLE,format!("Blender XYZ: {code}").into()))?;
  if meta.get("xyz_projection").and_then(|x|x.get("crs")).and_then(Value::as_str)!=Some("EPSG:3857"){return Err(ApiError(StatusCode::INTERNAL_SERVER_ERROR,"Blender did not attest XYZ projection".into()))}
  let raw=tokio::fs::read(job.dir.path().join("preview.png")).await.map_err(|_|disabled())?;

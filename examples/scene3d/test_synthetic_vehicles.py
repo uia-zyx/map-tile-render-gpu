@@ -13,8 +13,9 @@ class TrafficTest(unittest.TestCase):
         self.assertEqual(a,illustrative_vehicles([line([7,43.008],[7,43])],15,1))
         self.assertEqual(a,illustrative_vehicles([road,road],15,1))
     def test_no_bridge_pedestrian_or_tunnel(self):
-        roads=[line([7,43],[7,43.008],bridge='yes'),line([7,43],[7,43.008],highway='pedestrian'),line([7,43],[7,43.008],tunnel='yes')]
+        roads=[line([7,43],[7,43.008],bridge='yes'),line([7,43],[7,43.008],highway='pedestrian'),line([7,43],[7,43.008],tunnel='yes'),line([7,43],[7,43.008],access='private'),line([7,43],[7,43.008],motor_vehicle='no')]
         self.assertEqual(sum(map(len,illustrative_vehicles(roads,30).values())),0)
         self.assertEqual(len(vehicle_layers()),2)
+        self.assertTrue(all(l['style']['scene3d']['assets']['min_zoom']==15 for l in vehicle_layers()))
         with self.assertRaises(ValueError):illustrative_vehicles([],31)
 if __name__=='__main__':unittest.main()

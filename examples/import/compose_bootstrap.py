@@ -386,9 +386,17 @@ def reactivate_previous(expected,digest):
                 raise RuntimeError("Active region changed during selection; retry startup")
             cur.execute("SELECT to_regclass('region_control.compose_history')")
             if not cur.fetchone()[0]:return None
-            cur.execute("""SELECT manifest FROM region_control.compose_history
-                           WHERE manifest->'snapshot'->>'sha256'=%s
-                           AND generation<>%s ORDER BY generation LIMIT 2""",(digest,expected))
+            # A staged terrain recovery produces a new revision of the same
+            # selected PBF, not an ambiguous independent region. Keep both
+            # historical manifests (rollback provenance) but select the
+            # validated successor when returning to this same digest.
+            cur.execute("""SELECT h.manifest FROM region_control.compose_history h
+                           WHERE h.manifest->'snapshot'->>'sha256'=%s AND h.generation<>%s
+                           AND NOT EXISTS (SELECT 1 FROM region_control.compose_history n
+                               WHERE n.manifest->>'dem_recovery_from'=h.generation
+                               AND n.manifest->'snapshot'->>'sha256'=h.manifest->'snapshot'->>'sha256'
+                               AND n.manifest->'terrain'->>'mode'='auto')
+                           ORDER BY h.generation LIMIT 2""",(digest,expected))
             candidates=cur.fetchall()
             if not candidates:return None
             if len(candidates)!=1:
@@ -404,6 +412,58 @@ def reactivate_previous(expected,digest):
             return g
     finally:conn.close()
 
+
+def recover_automatic_relief(g):
+    """One safe retry per startup; reuse only a verified single-source snapshot.
+
+    Generation schemas/artifact ledgers are immutable and generation-scoped.
+    Build a new generation instead of modifying the currently serving one.
+    """
+    if os.environ.get("DEM_MODE", "auto") != "auto" or os.environ.get("DEM_ACCEPT_COPERNICUS_LICENSE", "0") != "1":
+        return False
+    folder=importer.generation_path(g)
+    state=json.loads(_safe_regular(folder/"manifest.json", MANIFEST_LIMIT).read_text())
+    _,_,settings=importer.settings_from_env()
+    terrain=state["terrain"]
+    if not (importer.retry_previous_dem_licence(terrain,state["bbox"],settings) or importer.retry_previous_tile_cap(terrain,state["bbox"],settings)):
+        return False
+    # Do not silently change a selected extent, parser, source inventory or
+    # other operator settings in a recovery of terrain only.
+    old_settings=state.get("settings",{})
+    if (len(state["inputs"])!=1 or state["inputs"][0]["sha256"]!=state["snapshot"]["sha256"]
+            or any(settings[k]!=old_settings.get(k) for k in settings if k not in {"copernicus_license","max_tiles","download_max_bytes","render_mode"})):
+        print("WARNING: automatic DEM recovery requires explicit maintenance for this snapshot/settings; prior generation preserved",flush=True)
+        return False
+    bbox=state["bbox"]
+    configured=os.environ.get("REGION_BBOX","").strip()
+    if configured and [float(x) for x in configured.split(",")]!=bbox:
+        print("WARNING: automatic DEM recovery will not change the active extent; use explicit maintenance",flush=True)
+        return False
+    source=importer.snapshot_path(folder, importer.bounded_int(os.environ.get("OSM_MAX_PBF_GIB","2"),"OSM_MAX_PBF_GIB",1,importer.MAX_PBF_GIB)*importer.GIB)
+    source_digest=state["snapshot"]["sha256"]
+    # The guarded importer checks this digest before reusing committed metadata.
+    env_keys=("IMPORT_MODE","OSM_SHA256","RMS_BOOTSTRAP_FIRST_ONLY","RMS_BOOTSTRAP_EXPECTED_GENERATION","RMS_BOOTSTRAP_DEM_RECOVERY","REGION_BBOX")
+    saved={k:os.environ.get(k) for k in env_keys}
+    try:
+        importer.SOURCE=source
+        os.environ.update(IMPORT_MODE="auto",OSM_SHA256=source_digest,RMS_BOOTSTRAP_EXPECTED_GENERATION=g,RMS_BOOTSTRAP_DEM_RECOVERY="1")
+        os.environ.pop("RMS_BOOTSTRAP_FIRST_ONLY",None)
+        if state.get("bbox_basis")=="explicit REGION_BBOX":os.environ["REGION_BBOX"]=",".join(map(str,bbox))
+        print("STARTUP DEM RECOVERY: using committed PBF; staging real terrain and replacement generation, preserving previous data",flush=True)
+        try:
+            importer.main()
+        except Exception as exc:
+            if committed_generation()!=g:raise
+            print(f"WARNING: automatic DEM recovery failed ({type(exc).__name__}: {exc}); retaining validated vector generation; no synthetic terrain",flush=True)
+            return False
+        new=committed_generation()
+        if new is None or new==g:raise RuntimeError("DEM recovery did not publish a new validated generation")
+        print("STARTUP DEM READY: new terrain generation validated; previous data preserved",flush=True)
+        return True
+    finally:
+        for k,v in saved.items():
+            if v is None:os.environ.pop(k,None)
+            else:os.environ[k]=v
 
 def main(argv=None):
     argv=list(sys.argv[1:] if argv is None else argv)
@@ -421,6 +481,7 @@ def main(argv=None):
     if old is not None and not manual:
         selected,checked,read_pbf,checked_identity=selected_source(old)
         if selected is None:
+            if recover_automatic_relief(old):return
             suffix="selected PBF matches; no download or import" if read_pbf else "no PBF read, download or import"
             print("STARTUP SKIP: committed database and generation validated; "+suffix,flush=True)
             return
@@ -438,6 +499,7 @@ def main(argv=None):
         if reused is not None:
             if committed_generation()!=reused:raise RuntimeError("Selected stored region failed final validation")
             remember_input(reused,source,identity)
+            if recover_automatic_relief(reused):return
             print("STARTUP REUSE: previously committed selected PBF; no download or import",flush=True)
             return
         print("Staging an independent region; previous data and projects preserved",flush=True)

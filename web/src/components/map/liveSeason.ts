@@ -14,7 +14,8 @@ export function mappedSeasonSurface(data:Record<string,unknown>):MappedSeasonSur
   case 'grass/meadow':return 'grass';
   case 'scrub/heath':return 'scrub';
   case 'agricultural land':return 'cropland';
-  case 'sand/beach':case 'bare rock/scree':return 'bare';
+  case 'sand/beach':case 'bare rock/scree':case 'bare soil':case 'unclassified backdrop':case 'settlement ground':return 'bare';
+  case 'wetland':return 'scrub';
  }
 }
 type Spec={target:[number,number,number];weight:number};

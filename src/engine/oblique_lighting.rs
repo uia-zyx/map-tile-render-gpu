@@ -2,6 +2,7 @@
 //! mesh positions/normals, then evaluates directional depth-map PCF and local
 //! visible-surface horizon occlusion. No ray-traced bounce or RGB edge guessing.
 use super::oblique_raster::{Camera,Error,Lighting,Mesh,TileRect,WORLD,metres_per_pixel};
+use super::{oblique_pbr::{MaterialKind,MaterialPalette},oblique_water};
 const MAX_WORK:u64=40_000_000;
 const MAX_LIGHT_SAMPLES:usize=2_000_000;
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
@@ -11,7 +12,7 @@ impl LightingOptions{
  pub fn validate(self)->Result<Self,Error>{if self.quality>3||self.ambient>100||self.ao>100||self.shadow>100||self.softness>8{return Err(Error("3D lighting quality 0..3, ambient/AO/shadow 0..100, softness 0..8"))}Ok(self)}
  pub fn bytes(self)->[u8;5]{[self.quality,self.ambient,self.ao,self.shadow,self.softness]}
 }
-#[derive(Clone,Copy)]struct Surface{z:f64,depth:f64,n:[f32;3],order:u32}
+#[derive(Clone,Copy)]struct Surface{z:f64,depth:f64,n:[f32;3],order:u32,water:bool}
 fn normal(v:[[f64;3];3])->[f32;3]{let a=[v[1][0]-v[0][0],v[1][1]-v[0][1],v[1][2]-v[0][2]];let b=[v[2][0]-v[0][0],v[2][1]-v[0][1],v[2][2]-v[0][2]];let n=[a[1]*b[2]-a[2]*b[1],a[2]*b[0]-a[0]*b[2],a[0]*b[1]-a[1]*b[0]];let l=n[0].hypot(n[1]).hypot(n[2]);if l<1e-14{[0.,0.,1.]}else{n.map(|x|(x/l) as f32)}}
 fn edge(a:[f64;2],b:[f64;2],p:[f64;2])->f64{(b[0]-a[0])*(p[1]-a[1])-(b[1]-a[1])*(p[0]-a[0])}
 fn raster(v:[[f64;3];3],origin:[i64;2],size:[usize;2],work:&mut u64,max_work:u64,foliage:Option<[[f32;2];3]>,mut write:impl FnMut(usize,[f64;3]))->Result<(),Error>{
@@ -42,19 +43,30 @@ pub fn apply(mesh:&Mesh,rect:TileRect,camera:Camera,light:Lighting,opt:LightingO
 /// Local synthetic mist uses visible water geometry, actual elevation,
 /// and bounded nearest-water distance, not a global image tint.
 pub fn apply_with_water(mesh:&Mesh,rect:TileRect,camera:Camera,light:Lighting,opt:LightingOptions,water_orders:&[u32],rgba:&mut[u8])->Result<LightingMetrics,Error>{
+ apply_with_water_materials(mesh,rect,camera,light,opt,water_orders,None,rgba)
+}
+/// The native CPU reference lacks the GPU wave/normal shader. Reuse this
+/// existing depth pass to apply synthetic water optics only on visible faces
+/// with an explicitly authored Water PBR material. No real imagery altered.
+pub fn apply_with_water_materials(mesh:&Mesh,rect:TileRect,camera:Camera,light:Lighting,opt:LightingOptions,water_orders:&[u32],water_materials:Option<&MaterialPalette>,rgba:&mut[u8])->Result<LightingMetrics,Error>{
  let opt=opt.validate()?;let solar=light.solar();let sun=solar.direction;
  let f=Frame::new(rect,camera);let n=f.size;
  let mist=solar.water_haze>0.&&!water_orders.is_empty();
  if rgba.len()!=n*n*4{return Err(Error("invalid 3D lighting buffer"))}
- if opt.quality==0&&!mist{return Ok(LightingMetrics{raster_samples:0,shadow_samples:0,shaded_pixels:0})}
- let mut g=vec![Surface{z:0.,depth:f64::NEG_INFINITY,n:[0.,0.,1.],order:0};n*n];let mut work=0;let max_work=mesh.scaled_raster_work_limit(MAX_WORK);
+ let optical=water_materials.is_some_and(|p|p.values().any(|m|m.kind==MaterialKind::Water));
+ if opt.quality==0&&!mist&&!optical{return Ok(LightingMetrics{raster_samples:0,shadow_samples:0,shaded_pixels:0})}
+ let mut g=vec![Surface{z:0.,depth:f64::NEG_INFINITY,n:[0.,0.,1.],order:0,water:false};n*n];let mut work=0;let max_work=mesh.scaled_raster_work_limit(MAX_WORK);
  // A separate bit mask keeps ordinary daytime G-buffer memory unchanged.
  let mut emitters=if light==Lighting::Night{vec![false;n*n]}else{Vec::new()};
  if !mesh.dem_surface(){for y in 0..n{for x in 0..n{let p=f.world(x,y,0.);g[y*n+x].depth=(f.u[0]*p[0]+f.u[1]*p[1])*f.sin;}}}
  for (index,t) in mesh.triangles().iter().enumerate().filter(|(_,t)|!t.shadow){
   let v=t.vertices.map(|p|f.project(p));let norm=normal(t.vertices);
+  // A classified wetland/soil/forest polygon may share the water layer
+  // order. Do not treat it, imported imagery, or explicit emissive surfaces
+  // as open water. Ground-profile None is the authoritative default.
+  let is_water=optical&&mesh.ground_profile(index)==super::scene_assets::GroundProfile::None&&!mesh.uses_imagery(index)&&water_materials.and_then(|p|p.get(&t.order)).is_some_and(|m|m.kind==MaterialKind::Water);
   let self_emissive=light==Lighting::Night&&mesh.material_surface(index).is_some_and(|s|s.night_emission!=super::building_material::NightEmission::Off);
-  raster(v,f.origin,[n,n],&mut work,max_work,mesh.foliage_uv(index),|i,w|{let d=w[0]*v[0][2]+w[1]*v[1][2]+w[2]*v[2][2];let z=w[0]*t.vertices[0][2]+w[1]*t.vertices[1][2]+w[2]*t.vertices[2][2];let old=g[i];if d>old.depth+1e-5||((d-old.depth).abs()<1e-5&&t.order>=old.order){g[i]=Surface{z,depth:d,n:norm,order:t.order};if let Some(tag)=emitters.get_mut(i){*tag=self_emissive;}}})?;
+  raster(v,f.origin,[n,n],&mut work,max_work,mesh.foliage_uv(index),|i,w|{let d=w[0]*v[0][2]+w[1]*v[1][2]+w[2]*v[2][2];let z=w[0]*t.vertices[0][2]+w[1]*t.vertices[1][2]+w[2]*t.vertices[2][2];let old=g[i];if d>old.depth+1e-5||((d-old.depth).abs()<1e-5&&t.order>=old.order){g[i]=Surface{z,depth:d,n:norm,order:t.order,water:is_water};if let Some(tag)=emitters.get_mut(i){*tag=self_emissive;}}})?;
  }
  // Fixed globally aligned light grid; quality and zoom determine texel size
  // independently of metatile extent or triangle density.
@@ -108,8 +120,26 @@ pub fn apply_with_water(mesh:&Mesh,rect:TileRect,camera:Camera,light:Lighting,op
   for c in 0..3{let base=decode[rgba[i*4+c] as usize];let sky=[0.060,0.080,0.11][c];let ground=[0.065,0.052,0.038][c];let ambient=if light==Lighting::Night{0.25}else{1.};let v=(base*sun+base*factor*ambient*(sky*hemi+ground*(1.-hemi)))*ao;rgba[i*4+c]=encode[(v.clamp(0.,1.)*4096.).round() as usize];}
   shaded+=1;
  }}}
+ if let Some(materials)=water_materials.filter(|_|optical){apply_water_optics(&g,f,solar,light,materials,rgba);}
  if mist{apply_water_haze(&g,f,solar,water_orders,rgba);}
  Ok(LightingMetrics{raster_samples:work,shadow_samples:map.len(),shaded_pixels:shaded})
+}
+fn apply_water_optics(g:&[Surface],f:Frame,solar:super::oblique_raster::SolarProfile,light:Lighting,materials:&MaterialPalette,rgba:&mut[u8]){
+ let n=f.size;
+ let water=g.iter().enumerate().map(|(i,s)|s.water&&s.depth.is_finite()&&rgba[i*4+3]!=0).collect::<Vec<_>>();
+ if !water.iter().any(|v|*v){return}
+ // Shore proximity to visible non-water surfaces only; not a measured
+ // bottom or inferred lake depth. Ignore vertical walls as shore seeds.
+ let land=g.iter().enumerate().map(|(i,s)|!s.water&&s.depth.is_finite()&&s.n[2].abs()>0.35&&rgba[i*4+3]!=0).collect::<Vec<_>>();
+ let distance=oblique_water::shore_distances(&water,&land,n,n);
+ let view=[f.u[0]*f.sin,f.u[1]*f.sin,f.cos];
+ for (i,s) in g.iter().enumerate(){if !water[i]{continue}let Some(mat)=materials.get(&s.order)else{continue};
+   let p=f.world(i%n,i/n,s.z);
+   let shore=oblique_water::shore_factor(distance[i],f.m,p[1]);
+   let rgb=rgba[i*4..i*4+3].try_into().unwrap_or([0;3]);
+   let color=oblique_water::shade(rgb,p,f.m,shore,mat.roughness,mat.normal_strength,solar.direction,view,light.is_daylight());
+   rgba[i*4..i*4+3].copy_from_slice(&color);
+ }
 }
 fn apply_water_haze(g:&[Surface],f:Frame,solar:super::oblique_raster::SolarProfile,water_orders:&[u32],rgba:&mut[u8]){
  let n=f.size;let mut nearest=vec![None::<(u16,u16)>;n*n];
@@ -142,6 +172,23 @@ fn apply_water_haze(g:&[Surface],f:Frame,solar:super::oblique_raster::SolarProfi
  let roof=[ring[0],ring[1],ring[2],ring[0],ring[2],ring[3]];m.prism(&roof,&[ring],35.,[190,145,100],5).unwrap();
  }m.clear_flat_shadow_geometry();m}
  fn draw(m:&Mesh,rect:TileRect,opt:LightingOptions)->Vec<u8>{let rect=rect.with_halo(32).unwrap();let camera=Camera::new(30,135).unwrap();let mut out=r::render(m,rect,camera,[227,229,206]).unwrap().rgba;apply(m,rect,camera,Lighting::Day,opt,&mut out).unwrap();let n=rect.size();let core=n-64;let mut crop=Vec::new();for y in 0..core{let i=((y+32)*n+32)*4;crop.extend_from_slice(&out[i..i+core*4]);}crop}
+ #[test]fn explicit_water_optics_keep_geometry_mask_and_shore_tint(){
+  use super::super::oblique_pbr::{PbrMaterial,MaterialKind,MaterialPalette};
+  let mut m=Mesh::default();
+  let rect=TileRect::new(14,1<<13,(1<<13)-1,1).unwrap().with_halo(oblique_water::SHORE_HALO_PX).unwrap();
+  let f=Frame::new(rect,Camera::new(0,135).unwrap());
+  let n=rect.size();let p=|x:usize,y:usize|f.world(x,y,0.);
+  let v=[p(80,0),p(n-1,0),p(n-1,n-1),p(80,n-1)];
+  for tri in [[v[0],v[1],v[2]],[v[0],v[2],v[3]]]{m.triangle(tri,[55,95,115],2,true).unwrap();}
+  let cam=Camera::new(0,135).unwrap();let orig=r::render(&m,rect,cam,[180,160,110]).unwrap().rgba;
+  let mut out=orig.clone();let palette=MaterialPalette::from([(2,PbrMaterial::preset(MaterialKind::Water))]);
+  apply_with_water_materials(&m,rect,cam,Lighting::Day,LightingOptions::default(),&[2],Some(&palette),&mut out).unwrap();
+  let pixel=|x:usize,y:usize|4*(y*n+x);
+  let ground=pixel(20,100);assert_eq!(&out[ground..ground+4],&orig[ground..ground+4]);
+  let coastal=pixel(81,100);let offshore=pixel(200,100);assert!(out[coastal+1]>out[offshore+1]+10);
+  assert_ne!(&out[offshore..offshore+3],&orig[offshore..offshore+3]);
+  assert!(out.chunks_exact(4).zip(orig.chunks_exact(4)).all(|(a,b)|a[3]==b[3]));
+ }
  #[test]fn leaf_alpha_holes_do_not_occlude_secondary_depth_or_shadows(){
   use super::super::oblique_raster::Triangle;
   let v=[[-30.,-30.,40.],[30.,-30.,40.],[0.,30.,40.]];

@@ -9,6 +9,10 @@ on:
       - 'compose.yml'
       - 'examples/compose.yml'
       - 'examples/scene3d/blender/render_glb.py'
+      - 'examples/scene3d/blender/water_material.py'
+      - 'tests/blender_ground_material_http_smoke.py'
+      - 'tests/blender_water_http_smoke.py'
+      - 'tests/blender_road_optical_http_smoke.py'
       - 'src/server/api/blender.rs'
       - 'src/server/project_services/live_projects.rs'
       - 'src/server/security/request_guard.rs'
@@ -72,3 +76,9 @@ jobs:
           docker exec "$container" python3 /tmp/blender_regional_nadir_http_smoke.py /usr/local/bin/map-tile-render-gpu /tmp/blender-regional-proof /opt/blender/blender
           docker cp tests/blender_viewport_http_smoke.py "$container:/tmp/blender_viewport_http_smoke.py"
           docker exec "$container" python3 /tmp/blender_viewport_http_smoke.py /usr/local/bin/map-tile-render-gpu /tmp/blender-viewport-proof /opt/blender/blender
+          docker cp tests/blender_ground_material_http_smoke.py "$container:/tmp/blender_ground_material_http_smoke.py"
+          docker exec "$container" python3 /tmp/blender_ground_material_http_smoke.py /usr/local/bin/map-tile-render-gpu /tmp/blender-ground-proof /opt/blender/blender
+          docker cp tests/blender_water_http_smoke.py "$container:/tmp/blender_water_http_smoke.py"
+          docker exec "$container" python3 /tmp/blender_water_http_smoke.py /usr/local/bin/map-tile-render-gpu /tmp/blender-water-proof /opt/blender/blender
+          docker cp tests/blender_road_optical_http_smoke.py "$container:/tmp/blender_road_optical_http_smoke.py"
+          docker exec "$container" python3 /tmp/blender_road_optical_http_smoke.py /usr/local/bin/map-tile-render-gpu /tmp/blender-road-proof /opt/blender/blender --expect-new

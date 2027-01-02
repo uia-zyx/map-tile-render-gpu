@@ -166,12 +166,22 @@ fn ground_reflectance(profile:i32,pos:vec2<f32>,footprint:f32)->vec3<f32>{
         let light=0.96+0.23*n+0.035*grad;
         return clamp(light*vec3(0.94+0.07*n,1.05+0.04*n,0.80+0.09*n),vec3(0.65),vec3(1.35));
     }
+    if profile==7{
+        let light=0.76+0.40*smoothstep(-0.65,0.55,n)+0.08*grad;
+        return clamp(light*vec3(1.02+0.10*n,0.90+0.06*n,0.77+0.09*n),vec3(0.45),vec3(1.35));
+    }
+    if profile==8{
+        let light=0.69+0.30*smoothstep(-0.55,0.55,n)+0.06*grad;
+        return clamp(light*vec3(0.88,1.03,0.84),vec3(0.45),vec3(1.35));
+    }
     var lighting=1.0;var chroma=vec3(0.0);
     switch profile{
         case 2:{lighting=1.0+0.21*n+0.045*grad;chroma=vec3(0.055,-0.018,0.04);}
         case 3:{lighting=0.91+0.27*smoothstep(-0.45,0.45,n)+0.085*grad;chroma=vec3(0.065,-0.024,0.06);}
         case 4:{lighting=1.0+0.12*n+0.025*grad;chroma=vec3(0.028,0.008,-0.035);}
         case 5:{lighting=1.0+0.30*n+0.065*grad;chroma=vec3(0.018,0.0,-0.025);}
+        case 9:{lighting=0.95+0.25*n+0.045*grad;chroma=vec3(0.035,0.015,-0.025);}
+        case 10:{lighting=0.91+0.24*n+0.04*grad;chroma=vec3(0.025,0.0,-0.025);}
         default:{return vec3(1.0);}
     }
     return clamp(lighting*(vec3(1.0)+chroma*n),vec3(0.65),vec3(1.35));

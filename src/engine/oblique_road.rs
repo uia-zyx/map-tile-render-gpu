@@ -69,6 +69,50 @@ pub fn resolve(opts:&RoadAppearance,h:Hints<'_>)->Option<ResolvedRoad>{
  let markings=eligible&&match opts.markings{Markings::None=>false,Markings::Tagged=>tagged,Markings::Illustrative=>tagged||(vehicular(class)&&!unpaved&&lanes.is_some_and(|n|n>=2))};
  Some(ResolvedRoad{width_m:width,source,lanes,markings})
 }
+/// Optical appearance of known surface tags, or a conservative class-based
+/// proxy when the tag is absent. This never changes the physical road width.
+#[derive(Clone,Copy,Debug,PartialEq)]
+pub struct RoadSkin {
+ pub color:[u8;3],
+ pub texture:Option<super::building_material::BuildingMaterial>,
+}
+pub fn optical_skin(base:[u8;3],h:Hints<'_>)->RoadSkin{
+ use super::building_material::BuildingMaterial::{Bitumen,Concrete,Vegetation};
+ let kind=h.surface.or_else(||match h.class{
+  Some("motorway"|"trunk"|"primary"|"secondary"|"tertiary"|"motorway_link"|"trunk_link"|"primary_link"|"secondary_link"|"tertiary_link"|"residential"|"unclassified"|"living_street"|"service")=>Some("asphalt"),
+  Some("track")=>Some("ground"),_=>None});
+ // Mix inferred reflectance with authored palette, rather than replacing it.
+ // Values are material proxies, not observed surface color.
+ let (shade,weight,texture)=match kind{
+  Some("asphalt"|"bitumen"|"paved"|"tar")=>([52,54,55],0.48,Some(Bitumen)),
+  Some("concrete"|"concrete:plates"|"concrete:lanes")=>([140,139,132],0.58,Some(Concrete)),
+  Some("paving_stones"|"sett"|"cobblestone"|"unhewn_cobblestone"|"stone")=>([129,122,111],0.58,None),
+  Some("gravel"|"fine_gravel"|"compacted"|"pebblestone")=>([157,145,124],0.62,None),
+  Some("ground"|"dirt"|"earth"|"unpaved"|"mud")=>([119,95,71],0.62,None),
+  Some("sand")=>([183,163,116],0.68,None),
+  Some("grass"|"grass_paver")=>([91,111,70],0.60,Some(Vegetation)),
+  _=>return RoadSkin{color:base,texture:None},
+ };
+ let color=std::array::from_fn(|i|(f64::from(base[i])*(1.-weight)+f64::from(shade[i])*weight).round() as u8);
+ RoadSkin{color,texture}
+}
+/// The native drape triangulates roads against DEM facets. Attach the aligned
+/// repeat chart afterwards so every new asphalt face reaches the actual GLB
+/// as the same licensed texture without modifying geometry or paint stripes.
+pub fn apply_optical_skin(mesh:&mut Mesh,start:usize,anchor:[f64;2],northing:f64,skin:RoadSkin){
+ use super::building_material::{MaterialSurface,NightEmission};
+ let Some(kind)=skin.texture else{return};
+ let repeat=kind.repeat_m();
+ let projected=repeat*mercator_height(1.,northing);
+ for i in start..mesh.triangles().len(){
+  let t=mesh.triangles()[i];
+  if t.shadow||t.color!=skin.color{continue}
+  let uv=t.vertices.map(|p|[((p[0]-anchor[0])/projected) as f32,((p[1]-anchor[1])/projected) as f32]);
+  if uv.iter().flatten().all(|v|v.is_finite()){
+   mesh.set_material_surface(i,Some(MaterialSurface{kind,uv,repeat_m:repeat as f32,strength:0.65,night_emission:NightEmission::Off}));
+  }
+ }
+}
 /// Build physical carriageway and bounded optional divider strips. Dashed
 /// phase uses a canonical segment direction and absolute world projection,
 /// so clipped collinear source segments retain the same pattern.
@@ -106,14 +150,16 @@ pub fn append(mesh:&mut Mesh,points:&[[f64;2]],road:ResolvedRoad,opts:&RoadAppea
 }
 /// Procedural decoration derived from full road geometry, not observed
 /// vehicles, traffic conditions or routing. Keep source geometry untouched.
-pub const VEHICLE_MIN_ZOOM:u8=17;
-pub const VEHICLE_MAX_PER_LAYER:usize=384;
+// At z15 a physical sedan is roughly one pixel long at mid-latitudes.
+// Render a truthful small silhouette rather than omitting it (never upscale).
+pub const VEHICLE_MIN_ZOOM:u8=15;
+const VEHICLE_BASE_PER_LAYER:usize=384;
 const VEHICLE_MAX_SEGMENTS:usize=500_000;
 pub fn vehicle_order(layer_order:u32)->u32{0x10000+layer_order}
 #[derive(Clone,Copy,Debug,PartialEq)]
 pub struct IllustrativeVehicle{pub xy:[f64;2],pub heading_deg:f64,pub van:bool}
-#[derive(Default)]
-pub struct VehicleSampler{segments:usize,seen:std::collections::HashSet<(u64,u64)>,pub limited:bool}
+pub struct VehicleSampler{segments:usize,seen:std::collections::HashSet<(u64,u64)>,max_instances:usize,pub limited:bool}
+impl Default for VehicleSampler{fn default()->Self{Self{segments:0,seen:Default::default(),max_instances:VEHICLE_BASE_PER_LAYER,limited:false}}}
 fn mix(mut x:u64)->u64{x^=x>>30;x=x.wrapping_mul(0xbf58476d1ce4e5b9);x^=x>>27;x=x.wrapping_mul(0x94d049bb133111eb);x^(x>>31)}
 fn unit(x:u64)->f64{(x>>11) as f64/(1u64<<53) as f64}
 pub fn illustrative_vehicle_eligible(class:Option<&str>,tunnel:Option<&str>,bridge:Option<&str>,access:Option<&str>,motor_vehicle:Option<&str>)->bool{
@@ -130,6 +176,17 @@ fn clip_segment(a:[f64;2],b:[f64;2],bounds:[f64;4],margin:f64)->Option<(f64,f64)
  }(lo<hi).then_some((lo,hi))
 }
 impl VehicleSampler{
+ /// Keep the optional decoration admitted by physical mesh capacity, instead
+ /// of imposing the fixed legacy 384 cars on an expanded full-source frame.
+ pub fn for_mesh(mesh:&Mesh,z:u8)->Self{
+  // More than 2000 triangles in a detailed imported car; the simple
+  // silhouette uses at most 28. Reserve the majority of mesh for mapped
+  // geometry; optional decorations must never consume the source budget.
+  let faces=if z>=20{2100}else{28};
+  let spare=mesh.triangle_limit().saturating_sub(mesh.triangles().len())/4/faces;
+  let admitted=mesh.scaled_raster_work_limit(VEHICLE_BASE_PER_LAYER as u64) as usize;
+  Self{max_instances:spare.min(admitted),..Default::default()}
+ }
  /// World-stable full-line distance phase. Only visible/halo intervals are
  /// visited, without splitting original source features or accumulating
  /// unbounded samples from a long road. Reversing an ordinary two-way line
@@ -169,7 +226,7 @@ impl VehicleSampler{
      // suppressing cars from *different* intersecting roads would make a
      // child tile depend on which unrelated road arrived in another halo.
      if self.seen.contains(&identity){continue}
-     if self.seen.len()>=VEHICLE_MAX_PER_LAYER{self.limited=true;return out}
+     if self.seen.len()>=self.max_instances{self.limited=true;return out}
      self.seen.insert(identity);
      let heading=(dx.atan2(dy).to_degrees()+if backwards{180.}else{0.}).rem_euclid(360.);
      out.push(IllustrativeVehicle{xy:p,heading_deg:heading,van:h%10==0});
@@ -191,7 +248,8 @@ impl VehicleSampler{
   let child=produce(&line,[250.,-10.,750.,10.],19);
   assert_eq!(child,full.iter().copied().filter(|v|(250.0..=750.0).contains(&v.xy[0])).collect::<Vec<_>>());
   assert!(full.iter().all(|v|v.xy[1].abs()<road.width_m*0.5&&(v.heading_deg==90.||v.heading_deg==270.)));
-  assert!(produce(&line,[-10.,-10.,1010.,10.],16).is_empty());
+  assert_eq!(full,produce(&line,[-10.,-10.,1010.,10.],15));
+  assert!(produce(&line,[-10.,-10.,1010.,10.],14).is_empty());
   assert!(!illustrative_vehicle_eligible(Some("footway"),None,None,None,None));
   assert!(!illustrative_vehicle_eligible(Some("primary"),Some("yes"),None,None,None));
   assert!(!illustrative_vehicle_eligible(Some("primary"),None,Some("yes"),None,None));
@@ -202,6 +260,28 @@ impl VehicleSampler{
   let parent=produce_both([-10.,-510.,1010.,510.],19);
   let child=produce_both([250.,-125.,750.,125.],19);
   assert_eq!(child,parent.iter().copied().filter(|v|(250.0..=750.0).contains(&v.xy[0])&&(-125.0..=125.0).contains(&v.xy[1])).collect::<Vec<_>>(),"other roads do not change shared halo positions");
+ }
+ #[test]fn optical_skin_uses_tags_without_changing_geographic_width(){
+  use super::super::building_material::BuildingMaterial;
+  let base=[119,115,109];
+  let h=Hints{class:Some("residential"),width:Some(5.5),..Default::default()};
+  let asphalt=optical_skin(base,Hints{surface:Some("asphalt"),..h});
+  let dirt=optical_skin(base,Hints{surface:Some("ground"),..h});
+  assert_eq!(asphalt.texture,Some(BuildingMaterial::Bitumen));assert_ne!(asphalt.color,dirt.color);
+  assert!(asphalt.color[0]<dirt.color[0]);
+  assert_eq!(optical_skin(base,Hints{surface:Some("uncertain"),..h}),RoadSkin{color:base,texture:None});
+  let road=resolve(&RoadAppearance::default(),h).unwrap();
+  assert_eq!(road.width_m,5.5);
+  let mut m=Mesh::default();m.set_dem_surface(true);
+  append(&mut m,&[[0.,0.],[8.,0.]],road,&RoadAppearance::default(),0.,15,asphalt.color,2,None).unwrap();
+  apply_optical_skin(&mut m,0,[0.,0.],0.,asphalt);
+  for (i,t) in m.triangles().iter().enumerate(){
+   let skin=m.material_surface(i).unwrap();assert_eq!(skin.kind,BuildingMaterial::Bitumen);
+   for (v,uv) in t.vertices.iter().zip(skin.uv){assert!((f64::from(uv[0])*4.-v[0]).abs()<1e-6);assert!((f64::from(uv[1])*4.-v[1]).abs()<1e-6)}
+  }
+  let expanded=Mesh::for_full_source_raster(128*1024*1024);
+  assert!(VehicleSampler::for_mesh(&expanded,15).max_instances>VEHICLE_BASE_PER_LAYER);
+  assert!(VehicleSampler::for_mesh(&Mesh::default(),20).max_instances<VEHICLE_BASE_PER_LAYER);
  }
  #[test]fn source_priority_and_bounds(){
  let o=RoadAppearance::default();assert_eq!(parse_width("7.5 m"),Some(7.5));assert!((parse_width("12 ft").unwrap()-3.6576).abs()<1e-8);assert_eq!(parse_width("3;7"),None);assert_eq!(parse_lanes(2.5),None);

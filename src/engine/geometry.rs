@@ -1567,7 +1567,7 @@ impl Scene {
         // allowed to erase the source polygon or leave partial placement.
         let mut forest_mesh=r::Mesh::default();forest_mesh.set_dem_surface(mesh.dem_surface());
         let mut forest_instances=0usize;let mut forest_models_limited=false;
-        let mut vehicles=super::oblique_road::VehicleSampler::default();
+        let mut vehicles=super::oblique_road::VehicleSampler::for_mesh(mesh,tile.z);
         let vehicle_decoration=options.road_appearance.as_ref().and_then(|r|r.illustrative_vehicles_per_km).filter(|n|*n>0.&&tile.z>=super::oblique_road::VEHICLE_MIN_ZOOM&&terrain.is_none_or(|d|d.allows_grounding()));
         let vehicle_bounds=if vehicle_decoration.is_some(){
             let model=super::scene_assets::AssetPlacement{asset:super::scene_assets::Asset::Van,height_m:2.2,..Default::default()};
@@ -1586,14 +1586,18 @@ impl Scene {
         };
         for item in visible {
             let start=mesh.triangles().len();let mut relief_clearance_m=None;
-            let mut road_vehicles=Vec::new();
+            let mut road_vehicles=Vec::new();let mut road_skin=None;
             let paint=style.resolved_for_properties(&item.properties,tile.z);
             let is_building=options.role==Role::Building||(options.role==Role::Auto&&(item.building||building_hint));
             use super::scene_assets::GroundProfile;
             let surface_tag=|key:&str|item.properties.get("tags").and_then(|v|v.get(key))
                 .or_else(||feature_property(&item.properties,key)).and_then(|v|v.as_str());
             let mapped_ground=if options.source_detail&&!is_building&&matches!(&item.shape,Shape::Polygon{..}){
-                GroundProfile::mapped(surface_tag("category"),surface_tag("natural"),surface_tag("landuse"))
+                // Only the known non-geographic bundled paper feature gets a
+                // neutral illustrative backdrop. Arbitrary unmapped polygons
+                // remain unclassified, not invented grass, soil, or forest.
+                if surface_tag("name")==Some("White cartographic background (not geographic data)"){GroundProfile::Background}
+                else{GroundProfile::mapped_with_surface(surface_tag("category").or_else(||surface_tag("leisure")),surface_tag("natural"),surface_tag("landuse"),surface_tag("surface"))}
             }else{GroundProfile::None};
             // An explicit strict DSM already represents elevated surfaces.
             // Never build another structure, tree, or point asset on top of it.
@@ -1719,6 +1723,11 @@ impl Scene {
                         if let Some(resolved)=oblique_road::resolve(road,hints){
                             match resolved.source{WidthSource::Authored=>stats.road_width_authored+=1,WidthSource::Tagged=>stats.road_width_tagged+=1,WidthSource::Lanes=>stats.road_width_lanes+=1,WidthSource::Estimated=>stats.road_width_estimated+=1}
                             let north=(item.bounds.lower()[1]+item.bounds.upper()[1])*0.5;
+                            // Optical full-source style uses source surface tags and
+                            // the existing asphalt texture without widening roads.
+                            let color=if options.source_detail{
+                                let skin=oblique_road::optical_skin(color,hints);road_skin=Some((skin,item.bounds.lower(),north));skin.color
+                            }else{color};
                             stats.road_marking_segments+=oblique_road::append(mesh,points,resolved,road,north,tile.z,color,order,Some([a,b,c,d]))?;
                             if let Some((density,bounds))=vehicle_decoration.zip(vehicle_bounds){
                                 if oblique_road::illustrative_vehicle_eligible(hints.class,hints.tunnel,text("bridge"),text("access"),text("motor_vehicle")){
@@ -1757,6 +1766,7 @@ impl Scene {
                     }
                 }
             }
+            if let Some((skin,anchor,northing))=road_skin{super::oblique_road::apply_optical_skin(mesh,start,anchor,northing,skin);}
             if let Some(depth)=relief_clearance_m{mesh.mark_known_roof_faces(start,depth);}
             // Instance geometry is rigidly placed at its own DEM pivot AFTER
             // draping the source, so crowns/vehicles are never flattened twice.
@@ -1770,6 +1780,11 @@ impl Scene {
                 }
                 // Synthetic decoration uses a separate neutral material key:
                 // the car's painted model is not a textured asphalt face.
+                // Never let an optional illustration crowd a mapped road out
+                // of the render; the sampler already reserves the bulk of
+                // mesh capacity for the source scene.
+                let reserve=if tile.z>=opts.detail_zoom{2100}else{28};
+                if mesh.triangles().len().saturating_add(reserve)>mesh.triangle_limit(){vehicles.limited=true;break;}
                 if asset_budget.point_grounded_heading(&opts,car.xy,tile.z,super::oblique_road::vehicle_order(order),None,mesh,ground_sampler,Some(car.heading_deg))?{
                     stats.asset_instances+=1;stats.illustrative_vehicles+=1;
                 }

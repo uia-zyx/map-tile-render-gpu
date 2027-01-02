@@ -8,6 +8,7 @@ import hashlib, math
 MAX_CARS=20_000
 MAX_SEGMENTS=500_000
 M_PER_DEG=111319.49079327358
+RESTRICTED={'no','private','agricultural','forestry','customers'}
 ALLOWED={'motorway','trunk','primary','secondary','tertiary','motorway_link','trunk_link','primary_link','secondary_link','tertiary_link','residential','living_street','unclassified','service'}
 
 def _key(seed,*parts):
@@ -35,6 +36,7 @@ def illustrative_vehicles(roads,per_km=5.0,seed=1):
     for feature in roads:
         props=feature.get('properties') or {};g=feature.get('geometry') or {}
         if props.get('highway') not in ALLOWED or props.get('tunnel') not in (None,'no') or props.get('bridge') not in (None,'no'):continue
+        if props.get('access') in RESTRICTED or props.get('motor_vehicle') in RESTRICTED:continue
         parts=[g.get('coordinates',[])] if g.get('type')=='LineString' else g.get('coordinates',[]) if g.get('type')=='MultiLineString' else []
         for coords in parts:
             if len(coords)<2:continue
@@ -69,5 +71,5 @@ def vehicle_layers():
     layers=[]
     for layer,asset,height in [('illustrative-sedans','sedan',1.55),('illustrative-vans','van',2.2)]:
         layers.append({'id':layer,'title':f'{asset.title()} · illustrative (not observed traffic)','kind':'geojson','path':f'data/{layer}.geojson',
-             'style':{'fill':[0,0,0,0],'stroke':[0,0,0,0],'point':[0,0,0,0],'width':0,'radius':0,'generalize':False,'scene3d':{'role':'auto','assets':{'asset':asset,'placement':'points','spacing_m':12,'height_m':height,'seed':1,'min_zoom':17,'detail_zoom':21},'material':{'kind':'neutral','roughness':.65}}}})
+             'style':{'fill':[0,0,0,0],'stroke':[0,0,0,0],'point':[0,0,0,0],'width':0,'radius':0,'generalize':False,'scene3d':{'role':'auto','assets':{'asset':asset,'placement':'points','spacing_m':12,'height_m':height,'seed':1,'min_zoom':15,'detail_zoom':21},'material':{'kind':'neutral','roughness':.65}}}})
     return layers

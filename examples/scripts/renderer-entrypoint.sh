@@ -53,15 +53,17 @@ fi
 project_scope=$(/usr/bin/python3 -c 'import json,sys; p=json.load(open(sys.argv[1])); print(p.get("example_project_scope",""))' "/generations/$g/manifest.json")
 unset MAP_TEGOLA_REGIONAL_EXPORT_SCOPE
 if [ -n "$project_scope" ]; then
-  [ "$project_scope" = "$g" ] || invalid "invalid regional project scope"
+  if [ "$project_scope" != "$g" ]; then
+    /usr/bin/python3 -c 'import json,re,sys; p=json.load(open(sys.argv[1])); assert re.fullmatch(r"[a-f0-9]{16}",sys.argv[2]) and p.get("dem_recovery_from", "")==sys.argv[2] and p.get("terrain",{}).get("mode")=="auto"' "/generations/$g/manifest.json" "$project_scope" || invalid "invalid regional project scope"
+  fi
   project_parent="${MAP_PROJECTS_DIR:-/app/projects}/.regions"
-  project_root="$project_parent/$g"
+  project_root="$project_parent/$project_scope"
   [ ! -L "$project_parent" ] && [ ! -L "$project_root" ] || invalid "regional project store symlink"
   mkdir -p "$project_root"
   export MAP_PROJECTS_DIR="$project_root"
   # Match mutable Tegola bindings to this project namespace. Immutable
   # MVT keys contain the attested data_revision and remain reusable.
-  export MAP_TEGOLA_REGIONAL_EXPORT_SCOPE="$g"
+  export MAP_TEGOLA_REGIONAL_EXPORT_SCOPE="$project_scope"
 fi
 export MAP_CONFIG
 # Validated full snapshots are immutable under the read-only region_reader;
