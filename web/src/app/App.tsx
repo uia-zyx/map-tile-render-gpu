@@ -301,7 +301,7 @@ function Studio({scope,onScope}:{scope:string;onScope:(id:string)=>void}){
   }catch(e){setProjectNotice("Не удалось сохранить: "+(e instanceof Error?e.message:t("неизвестная ошибка")));}finally{setSaving(false);}
  }
  async function applyStructure(next:ProjectDraft,viewOverride?:HomeView){
-  setSaving(true);try{const view=viewOverride??mapRef.current?.currentView()??home;
+  setSaving(true);setProjectNotice('');try{const view=viewOverride??mapRef.current?.currentView()??home;
   const active=await putJson<ActiveProject>(prefix,{...next,...(isHome(view)?{view}:{})},revision);
   if(!active.applied||active.id!==scope)throw Error("Сервер не подтвердил активацию проекта");
   const previousIds=new Set(project?projectOrder(project.nodes):[]),nextIds=projectOrder(active.active.nodes),added=nextIds.filter(id=>!previousIds.has(id));

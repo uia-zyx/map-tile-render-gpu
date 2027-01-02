@@ -8,7 +8,7 @@ from pathlib import Path
 from http.server import SimpleHTTPRequestHandler,ThreadingHTTPServer
 from urllib.parse import urlparse
 from threading import Thread
-import json,os,copy,sys
+import json,os,copy,sys,time
 dist=Path(sys.argv[1] if len(sys.argv)>1 else 'web/dist').resolve()
 class Static(SimpleHTTPRequestHandler):
  def __init__(self,*a,**kw):super().__init__(*a,directory=str(dist),**kw)
@@ -84,7 +84,9 @@ def route(r):
   if fail_projects:r.fulfill(status=503,json={});return
   r.fulfill(json={'enabled':True,'projects':[{'id':'audit','title':project['title']}],'presets':[]});return
  if path==prefix:
-  if q.method=='PUT':state=q.post_data_json;calls.append(('PUT',copy.deepcopy(state)))
+  if q.method=='PUT':
+   time.sleep(.5) # A real save can outlast the previous success notification.
+   state=q.post_data_json;calls.append(('PUT',copy.deepcopy(state)))
   r.fulfill(json={'id':'audit','active':state,'applied':True,'revision':'a'*64});return
  if rest=='/vector-snapshot':r.fulfill(json={'state':'idle'});return
  if rest=='/vector-snapshot/plan' and q.method=='POST':
@@ -154,7 +156,7 @@ with sync_playwright() as pw:
   e.get_by_role('textbox',name='Поиск файлов').fill('ready.mbtiles');e.get_by_role('button',name='ready.mbtiles',exact=False).click()
   assert e.get_by_text('Растровый архив проверяется при подключении',exact=False).is_visible()
   p.screenshot(path=str(out/f'{width}-shared-mbtiles.png'))
-  e.get_by_role('button',name='Добавить в проект').click();p.wait_for_function("()=>document.body.textContent.includes('Изменения сохранены.')")
+  e.get_by_role('button',name='Добавить в проект').click();p.wait_for_function("()=>document.body.textContent.includes('Изменения сохранены.')");e.get_by_role('button',name='vector',exact=False).wait_for()
   assert any(call[0]=='PUT' and any(x.get('path')=='store:data/ready.mbtiles' for x in call[1]['sources']) and any(x.get('source_id')=='ready' for x in call[1]['nodes']) for call in calls),calls
   e=p.get_by_role('region',name='Хранилище файлов')
   e.get_by_role('textbox',name='Поиск файлов').fill('новая карта');e.get_by_role('button',name='новая карта & sample.pbf',exact=False).click()
