@@ -40,8 +40,9 @@ pub(super) enum ArchiveDiscovery{
 pub(super) async fn discover(path:&Path)->Result<ArchiveDiscovery>{native::discover(path).await}
 /// Project build already runs on a blocking worker. The same indexed SQLite
 /// reader admits raster archives only, not client-selected vector contracts.
+pub(super) fn discover_shared(path:&Path)->Result<ArchiveDiscovery>{native::discover_blocking(path)}
 pub(super) fn discover_shared_raster(path:&Path)->Result<RasterMetadata>{
- match native::discover_blocking(path)?{ArchiveDiscovery::Raster{metadata,..}=>Ok(metadata),_=>anyhow::bail!("shared vector MBTiles requires a selected vector layer; only raster MBTiles is attachable directly")}
+ match discover_shared(path)?{ArchiveDiscovery::Raster{metadata,..}=>Ok(metadata),_=>anyhow::bail!("shared vector MBTiles requires a selected vector layer; only raster MBTiles is attachable directly")}
 }
 pub(super) fn verify_revision(path:&Path,settings:&Settings)->Result<()>{
  if settings.full_features{return Ok(());}

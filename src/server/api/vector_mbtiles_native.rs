@@ -327,7 +327,7 @@ fn metadata(c:&Conn,settings:&Settings)->Result<(Metadata,bool)>{
  if let Some(v)=layer.get("minzoom"){lo=lo.max(zoom(v)?);}if let Some(v)=layer.get("maxzoom"){hi=hi.min(zoom(v)?);}ensure!(lo<=hi,"invalid layer zoom");
  Ok((Metadata{min_zoom:lo,max_zoom:hi,fields:chosen,full_features:false,feature_count:None,bounds,archive_id:None,archive_revision:None},scheme.eq_ignore_ascii_case("xyz")))
 }
-fn valid_name(s:&str)->bool{!s.is_empty()&&s.len()<=128&&!s.chars().any(|c|c<' ')}
+fn valid_name(s:&str)->bool{!s.is_empty()&&s.len()<=128&&!s.chars().any(char::is_control)}
 pub(super) async fn inspect(path:&Path,settings:&Settings)->Result<Metadata>{
  let p=path_ok(path,false)?;let settings=settings.clone();let permit=permit().await?;
  tokio::task::spawn_blocking(move||{let _permit=permit;let lease=Lease::get(&p)?;let (mut meta,_)=metadata(lease.conn(),&settings)?;meta.archive_revision=Some(revision(&lease.key));lease.finish()?;Ok(meta)}).await?

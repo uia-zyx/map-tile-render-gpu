@@ -196,6 +196,9 @@ pub enum ProjectSource {
         /// An explicitly declared shared physical elevation, rendered as hillshade.
         #[serde(default,skip_serializing_if="Option::is_none")]
         elevation: Option<SharedDem>,
+        /// Explicit sublayer of an authorized shared native vector tile archive.
+        #[serde(default,skip_serializing_if="Option::is_none")]
+        vector_layer: Option<String>,
     },
     Drawing { id:String, geometry:DrawingGeometry, revision:u32, #[serde(default,skip_serializing_if="Option::is_none")] host_layer_id:Option<String> },
     Catalog {
@@ -376,7 +379,8 @@ impl ProjectDraft {
             ensure!(sources.insert(src.id()), "duplicate source");
             match src {
                 ProjectSource::Drawing { id, revision, host_layer_id, .. } => { ensure!(valid_drawing_id(id) && *revision<=500,"invalid drawing source"); if let Some(host)=host_layer_id { ensure!(!host.is_empty() && host.len()<=80 && host.bytes().all(|c|c.is_ascii_alphanumeric()||matches!(c,b'-'|b'_')), "invalid drawing host layer"); } }
-                ProjectSource::Asset { path, elevation, .. } => {
+                ProjectSource::Asset { path, elevation, vector_layer, .. } => {
+                    if let Some(layer)=vector_layer{ensure!(elevation.is_none()&&path.starts_with("store:")&&path.to_ascii_lowercase().ends_with(".mbtiles")&&!layer.is_empty()&&layer.len()<=128&&!layer.chars().any(char::is_control),"invalid shared vector MBTiles selection");}
                     if let Some(dem)=elevation{dem.validate()?;ensure!(dem.path==*path,"shared elevation declaration must match the source file");}
                     if path.starts_with("store:"){shared_store::validate(path)?;continue;}
                     asset_ref(path)?;

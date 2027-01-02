@@ -1,6 +1,6 @@
 import {describe,it,expect} from 'vitest';
 import {effectiveScaleRange,effectiveZoomRange,querySourceForParent,queryGroupTreeError,addNode,moveNodeRelative,duplicateNode,newNodeId,defaultStyle,flatNodes,moveNode,nodeBinding,stripUnscopedAssets,validateProjectTree,layerZoomBounds,validLayerZoom,updateNode,assetKind,assetTitle,uploadLimit,parseGeoPackageCatalog,suggestedSourceId} from './projectEditDomain';
-import {datasetImportEndpoint,datasetValidationHint} from './projectEditDomain';
+import {datasetImportEndpoint,datasetValidationHint,projectLayerIsRaster} from './projectEditDomain';
 import type {ProjectDraft,ProjectNode} from '../types';
 describe('project structure',()=>{
  const leaf:ProjectNode={kind:'layer',id:'road',title:'Дороги',source_id:'roads',style:defaultStyle(),visible:true,opacity:1,min_zoom:0,max_zoom:22};
@@ -15,6 +15,15 @@ describe('project structure',()=>{
   expect(validateProjectTree(draft,null)).toBeNull();
   const safe=stripUnscopedAssets({...defaultStyle(),pattern:{asset_id:'a'.repeat(64),size:18,gap:5,angle:0,opacity:1},point_asset:{asset_id:'b'.repeat(64),size:16,unit:'px',dpi:96,anchor:'center',angle:0,opacity:1}});
   expect(safe).not.toHaveProperty('pattern');expect(safe).not.toHaveProperty('point_asset');
+ });
+ it('preserves explicit shared vector sublayers and native typed filters in unrelated edits',()=>{
+  const selected={...leaf,filter:{op:'eq',column:'rank',value:1}};
+  const shared:ProjectDraft={title:'Shared archive',sources:[{kind:'asset',id:'roads',path:'store:data/region.mbtiles',vector_layer:'roads'}],nodes:[selected]};
+  expect(validateProjectTree(shared,null)).toBeNull();
+  expect(projectLayerIsRaster(selected,shared,null)).toBe(false);
+  const raster:ProjectDraft={...shared,sources:[{kind:'asset',id:'roads',path:'store:data/region.mbtiles'}]};
+  expect(projectLayerIsRaster(selected,raster,null)).toBe(true);
+  expect(validateProjectTree(raster,null)).toContain('PostGIS');
  });
  it('binds query groups even when empty, inherits aliases and rejects cross-source or nested query groups',()=>{
   const bound:ProjectNode={kind:'group',id:'query',title:'Query',query_source_id:'roads',children:[]};

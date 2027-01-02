@@ -77,6 +77,8 @@ def route(r):
    else:entries['f:'+f['path']]={'kind':'file','file':f}
   ordered=sorted(entries);keys=[x for x in ordered if after is None or x>after];page=keys[:limit];calls.append(('LIST',folder,term,after,len(page)))
   r.fulfill(json={'entries':[entries[x] for x in page],'total':len(ordered),'next_cursor':page[-1] if len(keys)>limit else None});return
+ if path=='/api/store/mbtiles/inspect':
+  r.fulfill(json={'kind':'raster','format':'png','tile_size':256,'min_zoom':2,'max_zoom':2});return
  if path=='/api/store/pbf/resolve':
   from urllib.parse import parse_qs
   token=parse_qs(u.query)['path'][0];calls.append(('RESOLVE',token));r.fulfill(json={'prepared':None if token.startswith('store:data/') else {'generation':'test-generation','match_kind':'merged_input','tables':[{'source_id':'fixture-db','table_id':'roads','geometry_type':'line'}]}});return
@@ -165,7 +167,7 @@ with sync_playwright() as pw:
   e=p.get_by_role('region',name='Хранилище файлов');expect(e.get_by_role('button',name='city.geojson',exact=False)).to_have_attribute('aria-pressed','true');expect(e.get_by_role('button',name='Добавить в проект')).to_be_disabled()
   expect(e.locator('.store-selection')).to_contain_text('Подключён к проекту')
   e.get_by_role('textbox',name='Поиск файлов').fill('ready.mbtiles');e.get_by_role('button',name='ready.mbtiles',exact=False).click()
-  assert e.get_by_text('Растровый архив проверяется при подключении',exact=False).is_visible()
+  expect(e.get_by_text('Растровый архив проверен',exact=False)).to_be_visible()
   p.screenshot(path=str(out/f'{width}-shared-mbtiles.png'))
   e.get_by_role('button',name='Добавить в проект').click();p.wait_for_function("()=>document.body.textContent.includes('Изменения сохранены.')");expect(e.get_by_role('button',name='ready.mbtiles',exact=False)).to_have_attribute('aria-pressed','true');expect(e.get_by_role('textbox',name='Поиск файлов')).to_have_value('ready.mbtiles');expect(e.locator('.store-selection')).to_contain_text('Подключён к проекту')
   assert any(call[0]=='PUT' and any(x.get('path')=='store:data/ready.mbtiles' for x in call[1]['sources']) and any(x.get('source_id')=='ready' for x in call[1]['nodes']) for call in calls),calls

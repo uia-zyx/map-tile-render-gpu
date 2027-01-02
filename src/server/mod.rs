@@ -8,6 +8,8 @@ mod oblique;
 mod oblique_imagery;
 #[path = "api/store_pbf.rs"]
 mod store_pbf;
+#[path = "api/store_mbtiles.rs"]
+mod store_mbtiles;
 #[path = "api/scene_gallery.rs"]
 mod scene_gallery;
 #[path = "render/admission.rs"]
@@ -1227,6 +1229,7 @@ pub(crate) async fn run() -> Result<()> {
         .route("/scene3d/{z}/{x}/{y}/{file}", get(oblique::live))
         .route("/scene3d/gallery/{file}", get(scene_gallery::serve))
         .route("/api/store/pbf/resolve", get(store_pbf::resolve))
+        .route("/api/store/mbtiles/inspect", get(store_mbtiles::inspect))
         .route("/metatiles/capabilities", get(metatile::capabilities))
         .route("/metatiles/{z}/{x}/{y}", get(metatile::render))
         .route(

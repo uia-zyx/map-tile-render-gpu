@@ -178,7 +178,7 @@ export function configuredLayer(node:Extract<ProjectNode,{kind:'layer'}>,draft:P
 }
 type LayerNode=Extract<ProjectNode,{kind:'layer'}>;
 export function projectLayerIsHillshade(node:LayerNode,draft:ProjectDraft,inputs:ActiveInputs|null){const source=draft.sources.find(s=>s.id===node.source_id);return source?.kind==='asset'&&(!!source.elevation||isDemPath(source.path))||configuredLayer(node,draft,inputs)?.kind==='hillshade';}
-export function projectLayerIsRaster(node:LayerNode,draft:ProjectDraft,inputs:ActiveInputs|null){const source=draft.sources.find(s=>s.id===node.source_id);return !!source&&(source.kind==='asset'&&!source.elevation&&!isDemPath(source.path)&&/\.(tiff?|mbtiles)$/i.test(source.path)||configuredLayer(node,draft,inputs)?.kind==='raster');}
+export function projectLayerIsRaster(node:LayerNode,draft:ProjectDraft,inputs:ActiveInputs|null){const source=draft.sources.find(s=>s.id===node.source_id);return !!source&&(source.kind==='asset'&&!source.elevation&&!source.vector_layer&&!isDemPath(source.path)&&/\.(tiff?|mbtiles)$/i.test(source.path)||configuredLayer(node,draft,inputs)?.kind==='raster');}
 /** A configured alias may narrow, never widen, its operator's zoom bounds. */
 export function layerZoomBounds(node:LayerNode,draft:ProjectDraft,inputs:ActiveInputs|null):[number,number]|null{
  const source=draft.sources.find(s=>s.id===node.source_id);
@@ -225,6 +225,12 @@ export function validateProjectTree(draft:ProjectDraft,inputs:ActiveInputs|null)
  if(flat.some(f=>f.node.kind==='layer'&&f.node.blend_mode!==undefined&&!isBlendMode(f.node.blend_mode)))return 'Недопустимый режим смешивания.';
  if(flat.some(f=>f.node.kind==='layer'&&f.node.hillshade!==undefined&&(!projectLayerIsHillshade(f.node,draft,inputs)||!validHillshadeSettings(f.node.hillshade))))return 'Недопустимые параметры отмывки рельефа.';
  if(flat.some(f=>f.node.kind==='layer'&&f.node.raster_display!==undefined&&(!projectLayerIsRaster(f.node,draft,inputs)||!validRasterDisplay(f.node.raster_display))))return 'Недопустимые параметры изображения.';
- if(flat.some(f=>!!f.node.filter&&!nodeBinding(f.node,draft,inputs)))return 'Фильтр требует одной совместимой таблицы PostGIS для всех слоёв группы.';
+ if(flat.some(f=>{
+  if(!f.node.filter||nodeBinding(f.node,draft,inputs))return false;
+  const source=f.node.kind==='layer'?draft.sources.find(s=>s.id===(f.node as LayerNode).source_id):undefined;
+  // A saved native vector filter is validated by the server's declared field
+  // contract, not by PostGIS column metadata. Preserve it in unrelated edits.
+  return !(source?.kind==='asset'&&source.vector_layer);
+ }))return 'Фильтр требует одной совместимой таблицы PostGIS для всех слоёв группы.';
  return null;
 }

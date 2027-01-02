@@ -6,7 +6,7 @@ from urllib.parse import urlencode
 from PIL import Image
 from metatile_http_smoke import Native,xyz,wms,meta
 from mounted_raster_mbtiles_http_smoke import archive,rgba,close_pixels,reduced,encode,source_image,B,Z,X,Y
-from vector_mbtiles_http_smoke import make_archive
+from vector_mbtiles_http_smoke import make_archive,helper
 
 
 def run(binary,work):
@@ -16,7 +16,7 @@ def run(binary,work):
     source={name:archive(files/(name+'.mbtiles'),fmt,size,norm,scheme) for name,fmt,size,norm,scheme in cases}
     original={p.name:hashlib.sha256(p.read_bytes()).hexdigest() for p in files.glob('*.mbtiles')}
     invalid=files/'bad.mbtiles';invalid.write_bytes(b'not SQLite')
-    vector=files/'vector.mbtiles';make_archive(vector)
+    vector=files/'vector.mbtiles';make_archive(vector);vector_sha=hashlib.sha256(vector.read_bytes()).hexdigest()
     view=files/'view.mbtiles'
     with sqlite3.connect(view) as db:db.executescript("CREATE TABLE metadata(name TEXT PRIMARY KEY,value TEXT);CREATE TABLE storage(zoom_level,tile_column,tile_row,tile_data);CREATE VIEW tiles AS SELECT * FROM storage;INSERT INTO metadata VALUES('format','png');")
     (work/'config.json').write_text(json.dumps({'renderer':'cpu','layers':[]}));projects=work/'projects'
@@ -57,7 +57,7 @@ def run(binary,work):
                 page=browser.new_page(viewport={'width':390,'height':844},color_scheme='dark');errors=[];page.on('pageerror',lambda error:errors.append(str(error)))
                 page.goto(s.base+'/studio?project=browser&lang=ru&workspace=data');e=page.get_by_role('region',name='Хранилище файлов')
                 e.get_by_role('button',name='raster',exact=False).click();e.get_by_role('button',name='flat-png.mbtiles',exact=False).click()
-                assert e.get_by_text('Растровый архив проверяется при подключении',exact=False).is_visible();page.screenshot(path=str(work/'shared-mbtiles-390-selected.png'))
+                expect(e.get_by_text('Растровый архив проверен',exact=False)).to_be_visible();page.screenshot(path=str(work/'shared-mbtiles-390-selected.png'))
                 e.get_by_role('button',name='Добавить в проект').click();page.wait_for_function("()=>document.body.textContent.includes('Изменения сохранены.')")
                 active=s.json('/api/projects/browser')['active'];assert len(active['sources'])==1 and active['sources'][0]['path']=='store:raster/flat-png.mbtiles';layer=active['nodes'][0]['id']
                 rendered=s.get('/api/projects/browser'+xyz([layer],Z,X,Y))[0];assert hashlib.sha256(rendered).hexdigest()==metrics['flat-png']['sha256']
@@ -71,6 +71,91 @@ def run(binary,work):
                 active=s.json('/api/projects/browser')['active'];assert len(active['sources'])==2 and active['sources'][1]['path']=='store:raster/normalized-webp.mbtiles';layer2=active['nodes'][1]['id'];rendered2=s.get('/api/projects/browser'+xyz([layer2],Z,X,Y))[0];assert hashlib.sha256(rendered2).hexdigest()==metrics['normalized-webp']['sha256']
                 assert s.json('/api/projects/browser/assets')['assets']==[];page.screenshot(path=str(work/'shared-mbtiles-390-second-linked.png'));assert page.evaluate('document.documentElement.scrollWidth <= innerWidth+1') and not errors,errors
                 metrics['actual_mobile_browser']={'layers':[layer,layer2],'same_native_sha256':True,'folder_and_search_preserved':True};browser.close()
+        # The same explicitly selected vector sublayers are independently
+        # reusable; not raster, not promoted to full source geometry.
+        inspect=lambda path:'/api/store/mbtiles/inspect?'+urlencode({'path':path})
+        vector_path='store:raster/vector.mbtiles'
+        info=s.json(inspect(vector_path))
+        assert info['kind']=='vector' and [l['id'] for l in info['layers']]==['selected','ignored'],info
+        assert info['layers'][0]['fields']=={'kind':'String','rank':'Number','secret':'String'} and info['layers'][0]['min_zoom']==info['layers'][0]['max_zoom']==2
+        assert s.json(inspect('store:raster/flat-png.mbtiles'))['kind']=='raster'
+        from urllib.request import Request,urlopen
+        from urllib.error import HTTPError
+        def forbidden_probe(method,headers,expected):
+            try:
+                with urlopen(Request(s.base+inspect(vector_path),method=method,headers=headers),timeout=10) as r:
+                    raise AssertionError(('unexpected probe success',r.status))
+            except HTTPError as e:assert e.code==expected,(e.code,expected)
+        forbidden_probe('HEAD',{},405)
+        forbidden_probe('GET',{'Origin':'https://example.invalid'},403)
+        linked=files/'symlink.mbtiles';linked.symlink_to(vector)
+        assert s.call(inspect('store:raster/symlink.mbtiles'))[0]>=400;linked.unlink()
+        for path in ('store:raster/bad.mbtiles','store:raster/view.mbtiles','store:raster/../vector/invalid.mbtiles','/etc/passwd'):
+            assert s.call(inspect(path))[0]>=400,path
+        style={'fill':[0,1,0,1],'stroke':[0,0,1,1],'width':3,'point':[1,0,0,1],'radius':6,'generalize':False}
+        vdraft={'title':'Shared vector sublayers','sources':[],'nodes':[]}
+        for layer in ('selected','ignored'):
+            vdraft['sources'].append({'kind':'asset','id':layer,'path':vector_path,'vector_layer':layer})
+            vdraft['nodes'].append({'kind':'layer','id':layer,'source_id':layer,'title':layer,'style':style,'visible':True,'opacity':1.,'min_zoom':0,'max_zoom':22})
+        vdraft['nodes'][0]['filter']={'op':'eq','column':'kind','value':'keep'}
+        for name in ('v1','v2'):
+            p='/api/projects/'+name;s.json(p,{'title':name,'clone_configured':False},'POST');s.json(p,vdraft,'PUT')
+            m={l['id']:l for l in s.json(p+'/layers')}
+            assert m['selected']['vector_tile_native_zoom']==[2,2] and m['selected']['min_zoom']==m['selected']['max_zoom']==2
+            assert m['selected']['vector_tile_fields']==info['layers'][0]['fields'] and m['ignored']['vector_tile_layer']=='ignored'
+            assert s.json(p+'/assets')['assets']==[]
+        rendered={}
+        for layer in ('selected','ignored'):
+            path=xyz([layer],2,1,1)
+            raw=s.get('/api/projects/v1'+path)[0]
+            assert raw==s.get('/api/projects/v2'+path)[0] and rgba(raw).getbbox() is not None
+            rendered[layer]=raw
+        assert rendered['selected']!=rendered['ignored']
+        # Independent previous decoder produces plain geometries, not the
+        # shared archive's native-reader implementation; both must rasterize
+        # exactly the same selected features and polygon hole.
+        decoded=helper(vector,'tile',2,1,1);assert decoded.returncode==0,decoded.stderr
+        oracle=json.loads(decoded.stdout);oracle['features']=[f for f in oracle['features'] if f['properties'].get('kind')=='keep']
+        (store/'vector'/'oracle.geojson').write_text(json.dumps(oracle))
+        odraft={'title':'Independent MVT decode oracle','sources':[{'kind':'asset','id':'oracle','path':'store:vector/oracle.geojson'}],
+                'nodes':[{'kind':'layer','id':'oracle','source_id':'oracle','title':'Oracle','style':style,'visible':True,'opacity':1.,'min_zoom':2,'max_zoom':2}]}
+        s.json('/api/projects/oracle',{'title':'Oracle','clone_configured':False},'POST');s.json('/api/projects/oracle',odraft,'PUT')
+        assert rgba(s.get('/api/projects/oracle'+xyz(['oracle'],2,1,1))[0]).tobytes()==rgba(rendered['selected']).tobytes()
+
+        # Change only a typed filter; other sublayer and other project retain
+        # original bytes. An unknown sublayer or wrong field type is rejected.
+        changed=json.loads(json.dumps(vdraft));changed['nodes'][0]['filter']={'op':'eq','column':'rank','value':1}
+        s.json('/api/projects/v1',changed,'PUT')
+        assert s.get('/api/projects/v1'+xyz(['selected'],2,1,1))[0]!=rendered['selected']
+        assert s.get('/api/projects/v1'+xyz(['ignored'],2,1,1))[0]==rendered['ignored']
+        assert s.get('/api/projects/v2'+xyz(['selected'],2,1,1))[0]==rendered['selected']
+        for field,value in [('vector_layer','absent'),('path','store:raster/flat-png.mbtiles')]:
+            invalid_draft=json.loads(json.dumps(vdraft));invalid_draft['sources'][0][field]=value
+            assert s.call('/api/projects/v1',invalid_draft,'PUT')[0]>=400
+        invalid_draft=json.loads(json.dumps(vdraft));invalid_draft['nodes'][0]['filter']={'op':'eq','column':'rank','value':'wrong type'}
+        assert s.call('/api/projects/v1',invalid_draft,'PUT')[0]>=400
+        assert s.json('/api/projects/v1')['active']['sources']==vdraft['sources']
+        assert not list(projects.rglob('*.mbtiles'))
+        metrics['vector_layers']={'native_zoom':[2,2],'two_projects':True,'sha256':{k:hashlib.sha256(v).hexdigest() for k,v in rendered.items()},'typed_filter_isolated':True,'independent_decoder_pixels_exact':True}
+        if os.environ.get('RUSTMAP_BROWSE_BROWSER_DIST'):
+            from playwright.sync_api import sync_playwright,expect
+            s.json('/api/projects/vector-browser',{'title':'Vector archive UI','clone_configured':False},'POST')
+            with sync_playwright() as pw:
+                browser=pw.chromium.launch(executable_path=os.environ.get('CHROME_PATH','/usr/bin/chromium'),args=['--no-sandbox','--disable-dev-shm-usage','--disable-webgl','--disable-webgl2'])
+                page=browser.new_page(viewport={'width':390,'height':844},color_scheme='dark');errors=[];page.on('pageerror',lambda error:errors.append(str(error)))
+                page.goto(s.base+'/studio?project=vector-browser&lang=ru&workspace=data');e=page.get_by_role('region',name='Хранилище файлов')
+                e.get_by_role('textbox',name='Поиск файлов').fill('vector.mbtiles');e.get_by_role('button',name='vector.mbtiles',exact=False).click()
+                selector=e.get_by_label('Векторный слой архива');expect(selector).to_be_visible();selector.select_option('selected')
+                page.screenshot(path=str(work/'shared-vector-390-selected.png'))
+                e.get_by_role('button',name='Добавить в проект').click();page.wait_for_function("()=>document.body.textContent.includes('Изменения сохранены.')")
+                expect(selector).to_be_visible();selector.select_option('ignored');expect(e.get_by_role('button',name='Добавить в проект')).to_be_enabled()
+                e.get_by_role('button',name='Добавить в проект').click();page.wait_for_function("()=>document.body.textContent.includes('Изменения сохранены.')")
+                expect(selector).to_be_visible();expect(e.get_by_role('button',name='Добавить в проект')).to_be_disabled()
+                active=s.json('/api/projects/vector-browser')['active']
+                assert [l['vector_layer'] for l in active['sources']]==['selected','ignored'] and all(l['path']==vector_path for l in active['sources'])
+                assert all(n['min_zoom']==n['max_zoom']==2 for n in active['nodes']) and not errors
+                assert page.evaluate('document.documentElement.scrollWidth <= innerWidth+1')
+                page.screenshot(path=str(work/'shared-vector-390-linked.png'));browser.close()
         # Unsafe or vector SQLite archives never fall through to GDAL, and
         # project activation failure leaves the existing good revision active.
         for file in ('bad.mbtiles','vector.mbtiles','view.mbtiles'):
@@ -108,12 +193,15 @@ def run(binary,work):
         side=path.with_name(path.name+'-wal');side.symlink_to(files/'absent')
         assert s.call('/api/projects/a'+xyz(['flat-png'],Z,X,Y))[0]>=400
         side.unlink();assert s.get('/api/projects/a'+xyz(['flat-png'],Z,X,Y))[0]==second
-        assert not list(projects.rglob('*.mbtiles'))
+        assert not list(projects.rglob('*.mbtiles')) and hashlib.sha256(vector.read_bytes()).hexdigest()==vector_sha
         for file in ('normalized-jpeg.mbtiles','normalized-webp.mbtiles'):
             assert hashlib.sha256((files/file).read_bytes()).hexdigest()==original[file]
     finally:s.close()
     s=launch('shared-archives-restart')
-    try:assert s.get('/api/projects/a'+xyz(['flat-png'],Z,X,Y))[0]==second
+    try:
+        assert s.get('/api/projects/a'+xyz(['flat-png'],Z,X,Y))[0]==second
+        assert s.get('/api/projects/v2'+xyz(['selected'],2,1,1))[0]==rendered['selected']
+        assert s.get('/api/projects/v2'+xyz(['ignored'],2,1,1))[0]==rendered['ignored']
     finally:s.close()
     print(json.dumps(metrics,indent=2));(work/'metrics.json').write_text(json.dumps(metrics,indent=2))
 

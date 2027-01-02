@@ -3,7 +3,7 @@ import {useTranslation,translateIssue} from "../../i18n";
 import {useEffect,useLayoutEffect,useRef,useState,type RefObject} from 'react';
 import {Database,Layers3,Trash2,X,ChevronUp,ChevronDown,Upload,FolderOpen,Plus,File,Search,ChevronLeft,ChevronRight,ChevronDown as Expand} from 'lucide-react';
 import {CogPreparation} from './CogPreparation';
-import {StoreExplorer,type StoreFile,type PreparedPbf,type StoreNavigation} from './StoreExplorer';
+import {StoreExplorer,type StoreFile,type PreparedPbf,type StoreNavigation,type ArchiveLayer} from './StoreExplorer';
 import {CatalogFieldBrowser} from './CatalogFieldBrowser';
 import {groupProjectSources,sourceGroupMatches,type SourceGroup} from '../../domain/project/sourceGroups';
 import {CompositionOptions} from '../styles/CompositionOptions';
@@ -154,14 +154,14 @@ export function ProjectStructureEditor(p:Props){
    setDraft(d=>flatNodes(d.nodes).length>=128?d:({...d,nodes:addNode(d.nodes,null,layerNode(source,title.join('')||source.id,newNodeId(d.nodes,'layer')))}));
    setSourceNotice('Слой добавлен в черновик. Сохраните данные.');setError('');
  }
- function addExplorerLayer(asset:StoreFile){
+ function addExplorerLayer(asset:StoreFile,archiveLayer?:ArchiveLayer){
   if(!inputs||busy||uploadBusy||p.readOnly||!asset.ready||asset.import_required||flat.length>=128)return;
-  const previous=draft.sources.find(s=>s.kind==='asset'&&s.path===asset.path&&!s.elevation);
+  const previous=draft.sources.find(s=>s.kind==='asset'&&s.path===asset.path&&!s.elevation&&s.vector_layer===archiveLayer?.id);
   if(!previous&&draft.sources.length>=128){setError('Лимит: 128 слоёв/групп, 128 источников, 8 уровней.');return;}
   if(previous&&flat.some(f=>f.node.kind==='layer'&&f.node.source_id===previous.id))return;
-  const source:ProjectSource=previous??{kind:'asset',id:suggestedSourceId(asset.path,draft.sources),path:asset.path};
-  const name=Array.from(asset.name.replace(/\.[^.]+$/,'')).slice(0,100);while(new TextEncoder().encode(name.join('')).length>256)name.pop();
-  const next={...draft,sources:previous?draft.sources:[...draft.sources,source],nodes:addNode(draft.nodes,null,layerNode(source,name.join('')||source.id,newNodeId(draft.nodes,'layer')))};
+  const source:ProjectSource=previous??{kind:'asset',id:suggestedSourceId(asset.path,draft.sources),path:asset.path,...(archiveLayer?{vector_layer:archiveLayer.id}:{})};
+  const name=Array.from(archiveLayer?asset.name+' · '+archiveLayer.id:asset.name.replace(/\.[^.]+$/,'')).slice(0,100);while(new TextEncoder().encode(name.join('')).length>256)name.pop();
+  const next={...draft,sources:previous?draft.sources:[...draft.sources,source],nodes:addNode(draft.nodes,null,{...layerNode(source,name.join('')||source.id,newNodeId(draft.nodes,'layer')),...(archiveLayer?{min_zoom:archiveLayer.min_zoom,max_zoom:archiveLayer.max_zoom,style:{...defaultStyle(),generalize:false}}:{})})};
   if(dirty){setDraft(next);setSourceNotice('Слой добавлен в черновик. Сохраните данные.');return;}
   void apply(next);
  }
@@ -221,7 +221,7 @@ export function ProjectStructureEditor(p:Props){
   if(!Number.isInteger(lo)||!Number.isInteger(hi)||lo<zoomBounds[0]||hi>zoomBounds[1]||lo>hi)return;
   setDraft(d=>({...d,nodes:updateNode(d.nodes,current.node.id,n=>({...n,...patch,...(n.kind==='group'&&'min_zoom' in patch&&lo===0?{min_zoom:undefined}:{}),...(n.kind==='group'&&'max_zoom' in patch&&hi===22?{max_zoom:undefined}:{})}) as ProjectNode)}));setError('');
  }
- function sourceLabel(s:ProjectSource){return s.kind==='configured'?inputs?.configured.find(l=>l.id===s.layer_id)?.title??s.layer_id:s.kind==='catalog'?((inputs?.catalog.sources.find(c=>c.id===s.source_id)?.title??s.source_id)+' · '+s.table_id):s.kind==='drawing'?t('Рисуемый слой'):s.path.split('/').pop()??s.id;}
+ function sourceLabel(s:ProjectSource){return s.kind==='configured'?inputs?.configured.find(l=>l.id===s.layer_id)?.title??s.layer_id:s.kind==='catalog'?((inputs?.catalog.sources.find(c=>c.id===s.source_id)?.title??s.source_id)+' · '+s.table_id):s.kind==='drawing'?t('Рисуемый слой'):(s.path.split('/').pop()??s.id)+(s.vector_layer?' · '+s.vector_layer:'');}
  function used(id:string){return flat.some(f=>f.node.kind==='layer'?f.node.source_id===id:f.node.query_source_id===id);}
  const sourceGroups=inputs||loadError?groupProjectSources(draft.sources,inputs,draft.nodes):[],physicalGroups=sourceGroups.filter(g=>g.kind!=='generated'),generatedGroups=sourceGroups.filter(g=>g.kind==='generated');
  const groupLabel=(g:SourceGroup)=>g.kind==='postgis'?'PostGIS':t(g.kind==='file'?'Файл':g.kind==='drawing'?'Редактируемый':g.kind==='generated'?'Оформление':'Слой сервера');
@@ -262,7 +262,7 @@ export function ProjectStructureEditor(p:Props){
      <div className="data-draft-actions structure-footer"><StudioButton className="secondary" disabled={busy||uploadBusy||!dirty} onClick={cancel}>{t("Отменить изменения")}</StudioButton><StudioButton className="primary" disabled={busy||uploadBusy||manualBusy||!inputs||!dirty||filterEdited||manualEdited} onClick={()=>void apply()}>{busy?t("Сохраняем…"):t("Сохранить данные")}</StudioButton></div>
     </div>
     {error&&<div className="notice warning" role="alert">{translateIssue(t,error)}</div>}
-    <StoreExplorer navigation={p.storeNavigation} assets={assets} selectedPaths={new Set(draft.sources.filter(s=>s.kind==='asset'&&!s.elevation&&flat.some(f=>f.node.kind==='layer'&&f.node.source_id===s.id)).map(s=>s.kind==='asset'?s.path:''))} hillshadePaths={new Set(draft.sources.filter(s=>s.kind==='asset'&&s.elevation&&flat.some(f=>f.node.kind==='layer'&&f.node.source_id===s.id)).map(s=>s.kind==='asset'?s.path:''))} disabled={busy||uploadBusy||!!p.readOnly||!inputs} uploadDisabled={busy||uploadBusy||!!p.readOnly} onAdd={addExplorerLayer} onPrepared={addPreparedPbf} terrain={draft.shared_dem} onTerrain={assignSharedTerrain} onAdvancedUpload={()=>{setAdvanced(true);requestAnimationFrame(()=>fileInput.current?.focus());}}/>
+    <StoreExplorer navigation={p.storeNavigation} assets={assets} selectedPaths={new Set(draft.sources.filter(s=>s.kind==='asset'&&!s.elevation&&!s.vector_layer&&flat.some(f=>f.node.kind==='layer'&&f.node.source_id===s.id)).map(s=>s.kind==='asset'?s.path:''))} selectedVectorLayers={draft.sources.reduce((m,s)=>{if(s.kind==='asset'&&s.vector_layer&&flat.some(f=>f.node.kind==='layer'&&f.node.source_id===s.id)){const ids=m.get(s.path)??new Set<string>();ids.add(s.vector_layer);m.set(s.path,ids);}return m;},new Map<string,Set<string>>())} hillshadePaths={new Set(draft.sources.filter(s=>s.kind==='asset'&&s.elevation&&flat.some(f=>f.node.kind==='layer'&&f.node.source_id===s.id)).map(s=>s.kind==='asset'?s.path:''))} disabled={busy||uploadBusy||!!p.readOnly||!inputs} uploadDisabled={busy||uploadBusy||!!p.readOnly} onAdd={addExplorerLayer} onPrepared={addPreparedPbf} terrain={draft.shared_dem} onTerrain={assignSharedTerrain} onAdvancedUpload={()=>{setAdvanced(true);requestAnimationFrame(()=>fileInput.current?.focus());}}/>
     {sourceNotice&&!advanced&&<p className="small muted" role="status">{t(sourceNotice)}</p>}
     <details className="data-card data-advanced-workflow" open={advanced} onToggle={e=>{const open=e.currentTarget.open;setAdvanced(open);try{sessionStorage.setItem("rustmap.data.advanced:"+p.prefix,open?"1":"0");}catch{}}}><summary><Database size={16}/> {t("Расширенные настройки источников")}</summary><div className="data-workflow">
      <section className="data-card data-sources-section source-tree-panel" aria-label={t("Источники проекта")}>
