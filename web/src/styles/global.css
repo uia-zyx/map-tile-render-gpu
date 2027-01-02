@@ -584,3 +584,5 @@
 /* Viewport status remains interactive even inside the passive map chip row. */
 .map-top .viewport-render-chip{pointer-events:auto;gap:6px;max-width:100%;flex-wrap:wrap}
 .viewport-render-chip button{min-height:24px;padding:2px 6px;font-size:10px}
+
+.project-catalog-actions{display:flex;align-items:center;gap:6px;flex-wrap:wrap;min-width:0}.project-catalog-actions .secondary{max-width:100%;white-space:normal}.project-catalog-actions small{flex:1 1 100%;color:var(--muted)}
