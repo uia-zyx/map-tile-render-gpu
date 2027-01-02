@@ -69,6 +69,9 @@ const fn osm(id:&'static str,title_ru:&'static str,title_en:&'static str,url:&'s
         license:"ODbL 1.0",license_url:"https://www.openstreetmap.org/copyright",
         attribution:"© OpenStreetMap contributors; extract by Geofabrik",limit_bytes:PBF_LIMIT,checksum:Some(checksum)}
 }
+const GIBS:Dataset=Dataset{id:"nasa-gibs-modis-terra",title_ru:"NASA MODIS Terra · цветной снимок",title_en:"NASA MODIS Terra · true color",provider:"NASA EOSDIS GIBS",kind:"regional_geotiff",
+    url:"https://gibs.earthdata.nasa.gov/wms/epsg3857/best/wms.cgi",source_url:"https://nasa-gibs.github.io/gibs-api-docs/",license:"NASA Earth science data",license_url:"https://nasa-gibs.github.io/gibs-api-docs/",
+    attribution:"Imagery provided by NASA Global Imagery Browse Services (GIBS), ESDIS; Terra MODIS true color",limit_bytes:8*MIB,checksum:None};
 const DATASETS:&[Dataset]=&[
     earth("earth-coastline","Береговая линия мира","World coastlines","https://raw.githubusercontent.com/nvkelso/natural-earth-vector/v5.1.2/geojson/ne_110m_coastline.geojson",Some("851f581ff5ffb844deed8ae1a9ce22e3c4bb3d74fa342cadb5d8e39b41ae7c3c")),
     earth("earth-countries","Границы стран мира","World countries","https://raw.githubusercontent.com/nvkelso/natural-earth-vector/v5.1.2/geojson/ne_110m_admin_0_countries.geojson",None),
@@ -94,8 +97,47 @@ pub(super) struct OnlineJobs { jobs:Mutex<HashMap<(String,String),Arc<Job>>>, pe
 impl Default for OnlineJobs {fn default()->Self {Self{jobs:Mutex::new(HashMap::new()),permit:Arc::new(Semaphore::new(1))}}}
 struct Job { state:Mutex<Value>,cancel:watch::Sender<bool>,created:u64 }
 #[derive(Deserialize)] #[serde(deny_unknown_fields)]
-pub(super) struct Start {dataset_id:String}
-fn find_dataset(id:&str)->Option<Dataset>{ DATASETS.iter().copied().find(|d|d.id==id) }
+pub(super) struct Start {dataset_id:String,regional:Option<RegionalRequest>}
+#[derive(Clone,Deserialize,Serialize)]
+#[serde(deny_unknown_fields)]
+struct RegionalRequest { date:String,bbox:[f64;4] }
+const MERCATOR_HALF:f64=20_037_508.342789244;
+fn regional_dimensions(r:&RegionalRequest)->Result<(u32,u32)>{
+    let b=r.date.as_bytes();
+    ensure!(b.len()==10&&b[4]==b'-'&&b[7]==b'-'&&b.iter().enumerate().all(|(i,c)|i==4||i==7||c.is_ascii_digit()),"invalid imagery date");
+    let year:u32=r.date[0..4].parse()?;let month:u32=r.date[5..7].parse()?;let day:u32=r.date[8..10].parse()?;
+    let leap=year%4==0&&(year%100!=0||year%400==0);
+    let days=match month{1|3|5|7|8|10|12=>31,4|6|9|11=>30,2 if leap=>29,2=>28,_=>0};
+    ensure!(year>=2000&&day>0&&day<=days,"invalid imagery date");
+    let [x0,y0,x1,y1]=r.bbox;
+    ensure!(r.bbox.iter().all(|v|v.is_finite()&&v.abs()<=MERCATOR_HALF)&&x1>x0&&y1>y0,"invalid regional image bounds");
+    // MODIS nominal true color is 250 m at nadir. Avoid pointless resampling up to HD.
+    let lat=((y0+y1)/2.0/6378137.0).sinh().atan();
+    let ground=lat.cos();
+    let raw_width=(x1-x0)*ground/250.0;let raw_height=(y1-y0)*ground/250.0;
+    let scale=(raw_width.max(raw_height)/1024.0).max(1.0);
+    let width=(raw_width/scale).ceil().clamp(1.0,1024.0) as u32;
+    let height=(raw_height/scale).ceil().clamp(1.0,1024.0) as u32;
+    Ok((width,height))
+}
+fn regional_url(r:&RegionalRequest)->Result<reqwest::Url>{
+    let (width,height)=regional_dimensions(r)?;
+    let mut url=reqwest::Url::parse(GIBS.url)?;
+    let bbox=r.bbox.iter().map(|x|x.to_string()).collect::<Vec<_>>().join(",");
+    let width=width.to_string();let height=height.to_string();
+    url.query_pairs_mut().extend_pairs([("SERVICE","WMS"),("VERSION","1.3.0"),("REQUEST","GetMap"),("LAYERS","MODIS_Terra_CorrectedReflectance_TrueColor"),("STYLES",""),("CRS","EPSG:3857"),("FORMAT","image/tiff"),("TRANSPARENT","TRUE"),("TIME",r.date.as_str()),("BBOX",bbox.as_str()),("WIDTH",width.as_str()),("HEIGHT",height.as_str())]);
+    Ok(url)
+}
+fn verify_regional_metadata(r:&RegionalRequest,meta:&project_upload::DatasetMetadata)->Result<()>{
+    let (width,height)=regional_dimensions(r)?;
+    let project_upload::DatasetMetadata::Raster{width:w,height:h,bounds_wgs84:b,..}=meta else{anyhow::bail!("regional image is not physical raster")};
+    ensure!(*w==u64::from(width)&&*h==u64::from(height),"regional image dimensions differ");
+    let lo=crate::tile::project(&[b[0],b[1]])?;let hi=crate::tile::project(&[b[2],b[3]])?;
+    let actual=[lo[0],lo[1],hi[0],hi[1]];
+    ensure!(actual.iter().zip(r.bbox.iter()).all(|(a,b)|(a-b).abs()<=2.0),"regional image georeference differs");
+    Ok(())
+}
+fn find_dataset(id:&str)->Option<Dataset>{ if id==GIBS.id{Some(GIBS)}else{DATASETS.iter().copied().find(|d|d.id==id)} }
 fn snapshot(j:&Job)->Value{j.state.lock().map(|s|s.clone()).unwrap_or_else(|_|json!({"state":"failed","error":"download state unavailable"}))}
 fn terminal(v:&Value)->bool{matches!(v["state"].as_str(),Some("complete"|"failed"|"cancelled"))}
 fn update(j:&Job,v:Value){if let Ok(mut s)=j.state.lock(){*s=v}}
@@ -109,7 +151,7 @@ pub(super) async fn catalog(State(s):State<ProjectStore>,AxPath(key):AxPath<Stri
         jobs.iter().filter(|((project,_),_)|project==&key).max_by_key(|(_,j)|j.created).map(|(_,j)|snapshot(j))
     };
     let staged=tokio::task::spawn_blocking(move||staged_extracts(&s,&key)).await.map_err(|e|failed(e.into()))?.map_err(failed)?;
-    Ok(Json(json!({"datasets":DATASETS,"latest":latest,"staged":staged})))
+    Ok(Json(json!({"datasets":DATASETS,"regional_imagery":GIBS,"latest":latest,"staged":staged})))
 }
 pub(super) async fn status(State(s):State<ProjectStore>,AxPath((key,jid)):AxPath<(String,String)>)->Reply<Value>{
     require_active(&s,&key).await?; let job=lookup(&s,&key,&jid)?; Ok(Json(snapshot(&job)))
@@ -234,14 +276,14 @@ fn normalize_earth(bytes:&[u8])->Result<Vec<u8>>{
     }
     Ok(serde_json::to_vec(&doc)?)
 }
-async fn run(s:&ProjectStore,key:&str,d:Dataset,jid:&str,j:&Job,rx:&mut watch::Receiver<bool>)->Result<Option<Value>>{
+async fn run(s:&ProjectStore,key:&str,d:Dataset,regional:Option<RegionalRequest>,jid:&str,j:&Job,rx:&mut watch::Receiver<bool>)->Result<Option<Value>>{
     let client=http_client()?;
     let pbf=d.kind=="osm_pbf";
     let dir=if pbf{Some(staging_dir(s,key)?)}else{None};
     let limit=if let Some(dir)=&dir{remaining(dir)?.min(d.limit_bytes).min(free_budget(dir)?)}else{d.limit_bytes};
     ensure!(limit>0,"disk reserve limit reached");
     let project_dir=s.project(key,false)?.context("missing project")?;
-    if d.kind=="raster_zip" {
+    if d.kind=="raster_zip"||regional.is_some() {
         // Simultaneous input, expanded TIFF, compressed output, independent
         // validation copy and final asset; protect both possible volumes.
         require_disk(&std::env::temp_dir(),192*MIB)?;
@@ -251,9 +293,11 @@ async fn run(s:&ProjectStore,key:&str,d:Dataset,jid:&str,j:&Job,rx:&mut watch::R
         let (response,digest)=tokio::select!{_=rx.changed()=>return Ok(None),v=geofabrik_response(&client,d)=>v?};
         (response,Some(digest))
     }else{
-        (tokio::select!{_=rx.changed()=>return Ok(None),r=client.get(d.url).send()=>r?}.error_for_status()?,None)
+        let url=if let Some(r)=regional.as_ref(){regional_url(r)?}else{reqwest::Url::parse(d.url)?};
+        (tokio::select!{_=rx.changed()=>return Ok(None),r=client.get(url).send()=>r?}.error_for_status()?,None)
     };
     ensure!(res.status()==reqwest::StatusCode::OK,"unexpected download response");
+    if regional.is_some(){ensure!(res.headers().get(reqwest::header::CONTENT_TYPE).and_then(|v|v.to_str().ok()).is_some_and(|v|v.starts_with("image/tiff")),"provider did not return GeoTIFF");}
     let total=res.content_length();
     ensure!(total.is_none_or(|n|n>0&&n<=limit),"download exceeds limit");
     let tmp=if let Some(dir)=&dir{Some(tempfile::NamedTempFile::new_in(dir)?)}else{None};
@@ -283,7 +327,14 @@ async fn run(s:&ProjectStore,key:&str,d:Dataset,jid:&str,j:&Job,rx:&mut watch::R
         ensure!(actual_sha==expected,"pinned SHA-256 mismatch"); true
     }else{false};
     if let Some(mut writer)=writer.take(){writer.flush().await?;writer.sync_all().await?;}
-    let prepared=if pbf{None}else if d.kind=="raster_zip"{
+    let prepared=if pbf{None}else if let Some(r)=regional.as_ref(){
+        update(j,json!({"id":jid,"state":"running","dataset_id":d.id,"stage":"convert","bytes":count,"total_bytes":total}));
+        // WMS returns a physical EPSG:3857 GeoTIFF. Re-use the exact normal
+        // ingestion validator and verify its dimensions/extent independently.
+        let result=tokio::select!{_=rx.changed()=>return Ok(None),v=project_upload::validate(Format::Geotiff,bytes.into())=>v?};
+        verify_regional_metadata(r,&result.1)?;
+        Some((Format::Geotiff,result))
+    }else if d.kind=="raster_zip"{
         ensure!(verified,"curated raster checksum must be verified before extraction");
         require_disk(&std::env::temp_dir(),192*MIB)?;
         let member=match d.id{"earth-shaded-relief"=>"SR_50M.tif","earth-gray-relief"=>"GRAY_50M_SR_W.tif",_=>anyhow::bail!("unknown curated raster")};
@@ -302,7 +353,8 @@ async fn run(s:&ProjectStore,key:&str,d:Dataset,jid:&str,j:&Job,rx:&mut watch::R
     }
     let receipt=if let Some((format,(bytes,meta)))=prepared{
         let extension=if format==Format::Geotiff{"tif"}else{"geojson"};
-        let path=format.asset_path(&format!("{}.{extension}",d.id),&bytes);
+        let name=if let Some(r)=regional.as_ref(){format!("{}-{}.{extension}",d.id,r.date)}else{format!("{}.{extension}",d.id)};
+        let path=format.asset_path(&name,&bytes);
         let store=s.clone(); let key=key.to_owned();
         tokio::task::spawn_blocking(move||{
             let p=store.project(&key,false)?.context("missing project")?;
@@ -326,11 +378,13 @@ async fn run(s:&ProjectStore,key:&str,d:Dataset,jid:&str,j:&Job,rx:&mut watch::R
             Ok::<Value,anyhow::Error>(json!({"kind":"osm_pbf","path":format!("{key}/online-downloads/{file_name}"),"size_bytes":count}))
         }).await??
     };
-    Ok(Some(json!({"dataset":d,"receipt":receipt,"sha256":actual_sha,"checksum_verified":verified})))
+    Ok(Some(json!({"dataset":d,"receipt":receipt,"sha256":actual_sha,"checksum_verified":verified,"regional":regional})))
 }
 pub(super) async fn start(State(s):State<ProjectStore>,AxPath(key):AxPath<String>,Json(req):Json<Start>)->Reply<Value>{
     require_active(&s,&key).await?;
     let d=find_dataset(&req.dataset_id).ok_or_else(invalid)?;
+    let regional=req.regional;
+    if (d.id==GIBS.id)!=regional.is_some()||regional.as_ref().is_some_and(|r|regional_dimensions(r).is_err()){return Err(invalid());}
     let permit=s.inner.online_jobs.permit.clone().try_acquire_owned().map_err(|_|ApiError(StatusCode::TOO_MANY_REQUESTS,"another online dataset download is running"))?;
     let n=NEXT.fetch_add(1,Ordering::Relaxed);let jid=format!("online-{n:016x}");
     let (tx,mut rx)=watch::channel(false);
@@ -346,7 +400,7 @@ pub(super) async fn start(State(s):State<ProjectStore>,AxPath(key):AxPath<String
     let initial=snapshot(&job);
     tokio::spawn(async move{
         let _permit=permit;
-        let result=run(&s,&key,d,&jid,&job,&mut rx).await;
+        let result=run(&s,&key,d,regional,&jid,&job,&mut rx).await;
         let v=match result{
             Ok(Some(result))=>json!({"id":jid,"dataset_id":d.id,"state":"complete","result":result}),
             Ok(None)=>json!({"id":jid,"dataset_id":d.id,"state":"cancelled"}),
@@ -375,6 +429,19 @@ pub(super) async fn start(State(s):State<ProjectStore>,AxPath(key):AxPath<String
             if d.kind=="raster_zip"{assert_eq!(d.checksum.unwrap().len(),64);assert!(d.limit_bytes<=16*1024*1024);}
         }
         assert!(serde_json::from_value::<Start>(json!({"dataset_id":"osm-monaco","url":"https://localhost"})).is_err());
+    }
+    #[test] fn regional_gibs_only_fixed_layer_and_valid_bounds(){
+        let r=RegionalRequest{date:"2025-08-01".into(),bbox:[5_000_000.,5_300_000.,5_100_000.,5_400_000.]};
+        let url=regional_url(&r).unwrap();
+        assert_eq!(url.host_str(),Some("gibs.earthdata.nasa.gov"));
+        let q=url.query_pairs().collect::<HashMap<_,_>>();
+        assert_eq!(q["LAYERS"],"MODIS_Terra_CorrectedReflectance_TrueColor");assert_eq!(q["CRS"],"EPSG:3857");assert_eq!(q["FORMAT"],"image/tiff");
+        assert!(regional_dimensions(&r).unwrap().0<=1024);
+        for date in ["2025-02-29","2025-01-00","2025-13-01","2025-08-01&URL=http://localhost"]{
+            assert!(regional_url(&RegionalRequest{date:date.into(),bbox:r.bbox}).is_err());
+        }
+        assert!(regional_url(&RegionalRequest{date:r.date.clone(),bbox:[0.,0.,-1.,1.]}).is_err());
+        assert!(serde_json::from_value::<Start>(json!({"dataset_id":GIBS.id,"regional":{"date":"2025-08-01","bbox":r.bbox,"url":"https://localhost"}})).is_err());
     }
     #[test] fn only_exact_geofabrik_dated_redirect_is_allowed(){
         let url=reqwest::Url::parse(find_dataset("osm-monaco").unwrap().url).unwrap();

@@ -15,13 +15,14 @@ impl BuildingMaterial {
 /// facade panes or real selected light-fixture geometry. Never infer emission
 /// from general glass material, roof glazing or observed illumination.
 #[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
-pub enum NightEmission{#[default] Off,Warm,Amber,Neutral,StreetLamp}
+pub enum NightEmission{#[default] Off,Warm,Amber,Neutral,StreetLamp,EntranceLamp,VehicleHeadlight,VehicleTaillight}
 impl NightEmission{
  /// Approximate self-emitted linear RGB, not point lights or indirect GI.
  pub fn radiance(self,night:bool)->[f32;3]{
   if !night{return [0.;3]}
-  match self{Self::Off=>[0.;3],Self::Warm=>[0.87,0.44,0.13],Self::Amber=>[0.63,0.23,0.045],Self::Neutral=>[0.49,0.58,0.64],Self::StreetLamp=>[0.98,0.64,0.20]}
+  match self{Self::Off=>[0.;3],Self::Warm=>[0.87,0.44,0.13],Self::Amber=>[0.63,0.23,0.045],Self::Neutral=>[0.49,0.58,0.64],Self::StreetLamp=>[0.98,0.64,0.20],Self::EntranceLamp=>[0.95,0.59,0.17],Self::VehicleHeadlight=>[1.,0.94,0.75],Self::VehicleTaillight=>[1.,0.025,0.01]}
  }
+ pub(super) fn blender_semantic(self)->Option<&'static str>{match self{Self::Off=>None,Self::Warm=>Some("window_warm"),Self::Amber=>Some("window_amber"),Self::Neutral=>Some("window_neutral"),Self::StreetLamp=>Some("street_lamp"),Self::EntranceLamp=>Some("entrance_lamp"),Self::VehicleHeadlight=>Some("vehicle_headlight"),Self::VehicleTaillight=>Some("vehicle_taillight")}}
  /// Window center in the original full, ungrounded building chart. Centimetre
  /// quantization and a building seed keep both triangles, winding and tiles
  /// coherent. This is a fixed synthetic occupancy pattern, not a time series.

@@ -117,7 +117,9 @@ for line in (out/"server.log").read_text().splitlines():
     try: fields=json.loads(line).get("fields",{})
     except ValueError: continue
     if fields.get("message")=="blender_worker_complete": records.append(fields)
-assert sum(f.get("weather_volume_objects")==1 and f.get("weather_mode")=="blender-participating-media-synthetic" for f in records)==4,records
+assert sum(f.get("weather_volume_objects")==1 and f.get("weather_mode")=="blender-participating-media-synthetic" for f in records)==2,records
+assert sum(f.get("weather_volume_objects")==2 and f.get("weather_mode")=="blender-participating-media-synthetic" for f in records)==2,records
+assert sum(f.get("fog_grounding")=="source_dem_facets" for f in records)==4,records
 assert sum(f.get("weather_volume_objects")==0 for f in records)==2,records
 write("metrics.json",{"headers":headers,"pixels":metrics,"worker":records})
 print(json.dumps(metrics,indent=2))

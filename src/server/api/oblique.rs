@@ -10,8 +10,8 @@ use map_tile_render_gpu::engine::oblique_weather::{self,WeatherOptions,CloudType
 use map_tile_render_gpu::engine::oblique_displacement::{self,ReliefReport};
 #[derive(Deserialize)]
 #[serde(default,deny_unknown_fields)]
-pub(super) struct Params { renderer:String,blender_device:Option<String>,blender_samples:Option<u16>,blender_denoise:bool,ray_relief:u16,geometry_relief_cm:u8,tilt:u8,azimuth:u16,lighting:String,fallback_height:u16,layers:Option<String>,dem:Option<String>,mesh_revision:Option<String>,sensor:String,gsd_cm:u16,blur:u8,haze:u8,noise:u8,noise_kind:u8,imagery:Option<String>,imagery_opacity:u8,imagery_blend:String,imagery_roofs:bool,quality:String,light_quality:u8,ambient:u8,ao:u8,shadow:u8,shadow_softness:u8,motion:u8,motion_angle:u16,weather:String,cloud_type:String,weather_intensity:u8,season:String,weather_seed:u32,gsd_latitude:Option<f64>,contrast:u16,exposure:i16,saturation:u16,viewport_bbox:Option<String>,viewport_width:Option<u32>,viewport_height:Option<u32> }
-impl Default for Params{fn default()->Self {Self{renderer:"auto".into(),blender_device:None,blender_samples:None,blender_denoise:false,ray_relief:100,geometry_relief_cm:0,tilt:45,azimuth:135,lighting:"day".into(),fallback_height:10,layers:None,dem:None,mesh_revision:None,sensor:"none".into(),gsd_cm:100,blur:2,haze:8,noise:3,noise_kind:1,imagery:None,imagery_opacity:100,imagery_blend:"normal".into(),imagery_roofs:false,quality:"auto".into(),light_quality:0,ambient:50,ao:60,shadow:70,shadow_softness:2,motion:0,motion_angle:0,weather:"clear".into(),cloud_type:"auto".into(),weather_intensity:50,season:"summer".into(),weather_seed:1,gsd_latitude:None,contrast:100,exposure:0,saturation:100,viewport_bbox:None,viewport_width:None,viewport_height:None}}}
+pub(super) struct Params { renderer:String,blender_device:Option<String>,blender_samples:Option<u16>,blender_denoise:bool,blender_advanced:Option<String>,blender_light:String,sun_azimuth:Option<u16>,sun_elevation:Option<u8>,sun_strength:u16,artificial_light:u16,sky_model:String,sky_strength:u16,sky_air:u16,sky_dust:u16,ray_relief:u16,geometry_relief_cm:u8,tilt:u8,azimuth:u16,lighting:String,fallback_height:u16,layers:Option<String>,dem:Option<String>,mesh_revision:Option<String>,sensor:String,gsd_cm:u16,blur:u8,haze:u8,noise:u8,noise_kind:u8,imagery:Option<String>,imagery_opacity:u8,imagery_blend:String,imagery_roofs:bool,quality:String,light_quality:u8,ambient:u8,ao:u8,shadow:u8,shadow_softness:u8,motion:u8,motion_angle:u16,weather:String,cloud_type:String,weather_intensity:u8,fog_height_m:u16,fog_visibility_m:u16,weather_anisotropy:u8,season:String,weather_seed:u32,gsd_latitude:Option<f64>,contrast:u16,exposure:i16,saturation:u16,gamma:u16,shadows:i16,highlights:i16,viewport_bbox:Option<String>,viewport_width:Option<u32>,viewport_height:Option<u32> }
+impl Default for Params{fn default()->Self {Self{renderer:"auto".into(),blender_device:None,blender_samples:None,blender_denoise:false,blender_advanced:None,blender_light:"preset".into(),sun_azimuth:None,sun_elevation:None,sun_strength:100,artificial_light:100,sky_model:"uniform".into(),sky_strength:100,sky_air:100,sky_dust:100,ray_relief:100,geometry_relief_cm:0,tilt:45,azimuth:135,lighting:"day".into(),fallback_height:10,layers:None,dem:None,mesh_revision:None,sensor:"none".into(),gsd_cm:100,blur:2,haze:8,noise:3,noise_kind:1,imagery:None,imagery_opacity:100,imagery_blend:"normal".into(),imagery_roofs:false,quality:"auto".into(),light_quality:0,ambient:50,ao:60,shadow:70,shadow_softness:2,motion:0,motion_angle:0,weather:"clear".into(),cloud_type:"auto".into(),weather_intensity:50,fog_height_m:100,fog_visibility_m:160,weather_anisotropy:35,season:"summer".into(),weather_seed:1,gsd_latitude:None,contrast:100,exposure:0,saturation:100,gamma:100,shadows:0,highlights:0,viewport_bbox:None,viewport_width:None,viewport_height:None}}}
 static COLD:std::sync::OnceLock<tokio::sync::Mutex<()>>=std::sync::OnceLock::new();
 const VERSION:u8=19;
 #[derive(Clone)]
@@ -151,7 +151,7 @@ pub(super) async fn capabilities()->ApiResult<Json<serde_json::Value>>{
  let selected=if enabled{Some(backend().await?)}else{None};
  let pbr=matches!(&selected,Some(Backend::Gpu{..}));let raytrace=enabled&&!map_tile_render_gpu::gpu::hardware_required().map_err(fail)?;
  let adapter=match &selected{Some(Backend::Gpu{identity,..})=>Some(serde_json::json!({"backend":format!("{:?}",identity.backend),"name":identity.name,"vendor":identity.vendor,"device_type":format!("{:?}",identity.device_type),"hardware":map_tile_render_gpu::gpu::is_hardware(identity)})),_=>None};
- Ok(Json(serde_json::json!({"enabled":enabled,"experimental":true,"renderer":selected.as_ref().map(Backend::label).unwrap_or("disabled"),"adapter":adapter,"pbr":pbr,"raytrace":{"available":raytrace,"query":"renderer=raytrace","backend":"cpu-bvh","primary_rays":true,"secondary_sun_shadow_rays":true,"hardware":false,"reflections":"one_bounce_rough_scattered_water_metal_glass","path_tracing":false,"samples":[1,4],"material":"cc0_photoscan_ggx_pbr","diffuse":true,"normal":true,"roughness":true,"metallic":true,"ao":true,"height_parallax":true,"ray_relief":[0,200],"soft_shadow_samples":[1,2,4],"geometry_displacement":"measured-dem-plus-opt-in-synthetic-roof-relief","geometry_relief_cm":[0,30],"geometry_relief_zoom":[19,22],"volume_atmosphere":"hit_depth_cloud_fog_cpu_geometry_visibility","requires_geometry_light_quality_zero":true},"material_maps":{"diffuse":pbr,"normal":pbr,"roughness":pbr,"ao":pbr,"height_parallax":pbr,"geometry_displacement":"optional-supplied-roof-height-pinned-edges","geometry_relief_cm":[0,30],"geometry_relief_zoom":[19,22],"cpu_reference":"semantic_approximation","profiles":["aerial_grass_rock","forest_ground_04","roof_tiles","aerial_asphalt_01","concrete_wall_005"]},"projection":"ground_registered_orthographic","maxzoom":22,"tilt":[0,30,45,60],"azimuth":[0,45,90,135,180,225,270,315],"lighting":["day","bright","dawn","sunset","night"],"solar_profiles":{"synthetic":true,"water_haze":"localized_visible_water_geometry","directional_shadows":true},"tile_size":256,"height_fallback":"explicit_estimate","terrain_source":"project_shared_or_registered_dem","imagery":{"source":"saved-local-geotiff-cog","selector":["none","auto","layer-id"],"max_layers":4,"opacity":[0,100],"blend":["normal","multiply"],"requires_dem":true,"georeferenced":true,"roof_projection":true,"roof_projection_default":false,"roof_projection_live":"bounded"},"dem_selectors":["auto","off","project:<asset>","project-dtm:<asset>","project-dsm:<asset>","project-dsm-approx:<asset>","registry:<id>"],"terrain_surface_kinds":["unknown","dtm","dsm"],"obj_upload":false,"sensor":{"synthetic":true,"modes":["none","optical","pan","pixel","mono"],"gsd_cm":[10,1000],"blur":[0,8],"haze":[0,60],"noise":[0,20],"noise_kind":[0,1,2,3],"motion":[0,8],"motion_angle":[0,359],"contrast":[0,200],"exposure":[-100,100],"saturation":[0,200],"gsd_reference":"fixed_ground_latitude"},"quality":["auto","performance","high"],"geometry_lighting":{"quality":[0,1,2,3],"ambient":[0,100],"ao":[0,100],"shadow":[0,100],"shadow_softness":[0,8],"model":"geometry_depth_pcf_and_visible_horizon_ao"},"weather":{"modes":["clear","cloudy","fog","rain","snow"],"cloud_types":["auto","cumulus","stratus","cirrus","cumulonimbus"],"seasons":["spring","summer","autumn","winter"],"intensity":[0,100],"synthetic":true,"cloud_model":"world_space_warped_continuous_weather_field_dual_phase_diffuse_approximation","cloud_render_backend":"cpu_raymarch_adaptive_grid","cloud_shadows":"same_density_reference_plane_transmission","raytrace_volume_light":"local_geometry_visibility_and_same_density_optical_depth","streetlamp_fog":"bounded_single_scattering_from_marked_apertures_shared_cpu_visibility","not_observed_weather":true},"version":VERSION})))
+ Ok(Json(serde_json::json!({"enabled":enabled,"experimental":true,"renderer":selected.as_ref().map(Backend::label).unwrap_or("disabled"),"adapter":adapter,"pbr":pbr,"raytrace":{"available":raytrace,"query":"renderer=raytrace","backend":"cpu-bvh","primary_rays":true,"secondary_sun_shadow_rays":true,"hardware":false,"reflections":"one_bounce_rough_scattered_water_metal_glass","path_tracing":false,"samples":[1,4],"material":"cc0_photoscan_ggx_pbr","diffuse":true,"normal":true,"roughness":true,"metallic":true,"ao":true,"height_parallax":true,"ray_relief":[0,200],"soft_shadow_samples":[1,2,4],"geometry_displacement":"measured-dem-plus-opt-in-synthetic-roof-relief","geometry_relief_cm":[0,30],"geometry_relief_zoom":[19,22],"volume_atmosphere":"hit_depth_cloud_fog_cpu_geometry_visibility","requires_geometry_light_quality_zero":true},"material_maps":{"diffuse":pbr,"normal":pbr,"roughness":pbr,"ao":pbr,"height_parallax":pbr,"geometry_displacement":"optional-supplied-roof-height-pinned-edges","geometry_relief_cm":[0,30],"geometry_relief_zoom":[19,22],"cpu_reference":"semantic_approximation","profiles":["aerial_grass_rock","forest_ground_04","roof_tiles","aerial_asphalt_01","concrete_wall_005"]},"projection":"ground_registered_orthographic","maxzoom":22,"tilt":(0u8..=60).collect::<Vec<_>>(),"azimuth":(0u16..360).collect::<Vec<_>>(),"camera_angles":{"tilt_range":[0,60],"azimuth_range":[0,359],"step_degrees":1,"azimuth_semantics":"camera_position_clockwise_from_north","tilt_presets":[0,30,45,60],"azimuth_presets":[0,45,90,135,180,225,270,315]},"lighting":["day","bright","dawn","sunset","night"],"solar_profiles":{"synthetic":true,"water_haze":"localized_visible_water_geometry","directional_shadows":true},"tile_size":256,"height_fallback":"explicit_estimate","terrain_source":"project_shared_or_registered_dem","imagery":{"source":"saved-local-geotiff-cog","selector":["none","auto","layer-id"],"max_layers":4,"opacity":[0,100],"blend":["normal","multiply"],"requires_dem":true,"georeferenced":true,"roof_projection":true,"roof_projection_default":false,"roof_projection_live":"bounded"},"dem_selectors":["auto","off","project:<asset>","project-dtm:<asset>","project-dsm:<asset>","project-dsm-approx:<asset>","registry:<id>"],"terrain_surface_kinds":["unknown","dtm","dsm"],"obj_upload":false,"sensor":{"synthetic":true,"modes":["none","optical","pan","pixel","mono"],"gsd_cm":[10,1000],"blur":[0,8],"haze":[0,60],"noise":[0,20],"noise_kind":[0,1,2,3],"motion":[0,8],"motion_angle":[0,359],"contrast":[0,200],"exposure":[-100,100],"saturation":[0,200],"gamma":[50,200],"shadows":[-100,100],"highlights":[-100,100],"gsd_reference":"fixed_ground_latitude"},"quality":["auto","performance","high"],"geometry_lighting":{"quality":[0,1,2,3],"ambient":[0,100],"ao":[0,100],"shadow":[0,100],"shadow_softness":[0,8],"model":"geometry_depth_pcf_and_visible_horizon_ao"},"weather":{"modes":["clear","cloudy","fog","rain","snow"],"cloud_types":["auto","cumulus","stratus","cirrus","cumulonimbus"],"seasons":["spring","summer","autumn","winter"],"intensity":[0,100],"synthetic":true,"cloud_model":"world_space_warped_continuous_weather_field_dual_phase_diffuse_approximation","cloud_render_backend":"cpu_raymarch_adaptive_grid","cloud_shadows":"same_density_reference_plane_transmission","raytrace_volume_light":"local_geometry_visibility_and_same_density_optical_depth","streetlamp_fog":"bounded_single_scattering_from_marked_apertures_shared_cpu_visibility","not_observed_weather":true},"version":VERSION})))
 }
 fn layer_ids(app:&App,p:&Params,z:u8)->ApiResult<Vec<usize>>{
  let mut ids=Vec::new();
@@ -252,13 +252,14 @@ pub(super) async fn tile(State(app):State<Shared>,AxPath((z,x,y)):AxPath<(u8,u32
   let t=viewport.as_ref().map_or(t,|v|v.tile);
   return blender_tile(app,t,p,camera,&headers,peer,viewport).await;
  }
+ if p.blender_advanced.is_some(){return Err(bad("Blender advanced settings require Blender renderer"));}
  if viewport.is_some(){return Err(bad("Whole-screen 3D rendering requires Blender"));
  }
  let light=r::Lighting::from_name(&p.lighting).map_err(bad)?;
  if !(1..=300).contains(&p.fallback_height){return Err(bad("estimated building height must be 1..300 m"))}
  let reference_lat=p.gsd_latitude.or(app.view.map(|v|v.lat)).unwrap_or(0.);
  if !reference_lat.is_finite()||reference_lat.abs()>85.051129{return Err(bad("3D sensor reference latitude outside Mercator"))}
- let sensor=Sensor{mode:match p.sensor.as_str(){"none"=>0,"optical"=>1,"pan"=>2,"pixel"=>3,"mono"=>4,_=>return Err(bad("invalid synthetic sensor mode"))},gsd_cm:p.gsd_cm,blur:p.blur,haze:p.haze,noise:p.noise,noise_kind:p.noise_kind,motion:p.motion,motion_angle:p.motion_angle,reference_lat_e6:(reference_lat*1e6).round() as i32,context_margin:if p.light_quality!=0{10}else{0},contrast:p.contrast,exposure:p.exposure,saturation:p.saturation}.validate().map_err(bad)?;
+ let sensor=Sensor{mode:match p.sensor.as_str(){"none"=>0,"optical"=>1,"pan"=>2,"pixel"=>3,"mono"=>4,_=>return Err(bad("invalid synthetic sensor mode"))},gsd_cm:p.gsd_cm,blur:p.blur,haze:p.haze,noise:p.noise,noise_kind:p.noise_kind,motion:p.motion,motion_angle:p.motion_angle,reference_lat_e6:(reference_lat*1e6).round() as i32,context_margin:if p.light_quality!=0{10}else{0},contrast:p.contrast,exposure:p.exposure,saturation:p.saturation,gamma:p.gamma,shadows:p.shadows,highlights:p.highlights}.validate().map_err(bad)?;
  let aa_samples:u32=match p.quality.as_str(){"auto"=>0,"performance"=>1,"high"=>4,_=>return Err(bad("invalid 3D quality"))};
  let light_options=LightingOptions{quality:p.light_quality,ambient:p.ambient,ao:p.ao,shadow:p.shadow,softness:p.shadow_softness}.validate().map_err(bad)?;
  let raytrace=match p.renderer.as_str(){"raster"=>false,"raytrace"=>true,_=>return Err(bad("3D renderer must be raster or raytrace"))};
@@ -290,6 +291,7 @@ pub(super) async fn tile(State(app):State<Shared>,AxPath((z,x,y)):AxPath<(u8,u32
  // render modes retain their existing contract.
  let mapped_season=full_source&&!real_imagery&&weather.season!=0;
  let dem=tokio::task::spawn_blocking({let project=app.project_slug.clone();let shared=app.shared_dem.clone();let choice=p.dem.clone();move||terrain::select_oblique_dem(project.as_deref(),shared.as_ref(),choice.as_deref())}).await.map_err(|e|fail(e.into()))?.map_err(|_|bad("invalid or unavailable 3D DEM selector"))?;
+ let profile=if let Some(d)=&dem{Some(terrain::oblique_dem_profile(d).await?)}else{None};
  // CPU raster lighting and terrain use fixed pixel/per-feature scratch.
  // Keep BVH/local lamps, GPU, GLB and transactional roof displacement on
  // their existing separately tested mesh contract.
@@ -308,7 +310,7 @@ pub(super) async fn tile(State(app):State<Shared>,AxPath((z,x,y)):AxPath<(u8,u32
  if real_imagery&&dem.is_none(){return Err(work_limit("3D georeferenced imagery requires a measured DEM"));}
  let render_stamp={use sha2::{Digest,Sha256};let mut h=Sha256::new();h.update(b"physical-dem-v2-flat-preview");h.update(material_stamp);if light==r::Lighting::Night{h.update(b"facade-window-emission-v1");}if local_lamps{h.update(b"street-lamp-direct-v1");if weather.weather==2&&weather.intensity>0{h.update(b"street-lamp-single-scattering-v1");}}if full_source{h.update(b"coarse-canopy-v1-source-reserved-single-tile");h.update(b"full-source-physical-highway-v1");h.update(b"full-source-forest-transaction-v2");h.update(b"mapped-ground-reflectance-v3-soil-settlement-backdrop-wetland");if expanded_cpu{h.update(b"full-source-cpu-physical-work-v2");}}if !light.is_legacy(){h.update(b"solar-directional-water-haze-v1");h.update(p.lighting.as_bytes());}if raytrace{h.update(b"cpu-bvh-photoscan-pbr-v3-foliage-transmission");if light==r::Lighting::Night{h.update(b"ray-night-direct-tint-v1");}h.update([p.shadow,p.shadow_softness,p.ambient]);h.update(p.ray_relief.to_le_bytes());}if real_imagery{h.update(imagery.stamp(&app).map_err(fail)?);if p.imagery_roofs{h.update(b"roof-source-projection-v1");}}
  if geometry_relief_cm>0{h.update(b"supplied-roof-pinned-geometry-relief-v1");h.update([geometry_relief_cm]);h.update(include_bytes!("../../engine/material_assets/roof_tiles-height-ao.png"));h.update(include_bytes!("../../engine/material_assets/concrete_wall_005-height-ao.png"));}
- if water_optics{h.update(b"cpu-synthetic-optical-shelf-aperiodic-v2");} if planar_coverage{h.update(b"conservative-planar-pixel-area-v1");} update_terrain_stamp(&mut h,dem.as_ref().map(|d|&d.identity));if sensor.mode!=0{h.update(b"synthetic-optical-v5");h.update(sensor.bytes());}h.update(aa_samples.to_le_bytes());if light_options.quality!=0{h.update(b"geometry-lighting-v1");h.update(light_options.bytes());}if mapped_season{h.update(b"mapped-season-albedo-v2-crown-faces");}if weather.active(){h.update(b"volumetric-cloud-v9-continuous-lod-warp");h.update(weather.bytes());h.update([cloud_type as u8]);}let result:[u8;32]=h.finalize().into();result};
+ if water_optics{h.update(b"cpu-synthetic-optical-shelf-aperiodic-v2");} if planar_coverage{h.update(b"conservative-planar-pixel-area-v1");} update_terrain_stamp(&mut h,dem.as_ref().map(|d|&d.identity));if let Some(profile)=profile{h.update(b"dem-projection-reference-v1");h.update(profile.reference_m.to_bits().to_le_bytes());h.update(profile.reference_method.as_bytes());}if sensor.mode!=0{h.update(b"synthetic-optical-v5");h.update(sensor.bytes());}h.update(aa_samples.to_le_bytes());if light_options.quality!=0{h.update(b"geometry-lighting-v1");h.update(light_options.bytes());}if mapped_season{h.update(b"mapped-season-albedo-v2-crown-faces");}if weather.active(){h.update(b"volumetric-cloud-v9-continuous-lod-warp");h.update(weather.bytes());h.update([cloud_type as u8]);}let result:[u8;32]=h.finalize().into();result};
  let policy=if imagery.versioned(){composite::final_source_stamp(&app,t,&ids).ok()}else{None};
  let night=light==r::Lighting::Night;let cache_key=key(t,&ids,camera,night,p.fallback_height,render_stamp,policy.and_then(|v|v.stamp));
  let reduced_key=key(t,&ids,camera,night,p.fallback_height,reduced_stamp(render_stamp),policy.and_then(|v|v.stamp));
@@ -335,7 +337,6 @@ pub(super) async fn tile(State(app):State<Shared>,AxPath((z,x,y)):AxPath<(u8,u32
  // Local immutable vectors use 2x2 geographic tiles, encoding all four crops.
  let view=if policy.is_some()&&z>0&&!managed&&!(full_source&&z<=15)&&!(raytrace&&aa_samples==4){Tile::metatile(z,x&!1,y&!1,2).map_err(bad)?}else{t};
  let bounds=view.bounds();let max_lat_scale=r::mercator_height(r::MAX_HEIGHT_M,bounds[1].abs().max(bounds[3].abs())+10_000.);
- let profile=if let Some(d)=&dem{Some(terrain::oblique_dem_profile(d).await?)}else{None};
  checkpoint()?;
  let lamp_margin=if local_lamps{map_tile_render_gpu::engine::oblique_raytrace::street_light_margin_px(z,bounds[1].abs().max(bounds[3].abs())+10_000.,camera)}else{0.};
  let pad=(if let Some(profile)=profile{(profile.max_relative_projected_m+profile.max_structure_projected_m)*(f64::from(camera.tilt).to_radians().tan()+if !light.is_legacy(){light.shadow_slope()*2.}else if light_options.quality!=0||raytrace{1.54}else{0.})/r::metres_per_pixel(z)+128.}else{if light.is_legacy(){camera.query_pad_px(z,max_lat_scale)}else{camera.query_pad_px_with_light(z,max_lat_scale,light)}})+extra_halo+lamp_margin;if pad>50_000.{return Err(work_limit("3D source buffer too large at this zoom/latitude"));}
@@ -450,7 +451,7 @@ pub(super) async fn tile(State(app):State<Shared>,AxPath((z,x,y)):AxPath<(u8,u32
        tracing::debug!(target:"map_tile_render_gpu::oblique",elapsed_ms=started.elapsed().as_secs_f64()*1000.,backend=worker_backend.label(),lamps=m.lamps,view_rays=m.view_rays,scatter_samples=m.scatter_samples,visibility_rays=m.visibility_rays,illuminated_pixels=m.illuminated_pixels,tested_work=m.tested_work,"local street-lamp fog single scattering");
     }
     native_checkpoint(worker_cancel.as_deref())?;
-    let (rgba_source,size)=if sensor.mode!=0{(oblique_sensor::apply(&rgba_source,rect,sensor)?,256*view.span() as usize)}else if rect.halo!=0{
+    let (rgba_source,size)=if sensor.mode!=0{(oblique_sensor::apply_with_night(&rgba_source,rect,sensor,!light.is_daylight())?,256*view.span() as usize)}else if rect.halo!=0{
        let core=256*view.span() as usize;let halo=rect.halo as usize;let mut crop=Vec::with_capacity(core*core*4);
        for y in 0..core{let start=((y+halo)*size+halo)*4;crop.extend_from_slice(&rgba_source[start..start+core*4]);}(crop,core)
     }else{(rgba_source,size)};
@@ -493,7 +494,7 @@ async fn blender_tile(app:Shared,t:Tile,mut p:Params,camera:r::Camera,headers:&a
  if p.geometry_relief_cm>oblique_displacement::MAX_RELIEF_CM{return Err(bad("geometry_relief_cm must be 0..30"))}
  let reference_lat=p.gsd_latitude.or(app.view.map(|v|v.lat)).unwrap_or(0.);
  if !reference_lat.is_finite()||reference_lat.abs()>85.051129{return Err(bad("3D sensor reference latitude outside Mercator"))}
- let sensor=Sensor{mode:match p.sensor.as_str(){"none"=>0,"optical"=>1,"pan"=>2,"pixel"=>3,"mono"=>4,_=>return Err(bad("invalid synthetic sensor mode"))},gsd_cm:p.gsd_cm,blur:p.blur,haze:p.haze,noise:p.noise,noise_kind:p.noise_kind,motion:p.motion,motion_angle:p.motion_angle,reference_lat_e6:(reference_lat*1e6).round() as i32,context_margin:0,contrast:p.contrast,exposure:p.exposure,saturation:p.saturation}.validate().map_err(bad)?;
+ let sensor=Sensor{mode:match p.sensor.as_str(){"none"=>0,"optical"=>1,"pan"=>2,"pixel"=>3,"mono"=>4,_=>return Err(bad("invalid synthetic sensor mode"))},gsd_cm:p.gsd_cm,blur:p.blur,haze:p.haze,noise:p.noise,noise_kind:p.noise_kind,motion:p.motion,motion_angle:p.motion_angle,reference_lat_e6:(reference_lat*1e6).round() as i32,context_margin:0,contrast:p.contrast,exposure:p.exposure,saturation:p.saturation,gamma:p.gamma,shadows:p.shadows,highlights:p.highlights}.validate().map_err(bad)?;
  let mut weather=WeatherOptions::from_names(&p.weather,p.weather_intensity,&p.season,p.weather_seed).map_err(bad)?;
  let cloud=CloudType::from_name(&p.cloud_type).map_err(bad)?;
  let ids=layer_ids(&app,&p,t.z)?;
@@ -501,15 +502,16 @@ async fn blender_tile(app:Shared,t:Tile,mut p:Params,camera:r::Camera,headers:&a
  let mapped_season=if weather.season!=0&&imagery.empty()&&ids.iter().any(|&i|app.layers[i].cfg.style.scene3d.as_ref().is_some_and(|s|s.source_detail)){let season=weather.season;weather.season=0;season}else{0};
  let rect=r::TileRect::new(t.z,t.x,t.y,t.span()).map_err(bad)?.with_halo(sensor.required_halo(t.z)).map_err(bad)?;
  let lighting=LightingOptions{quality:p.light_quality,ambient:p.ambient,ao:p.ao,shadow:p.shadow,softness:p.shadow_softness}.validate().map_err(bad)?;
- let settings=super::blender::xyz_settings(headers,peer,&p.renderer,p.blender_device.as_deref(),p.blender_samples,p.blender_denoise,p.quality.as_str(),camera,light,rect,sensor,weather,cloud,lighting)?;
+ let illumination=super::blender::BlenderIllumination::validated(light,&p.blender_light,p.sun_azimuth,p.sun_elevation,p.sun_strength,p.artificial_light)?;
+ let settings=super::blender::xyz_settings(headers,peer,&p.renderer,p.blender_device.as_deref(),p.blender_samples,p.blender_denoise,p.quality.as_str(),camera,light,rect,sensor,weather,cloud,lighting,p.fog_height_m,p.fog_visibility_m,p.weather_anisotropy,illumination,p.blender_advanced.as_deref(),&p.sky_model,p.sky_strength,p.sky_air,p.sky_dust)?;
  let generation=app.source_cache.final_cache_generation();
  let stamp=composite::final_source_stamp(&app,t,&ids).ok();
  // Acquire Blender admission before preparing its large independent scene;
  // native render_permit/cold guard release when live_impl returns.
  let _external=super::blender::xyz_slot(&settings).await?;
  checkpoint()?;
- p.renderer="raster".into();
- let response=live_impl(app.clone(),t.z,t.x,t.y,"model.glb".into(),p,Some((camera,light,rect.halo,mapped_season)),Some(t)).await?;
+ p.renderer="raster".into();p.blender_advanced=None;
+ let response=live_impl(app.clone(),t.z,t.x,t.y,"model.glb".into(),p,Some((camera,light,rect.halo,mapped_season,illumination)),Some(t)).await?;
  checkpoint()?;
  let output=super::blender::xyz_render(&app,t,ids.clone(),response,&settings).await?;
  if generation!=app.source_cache.final_cache_generation()||stamp!=composite::final_source_stamp(&app,t,&ids).ok(){return Err(ApiError(StatusCode::CONFLICT,"3D source revised; retry tile".into()))}
@@ -519,7 +521,7 @@ async fn blender_tile(app:Shared,t:Tile,mut p:Params,camera:r::Camera,headers:&a
 pub(super) async fn live(State(app):State<Shared>,AxPath((z,x,y,file)):AxPath<(u8,u32,u32,String)>,Query(p):Query<Params>)->ApiResult<Response>{
  live_impl(app,z,x,y,file,p,None,None).await
 }
-async fn live_impl(app:Shared,z:u8,x:u32,y:u32,file:String,p:Params,projected:Option<(r::Camera,r::Lighting,u8,u8)>,projected_view:Option<Tile>)->ApiResult<Response>{
+async fn live_impl(app:Shared,z:u8,x:u32,y:u32,file:String,p:Params,projected:Option<(r::Camera,r::Lighting,u8,u8,super::blender::BlenderIllumination)>,projected_view:Option<Tile>)->ApiResult<Response>{
  if request_guard::public_viewer_enabled(){return Err(disabled())}
  checkpoint()?;
  if !matches!(p.renderer.as_str(),"raster"|"auto"){return Err(bad("external or ray renderers are available only for server PNG tiles, not live GLB"));}
@@ -538,7 +540,7 @@ async fn live_impl(app:Shared,z:u8,x:u32,y:u32,file:String,p:Params,projected:Op
  checkpoint()?;
  let profile=if let Some(d)=&dem{Some(terrain::oblique_dem_profile(d).await?)}else{None};
  checkpoint()?;
- let pad=if let Some((camera,light,halo,_))=projected{
+ let pad=if let Some((camera,_light,halo,_,illumination))=projected{
   let b=view.bounds();let max_h=r::mercator_height(r::MAX_HEIGHT_M,b[1].abs().max(b[3].abs())+10_000.);
   // Nadir geometry never shifts horizontally with height. A mountain in
   // a different part of a regional DEM therefore must not expand an urban
@@ -547,7 +549,8 @@ async fn live_impl(app:Shared,z:u8,x:u32,y:u32,file:String,p:Params,projected:Op
   // greater); very distant terrain shadows are an approximation.
   let water_shelf=ids.iter().filter_map(|&i|app.layers[i].cfg.style.scene3d.as_ref().and_then(|s|s.material)).filter(|m|m.kind==MaterialKind::Water&&m.shallow_mix()>0.).map(|m|m.optical_shelf_m()).fold(0.,f64::max);
   let local_shadow=r::mercator_height(1000f64.max(water_shelf),b[1].abs().max(b[3].abs())+10_000.);
-  (if camera.tilt==0{(local_shadow.max(max_h*light.shadow_slope())/r::metres_per_pixel(z))+32.}else if let Some(profile)=profile{(profile.max_relative_projected_m+profile.max_structure_projected_m)*(f64::from(camera.tilt).to_radians().tan()+light.shadow_slope().max(1.54)*2.)/r::metres_per_pixel(z)+128.}else{camera.query_pad_px_with_light(z,max_h,light)+128.})+f64::from(halo)
+  let direction=illumination.shadow_direction();let slope=direction[0].hypot(direction[1])/direction[2];
+  (if camera.tilt==0{(local_shadow.max(max_h*slope)/r::metres_per_pixel(z))+32.}else if let Some(profile)=profile{(profile.max_relative_projected_m+profile.max_structure_projected_m)*(f64::from(camera.tilt).to_radians().tan()+slope.max(1.54)*2.)/r::metres_per_pixel(z)+128.}else{max_h*(f64::from(camera.tilt).to_radians().tan()+slope)/r::metres_per_pixel(z)+256.})+f64::from(halo)
  }else{32.};
  // Projected Blender footprints are geographic: a fixed number of pixels
  // becomes a tiny physical distance at z21–22. Admit the full conservative
@@ -562,8 +565,9 @@ async fn live_impl(app:Shared,z:u8,x:u32,y:u32,file:String,p:Params,projected:Op
  let flat_preview=terrain_grid.as_ref().is_some_and(|g|!g.has_faces());
  if flat_preview&&!imagery.empty(){return Err(work_limit("selected DEM provides no measured terrain facets at this tile scale; zoom in or turn off imagery"));}
  let mut terrain_grid=terrain_grid.filter(|g|g.has_faces());
- if let (Some((camera,light,halo,_)),Some(grid))=(projected,terrain_grid.as_mut()){
-  grid.set_projected_visibility(r::TileRect::new(z,view.x,view.y,view.span()).map_err(bad)?,camera,f64::from(halo),light);
+ if let (Some((camera,_light,halo,_,illumination)),Some(grid))=(projected,terrain_grid.as_mut()){
+  let b=view.bounds();let lamp_margin=if illumination.fixtures(){r::mercator_height(45.,b[1].abs().max(b[3].abs()))/r::metres_per_pixel(z)}else{0.};
+  grid.set_projected_visibility_direction(r::TileRect::new(z,view.x,view.y,view.span()).map_err(bad)?,camera,f64::from(halo)+lamp_margin,illumination.shadow_direction());
  }
  let reference=if flat_preview{0.}else{profile.map(|p|p.reference_m).unwrap_or(0.)};
  let image_grid=imagery.warp(&app,view.padded_bounds(pad),z).await?;
@@ -588,7 +592,7 @@ async fn live_impl(app:Shared,z:u8,x:u32,y:u32,file:String,p:Params,projected:Op
   let mut mesh=capacity.map_or_else(r::Mesh::default,|c|r::Mesh::for_full_source_raster(c.mesh_bytes));
   if let Some(c)=capacity{tracing::debug!(target:"map_tile_render_gpu::blender",request_id,zoom=z,pad,mesh_triangle_limit=mesh.triangle_limit(),mesh_budget_bytes=c.mesh_bytes,glb_budget_bytes=c.glb_bytes,"Blender source preparation capacity");}
   // Only projected Blender receives physical woodland proxy placement. Do not duplicate strict DSM surfaces.
-  if let Some((_,_,_,season))=projected{if image_grid.is_none()&&terrain_grid.as_ref().is_none_or(|d|d.allows_grounding()){mesh.set_blender_forest_proxies(season);}}
+  if let Some((_,_,_,season,illumination))=projected{mesh.set_blender_night_fixtures(illumination.fixtures()&&image_grid.is_none()&&terrain_grid.as_ref().is_none_or(|d|d.allows_grounding()));if image_grid.is_none()&&terrain_grid.as_ref().is_none_or(|d|d.allows_grounding()){mesh.set_blender_forest_proxies(season);}}
   if let Some(im)=image_grid{mesh.set_imagery(im);mesh.set_imagery_roofs(roof_imagery);}
   let mut stats=SceneStats::default();
   // Keep the entire bounded DEM query as Blender shadow occluders, even
@@ -616,7 +620,7 @@ async fn live_impl(app:Shared,z:u8,x:u32,y:u32,file:String,p:Params,projected:Op
    }
   }
   native_checkpoint(worker_cancel.as_deref())?;
-  if let Some((_,_,_,season))=projected{if season!=0{mesh.apply_mapped_season(season,|o|protected.contains(&o));}if geometry_relief!=0{oblique_displacement::apply(&mut mesh,z,geometry_relief)?;}}
+  if let Some((_,_,_,season,_))=projected{if season!=0{mesh.apply_mapped_season(season,|o|protected.contains(&o));}if geometry_relief!=0{oblique_displacement::apply(&mut mesh,z,geometry_relief)?;}}
   if let Some(c)=capacity{
    let result=map_tile_render_gpu::engine::live_scene::export_mercator_with_materials(&mesh,view.bounds(),view.padded_bounds(pad),reference,c,&material_palette);
    match &result{
@@ -638,7 +642,7 @@ async fn live_impl(app:Shared,z:u8,x:u32,y:u32,file:String,p:Params,projected:Op
  if file=="tileset.json"{if let Some(original)=result.tileset["root"]["content"]["uri"].as_str(){result.tileset["root"]["content"]["uri"]=serde_json::Value::String(format!("{original}&mesh_revision={hash}"));}}
  let surface=if flat_preview{"none"}else{dem.as_ref().map(terrain::ObliqueDem::surface_kind).unwrap_or("none")};
  let grounding=if flat_preview{"no-measured-facets"}else{dem.as_ref().map(terrain::ObliqueDem::grounding_mode).unwrap_or("flat")};
- result.tileset["asset"]["extras"]["rustmap_terrain"]=serde_json::json!({"surface_kind":surface,"grounding_mode":grounding});
+ result.tileset["asset"]["extras"]["rustmap_terrain"]=serde_json::json!({"surface_kind":surface,"grounding_mode":grounding,"reference_m":if flat_preview{None}else{profile.map(|v|v.reference_m)},"reference_method":if flat_preview{None}else{profile.map(|v|v.reference_method)}});
  result.tileset["asset"]["extras"]["rustmap_source"]=serde_json::json!({"requested_xyz_zoom":z,"tegola_maxzoom":source_maxzoom,"flat_clipped_layers":flat_clipped,"managed_sql_halo_layers":sql_halo_fallbacks});
  let glb_size=result.glb.len();
  let (mime,bytes)=if file=="model.glb"{("model/gltf-binary",result.glb)}else{("application/json",serde_json::to_vec(&result.tileset).map_err(|e|fail(e.into()))?)};
@@ -648,6 +652,7 @@ async fn live_impl(app:Shared,z:u8,x:u32,y:u32,file:String,p:Params,projected:Op
  if !imagery.empty(){response.headers_mut().insert("x-map-imagery","georeferenced-raster-drape".parse().unwrap());}
  response.headers_mut().insert("x-map-3d-terrain-surface",surface.parse().unwrap());
  response.headers_mut().insert("x-map-3d-terrain-grounding",grounding.parse().unwrap());
+ if !flat_preview{if let Some(profile)=profile{response.headers_mut().insert("x-map-3d-reference-method",profile.reference_method.parse().unwrap());response.headers_mut().insert("x-map-3d-reference-m",format!("{:.3}",profile.reference_m).parse().unwrap());}}
  if let Some(cap)=source_maxzoom{response.headers_mut().insert("x-map-3d-source-maxzoom",cap.to_string().parse().unwrap());}
  response.headers_mut().insert("x-map-3d-flat-clipped-layers",flat_clipped.to_string().parse().unwrap());
  if sql_halo_fallbacks>0{response.headers_mut().insert("x-map-3d-source-fallback","managed-sql-halo".parse().unwrap());response.headers_mut().insert("x-map-3d-source-fallback-layers",sql_halo_fallbacks.to_string().parse().unwrap());}

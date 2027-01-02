@@ -20,6 +20,12 @@ describe('3D render settings',()=>{
   const clear=obliqueParams({...defaultObliqueCamera,weather:'clear',cloudType:'cirrus'},[]);
   expect(active.get('cloud_type')).toBe('cirrus');expect(clear.has('cloud_type')).toBe(false);
  });
+ it('sends independent Blender fog height, visibility and phase only in active weather',()=>{
+  const c={...defaultObliqueCamera,renderer:'cycles' as const,weather:'fog' as const,weatherIntensity:85,fogHeightM:35,fogVisibilityM:80,weatherAnisotropy:65};
+  expect(Object.fromEntries(obliqueParams(c,[]))).toMatchObject({fog_height_m:'35',fog_visibility_m:'80',weather_anisotropy:'65'});
+  expect(obliqueParams({...c,weather:'clear'},[]).has('fog_height_m')).toBe(false);
+  expect(obliqueParams({...c,renderer:'raster'},[]).has('fog_height_m')).toBe(false);
+ });
  it('ordinary XYZ Blender carries optical, seasonal, weather and explicit hardware settings but no native AO control',()=>{
   const q=obliqueParams({...defaultObliqueCamera,renderer:'cycles',blenderDevice:'cuda',blenderSamples:32,blenderDenoise:true,weather:'snow',season:'winter',sensor:'mono',ao:90},['buildings']);
   expect(Object.fromEntries(q)).toMatchObject({renderer:'cycles',blender_device:'cuda',blender_samples:'32',blender_denoise:'true',weather:'snow',season:'winter',sensor:'mono'});
@@ -35,6 +41,12 @@ describe('3D render settings',()=>{
   expect(obliqueParams({...base,blenderSamples:4096},[]).get('blender_samples')).toBe('4096');
   expect(obliqueParams({...base,blenderSamples:4,quality:'high'},[]).get('blender_samples')).toBe('4');
   expect(obliqueParams(defaultObliqueCamera,[]).has('blender_samples')).toBe(false);
+ });
+ it('sends explicit Blender lighting and sun controls only to Blender',()=>{
+  const base={...defaultObliqueCamera,renderer:'cycles' as const,lighting:'night' as const,blenderLight:'moonlight' as const,sunAzimuth:90,sunElevation:18,sunStrength:75,artificialLight:0};
+  expect(Object.fromEntries(obliqueParams(base,[]))).toMatchObject({blender_light:'moonlight',sun_azimuth:'90',sun_elevation:'18',sun_strength:'75',artificial_light:'0'});
+  const native=obliqueParams({...base,renderer:'raster'},[]);
+  for(const key of ['blender_light','sun_azimuth','sun_elevation','sun_strength','artificial_light'])expect(native.has(key)).toBe(false);
  });
  it('sends roof geometry relief only when explicitly selected',()=>{
   expect(obliqueParams({...defaultObliqueCamera,geometryReliefCm:20},[]).get('geometry_relief_cm')).toBe('20');

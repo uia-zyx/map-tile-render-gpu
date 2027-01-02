@@ -18,6 +18,7 @@ const FOREST_MODELS:[(&str,&[u8]);3]=[
 ];
 const WATER_SCRIPT:&str=include_str!("../../../examples/scene3d/blender/water_material.py");
 const WEATHER_VOLUME_SCRIPT:&str=include_str!("../../../examples/scene3d/blender/weather_volume.py");
+const NIGHT_LIGHT_SCRIPT:&str=include_str!("../../../examples/scene3d/blender/night_lighting.py");
 fn cloud_name(cloud:CloudType)->&'static str{match cloud{CloudType::Auto=>"auto",CloudType::Cumulus=>"cumulus",CloudType::Stratus=>"stratus",CloudType::Cirrus=>"cirrus",CloudType::Cumulonimbus=>"cumulonimbus"}}
 fn weather_name(weather:WeatherOptions)->&'static str{match weather.weather{1=>"cloudy",2=>"fog",3=>"rain",4=>"snow",_=>"clear"}}
 fn volumetric_weather_active(weather:WeatherOptions)->bool{weather.weather!=0&&weather.intensity!=0}
@@ -65,7 +66,7 @@ pub(super) fn check_operator(headers:&HeaderMap,peer:SocketAddr,mutation:bool)->
 pub(super) fn capabilities(headers:&HeaderMap,peer:SocketAddr)->Response{
  let value=match config(){
   Some(c)=>{if !request_guard::blender_local_operator(headers,peer,c.trusted_gateway,false){return no_store((StatusCode::FORBIDDEN,Json(json!({"available":false,"reason":"local_operator_only"}))).into_response())}
-   json!({"available":true,"local_operator_only":true,"engines":["cycles","eevee"],"cycles_devices":["cpu","cuda","optix","hip","oneapi","metal"],"max_size":c.max_size,"timeout_secs":c.timeout.as_secs(),"scope":"ground_registered_xyz_tiles","physical_gpu_verified":false,"native_default_unchanged":false,"xyz":true,"default_device":default_device(),"default_engine":"cycles"})},
+   json!({"available":true,"local_operator_only":true,"engines":["cycles","eevee"],"cycles_devices":["cpu","cuda","optix","hip","oneapi","metal"],"max_size":c.max_size,"timeout_secs":c.timeout.as_secs(),"scope":"ground_registered_xyz_tiles","physical_gpu_verified":false,"native_default_unchanged":false,"xyz":true,"default_device":default_device(),"default_engine":"cycles","sky_environment":{"models":["uniform","nishita"],"nishita_engines":["cycles"],"strength":[0,200],"air":[0,200],"dust":[0,1000],"sun_disc":false,"night":"uniform","synthetic":true},"volumetric_weather":{"fog_height_m":[5,1000],"fog_visibility_m":[20,5000],"weather_anisotropy":[0,85],"fog_grounding":"source_dem_facets_or_explicit_flat_reference","cloud_altitude_reference":"source_vertical_datum_zero","synthetic":true}})},
   None=>json!({"available":false,"reason":if request_guard::public_viewer_enabled(){"public_viewer"}else if std::env::var("MAP_BLENDER_ENABLE").as_deref()!=Ok("1"){"operator_opt_in_required"}else if trusted_gateway().is_err(){"invalid_trusted_peer"}else{"worker_not_configured"}})};
  no_store(Json(value).into_response())
 }
@@ -77,6 +78,63 @@ impl Engine{fn name(self)->&'static str{match self{Self::Cycles=>"cycles",Self::
 #[derive(Clone,Copy,Debug,Deserialize)]#[serde(rename_all="lowercase")]
 enum Device{Cpu,Cuda,Optix,Hip,Oneapi,Metal}
 impl Device{fn name(self)->&'static str{match self{Self::Cpu=>"cpu",Self::Cuda=>"cuda",Self::Optix=>"optix",Self::Hip=>"hip",Self::Oneapi=>"oneapi",Self::Metal=>"metal"}}}
+// Only fixed render settings; no Blender expressions, Python or paths.
+#[derive(Clone,Copy,Debug,Default,PartialEq,Deserialize,serde::Serialize)]
+#[serde(default,deny_unknown_fields)]
+struct AdvancedRender {
+ #[serde(skip_serializing_if="Option::is_none")] bounces:Option<Bounces>,
+ #[serde(skip_serializing_if="Option::is_none")] adaptive:Option<AdaptiveSampling>,
+ #[serde(skip_serializing_if="Option::is_none")] denoiser:Option<Denoiser>,
+ #[serde(skip_serializing_if="Option::is_none")] eevee_raytracing:Option<bool>,
+ #[serde(skip_serializing_if="Option::is_none")] focus:Option<FocusSettings>,
+}
+#[derive(Clone,Copy,Debug,PartialEq,Deserialize,serde::Serialize)]
+#[serde(deny_unknown_fields)]
+struct Bounces{max:u8,diffuse:u8,glossy:u8,transmission:u8,transparent:u8,volume:u8}
+#[derive(Clone,Copy,Debug,PartialEq,Deserialize,serde::Serialize)]
+#[serde(deny_unknown_fields)]
+struct AdaptiveSampling{enabled:bool,#[serde(skip_serializing_if="Option::is_none")]threshold_milli:Option<u16>,#[serde(skip_serializing_if="Option::is_none")]min_samples:Option<u16>}
+#[derive(Clone,Copy,Debug,PartialEq,Deserialize,serde::Serialize)]
+#[serde(rename_all="snake_case")]
+enum Denoiser{OidnCpu,Optix}
+#[derive(Clone,Copy,Debug,PartialEq,Deserialize,serde::Serialize)]
+#[serde(deny_unknown_fields)]
+struct FocusSettings{mode:FocusMode,#[serde(skip_serializing_if="Option::is_none")]height_m:Option<i32>,aperture_cm:u32}
+#[derive(Clone,Copy,Debug,PartialEq,Deserialize,serde::Serialize)]
+#[serde(rename_all="snake_case")]
+enum FocusMode{Ground,Cloud,Height}
+impl AdvancedRender{
+ fn parse(raw:Option<&str>,engine:Engine,device:Device,samples:u16,denoise:bool)->ApiResult<Self>{
+  let Some(raw)=raw else{return Ok(Self::default())};
+  if raw.len()>1024{return Err(bad("Blender advanced settings exceed 1024 bytes"))}
+  let v:Self=serde_json::from_str(raw).map_err(|_|bad("invalid Blender advanced settings"))?;
+  if matches!(engine,Engine::Eevee)&&(v.bounces.is_some()||v.adaptive.is_some()||v.denoiser.is_some()||v.focus.is_some()){return Err(bad("Cycles advanced settings not supported by Eevee"))}
+  if matches!(engine,Engine::Cycles)&&v.eevee_raytracing.is_some(){return Err(bad("Eevee ray tracing not supported by Cycles"))}
+  if let Some(b)=v.bounces{if b.max>64||[b.diffuse,b.glossy,b.transmission,b.transparent,b.volume].into_iter().any(|n|n>b.max){return Err(bad("Blender bounce counts must be 0..64 and not exceed total bounces"))}}
+  if let Some(a)=v.adaptive{if (!a.enabled&&(a.threshold_milli.is_some()||a.min_samples.is_some()))||a.threshold_milli.is_some_and(|x|x>1000)||a.min_samples.is_some_and(|x|x>samples){return Err(bad("invalid Cycles adaptive threshold or minimum samples"))}}
+  if let Some(d)=v.denoiser{if !denoise||d==Denoiser::Optix&&!matches!(device,Device::Optix){return Err(bad("explicit denoiser requires denoising enabled; OptiX requires OptiX render device"))}}
+  if let Some(f)=v.focus{if !(1..=200000).contains(&f.aperture_cm)||(f.mode==FocusMode::Height)!=f.height_m.is_some()||f.height_m.is_some_and(|h|!(-1000..=20000).contains(&h)){return Err(bad("invalid Cycles focus height or virtual aperture"))}}
+  Ok(v)
+ }
+ fn json(self)->String{serde_json::to_string(&self).expect("fixed advanced settings JSON")}
+}
+#[test]
+fn advanced_render_validation(){
+ let cycles=|raw:&str|AdvancedRender::parse(Some(raw),Engine::Cycles,Device::Cpu,64,false);
+ assert_eq!(AdvancedRender::parse(None,Engine::Cycles,Device::Cpu,64,false).ok().unwrap(),AdvancedRender::default());
+ assert!(cycles(r#"{"bounces":{"max":4,"diffuse":2,"glossy":3,"transmission":4,"transparent":4,"volume":0},"adaptive":{"enabled":true,"threshold_milli":10,"min_samples":16}}"#).is_ok());
+ assert!(cycles(r#"{"bounces":{"max":1,"diffuse":2,"glossy":0,"transmission":0,"transparent":0,"volume":0}}"#).is_err());
+ assert!(cycles(r#"{"adaptive":{"enabled":false,"threshold_milli":10}}"#).is_err());
+ assert!(cycles(r#"{"adaptive":{"enabled":true,"min_samples":65}}"#).is_err());
+ assert!(cycles(r#"{"eevee_raytracing":true}"#).is_err());
+ assert!(cycles(r#"{"denoiser":"oidn_cpu"}"#).is_err());
+ assert!(cycles(r#"{"script":"x"}"#).is_err());
+ assert!(cycles(r#"{"focus":{"mode":"height","height_m":1200,"aperture_cm":10000}}"#).is_ok());
+ assert!(cycles(r#"{"focus":{"mode":"ground","height_m":1200,"aperture_cm":1}}"#).is_err());
+ assert!(AdvancedRender::parse(Some(r#"{"denoiser":"optix"}"#),Engine::Cycles,Device::Cpu,64,true).is_err());
+ assert!(AdvancedRender::parse(Some(r#"{"eevee_raytracing":true}"#),Engine::Eevee,Device::Cpu,64,false).is_ok());
+ assert!(AdvancedRender::parse(Some(r#"{"adaptive":{"enabled":true}}"#),Engine::Eevee,Device::Cpu,64,false).is_err());
+}
 #[derive(Clone,Copy,Debug,Deserialize)]#[serde(rename_all="lowercase")]
 enum View{Nadir,Oblique}
 impl View{fn name(self)->&'static str{match self{Self::Nadir=>"nadir",Self::Oblique=>"oblique"}}}
@@ -155,7 +213,8 @@ async fn drain(mut input:impl AsyncRead+Unpin)->Vec<u8>{let mut tail=Vec::new();
 fn worker_failure(log:&str)->&'static str{
  let lower=log.to_ascii_lowercase();
  if lower.contains("physical forest memory capacity exceeded"){"forest_proxy_memory_exhausted"}
- else if lower.contains("failed to denoise")||lower.contains("openimagedenoise support"){"denoiser_unavailable"}
+ else if lower.contains("failed to denoise")||lower.contains("openimagedenoise support")||lower.contains("requested denoiser unavailable"){"denoiser_unavailable"}
+ else if lower.contains("requested advanced setting unavailable"){ "advanced_renderer_option_unavailable" }
  else if lower.contains("out of memory")||lower.contains("cuda_error_out_of_memory")||lower.contains("gl_out_of_memory"){"device_memory_exhausted"}
  else if lower.contains("no matching device")||lower.contains("unsupported device backend")||lower.contains("no compatible gpus"){"device_unavailable"}
  else if lower.contains("egl_bad")||lower.contains("failed to create opengl context")||lower.contains("could not create gl context")||lower.contains("failed to initialize egl")||lower.contains("unable to open a display"){"graphics_context_unavailable"}
@@ -171,6 +230,7 @@ async fn run_blender(job:&Job,cfg:&Config,xyz:Option<&XyzSettings>)->Result<Valu
  if job.cancelled(){return Err("cancelled")}
  let dir=job.dir.path();
  if xyz.is_some(){tokio::fs::write(dir.join("weather_volume.py"),WEATHER_VOLUME_SCRIPT).await.map_err(|_|"weather_script_staging_failed")?;}
+ if xyz.is_some(){tokio::fs::write(dir.join("night_lighting.py"),NIGHT_LIGHT_SCRIPT).await.map_err(|_|"night_light_staging_failed")?;}
  for (name,data) in GROUND_ASSETS.into_iter().chain(FOREST_MODELS){tokio::fs::write(dir.join(name),data).await.map_err(|_|"ground_asset_staging_failed")?;}
  tokio::fs::write(dir.join("forest_proxies.py"),FOREST_SCRIPT).await.map_err(|_|"forest_proxy_staging_failed")?;
  let source=dir.join("scene.glb");let script=dir.join("render.py");let output=dir.join("preview.png");let req=&job.req;
@@ -185,14 +245,21 @@ async fn run_blender(job:&Job,cfg:&Config,xyz:Option<&XyzSettings>)->Result<Valu
  if let Some(xyz)=xyz{
   cmd.arg("--xyz-span").arg(xyz.span.to_string()).arg("--xyz-tilt").arg(xyz.camera.tilt.to_string()).arg("--xyz-azimuth").arg(xyz.camera.azimuth.to_string());
   cmd.arg("--xyz-weather").arg(weather_name(xyz.weather)).arg("--xyz-weather-intensity").arg(xyz.weather.intensity.to_string())
-   .arg("--xyz-weather-seed").arg(xyz.weather.seed.to_string()).arg("--xyz-cloud-type").arg(cloud_name(xyz.cloud));
-  let solar=xyz.light.solar();
-  cmd.arg("--xyz-sun").args(solar.direction.map(|v|v.to_string())).arg("--xyz-sun-color").args(solar.direct_rgb.map(|v|v.to_string()))
-   .arg("--xyz-energy").arg((solar.intensity*(0.5+f32::from(xyz.lighting.shadow)/100.)).to_string())
+   .arg("--xyz-weather-seed").arg(xyz.weather.seed.to_string()).arg("--xyz-cloud-type").arg(cloud_name(xyz.cloud))
+   .arg("--xyz-fog-height-m").arg(xyz.fog_height_m.to_string()).arg("--xyz-fog-visibility-m").arg(xyz.fog_visibility_m.to_string()).arg("--xyz-weather-anisotropy").arg(xyz.weather_anisotropy.to_string());
+  let solar=xyz.illumination;
+  cmd.arg("--xyz-sun").args(solar.shadow_direction().map(|v|v.to_string())).arg("--xyz-sun-color").args(solar.direct_rgb.map(|v|v.to_string()))
+   .arg("--xyz-energy").arg((solar.energy*(0.5+f32::from(xyz.lighting.shadow)/100.)).to_string())
    .arg("--xyz-ambient-color").args(solar.ambient_rgb.map(|v|v.to_string()))
-   .arg("--xyz-ambient").arg((if xyz.light==map_tile_render_gpu::engine::oblique_raster::Lighting::Night{0.10}else{1.0}*f32::from(xyz.lighting.ambient)/50.).to_string())
-   .arg("--xyz-sun-angle").arg((0.005+f32::from(xyz.lighting.softness)*0.02).to_string());
+   .arg("--xyz-ambient").arg((solar.ambient_power*f32::from(xyz.lighting.ambient)/50.).to_string())
+   .arg("--xyz-sun-angle").arg((0.005+f32::from(xyz.lighting.softness)*0.02).to_string())
+   .arg("--xyz-artificial-light").arg(solar.artificial.to_string())
+   .arg("--xyz-sky-model").arg(xyz.sky.model).arg("--xyz-sky-strength").arg(xyz.sky.strength.to_string())
+   .arg("--xyz-sky-air").arg(xyz.sky.air.to_string()).arg("--xyz-sky-dust").arg(xyz.sky.dust.to_string())
+   .arg("--xyz-sky-direction").args(solar.direction.map(|v|v.to_string()));
+  if solar.night{cmd.arg("--xyz-night");}
   if xyz.empty{cmd.arg("--xyz-empty");}
+  if xyz.advanced!=AdvancedRender::default(){cmd.arg("--advanced-json").arg(xyz.advanced.json());}
  }
  let request_id=observability::request_id();let started=Instant::now();
  tracing::debug!(target:observability::TARGET,request_id,stage="blender_worker",engine=req.engine.name(),device=req.device.name(),tile_z=req.z,tile_x=req.x,tile_y=req.y,samples=req.samples,size=req.size,mode=if xyz.is_some(){"xyz"}else{"preview"},"blender_worker_start");
@@ -224,19 +291,35 @@ async fn run_blender(job:&Job,cfg:&Config,xyz:Option<&XyzSettings>)->Result<Valu
  }
  let meta_path=dir.join("preview.png.json");if tokio::fs::metadata(&meta_path).await.map_err(|_|"missing_blender_metadata")?.len()>MAX_META{return Err("invalid_blender_metadata")}
  let meta:Value=serde_json::from_slice(&tokio::fs::read(meta_path).await.map_err(|_|"missing_blender_metadata")?).map_err(|_|"invalid_blender_metadata")?;
- if meta.get("engine").and_then(Value::as_str)!=Some(req.engine.name())||meta.get("size").and_then(Value::as_u64)!=Some(req.size as u64)||meta.get("samples").and_then(Value::as_u64)!=Some(req.samples as u64)||meta.get("source_faces").and_then(Value::as_u64).is_none(){return Err("invalid_blender_metadata")}
+ if meta.get("engine").and_then(Value::as_str)!=Some(req.engine.name())||meta.get("size").and_then(Value::as_u64)!=Some(req.size as u64)||meta.get("samples").and_then(Value::as_u64)!=Some(req.samples as u64)||meta.get("denoise").and_then(Value::as_bool)!=Some(matches!(req.engine,Engine::Cycles)&&req.denoise)||meta.get("source_faces").and_then(Value::as_u64).is_none(){return Err("invalid_blender_metadata")}
  if let Some(xyz)=xyz{
+  let expected=serde_json::to_value(xyz.advanced).map_err(|_|"invalid_blender_advanced_metadata")?;
+  if meta["advanced"]!=expected{return Err("invalid_blender_advanced_metadata")}
+  if let Some(f)=xyz.advanced.focus{
+   let focus=&meta["focus_effective"];
+   if focus["model"].as_str()!=Some("native_cycles_orthographic_dof")||
+    !focus["focus_distance_projected_m"].as_f64().is_some_and(|v|v.is_finite()&&v>0.)||
+    !focus["virtual_aperture_m"].as_f64().is_some_and(|v|(v-f64::from(f.aperture_cm)/100.).abs()<0.0001)||
+    !focus["focus_height_source_relative_m"].as_f64().is_some_and(|v|v.is_finite()&&f.height_m.is_none_or(|h|(v-f64::from(h)).abs()<0.01))||
+    !focus["ortho_scale"].as_f64().is_some_and(|v|(v-xyz.span).abs()<=xyz.span*1e-6+0.001){return Err("invalid_blender_focus_metadata")}
+  }
+  tracing::info!(target:observability::TARGET,request_id,stage="blender_advanced_settings",engine=req.engine.name(),settings=%expected,"Blender renderer settings verified");
   let weather=&meta["weather_volume"];
   if volumetric_weather_active(xyz.weather){
    if weather["mode"].as_str()!=Some("blender-participating-media-synthetic")
     ||weather["weather"].as_str()!=Some(weather_name(xyz.weather))
     ||weather["seed"].as_u64()!=Some(u64::from(xyz.weather.seed))
     ||weather["intensity"].as_u64()!=Some(u64::from(xyz.weather.intensity))
+    ||weather["fog"]["height_agl_m"].as_u64()!=Some(u64::from(xyz.fog_height_m))
+    ||weather["fog"]["visibility_m"].as_u64()!=Some(u64::from(xyz.fog_visibility_m))
     ||weather["volume_objects"].as_u64().unwrap_or(0)==0{return Err("invalid_blender_weather_metadata")}
   }else if weather["volume_objects"].as_u64()!=Some(0){return Err("invalid_blender_weather_metadata")}
  }
  check_png(&output,req.size).await?;
- tracing::debug!(target:observability::TARGET,request_id,stage="blender_worker",engine=req.engine.name(),device=req.device.name(),tile_z=req.z,tile_x=req.x,tile_y=req.y,samples=req.samples,source_faces=meta["source_faces"].as_u64().unwrap_or(0),classified_ground_materials=meta["ground_material_detail"]["classified_materials"].as_u64().unwrap_or(0),physical_forest_instances=meta["physical_forest"]["instances"].as_u64().unwrap_or(0),forest_shared_meshes=meta["physical_forest"]["shared_meshes"].as_u64().unwrap_or(0),forest_shared_model_faces=meta["physical_forest"]["shared_model_faces"].as_u64().unwrap_or(0),forest_unshared_equivalent_faces=meta["physical_forest"]["unshared_equivalent_faces"].as_u64().unwrap_or(0),forest_conflicting_roots=meta["physical_forest"]["source_conflict_roots_excluded"].as_u64().unwrap_or(0),weather_volume_objects=meta["weather_volume"]["volume_objects"].as_u64().unwrap_or(0),weather_mode=meta["weather_volume"]["mode"].as_str().unwrap_or("unknown"),water_materials=meta["water"]["water_materials"].as_u64().unwrap_or(0),shore_mode=meta["water"]["shore_mode"].as_str().unwrap_or("unknown"),elapsed_ms=started.elapsed().as_secs_f64()*1000.,"blender_worker_complete");Ok(meta)
+ let ground=&meta["ground_material_detail"];
+ let raw_ground_count=ground["profiles"].as_object().into_iter().flat_map(|m|m.values()).filter(|p|p["albedo_base"]=="raw_vertex_paint").map(|p|p["materials"].as_u64().unwrap_or(0)).sum::<u64>();
+ tracing::debug!(target:observability::TARGET,request_id,stage="blender_ground_material",tile_z=req.z,projected_footprint_m=ground["projected_footprint_m"].as_f64().unwrap_or(0.),raw_vertex_paint_materials=raw_ground_count,backdrop_contrast_fraction=ground["profiles"]["unclassified backdrop"]["optical_contrast_fraction"].as_f64().unwrap_or(0.),"blender_ground_optics");
+ tracing::debug!(target:observability::TARGET,request_id,stage="blender_worker",engine=req.engine.name(),device=req.device.name(),tile_z=req.z,tile_x=req.x,tile_y=req.y,samples=req.samples,source_faces=meta["source_faces"].as_u64().unwrap_or(0),classified_ground_materials=meta["ground_material_detail"]["classified_materials"].as_u64().unwrap_or(0),physical_forest_instances=meta["physical_forest"]["instances"].as_u64().unwrap_or(0),forest_shared_meshes=meta["physical_forest"]["shared_meshes"].as_u64().unwrap_or(0),forest_shared_model_faces=meta["physical_forest"]["shared_model_faces"].as_u64().unwrap_or(0),forest_unshared_equivalent_faces=meta["physical_forest"]["unshared_equivalent_faces"].as_u64().unwrap_or(0),forest_conflicting_roots=meta["physical_forest"]["source_conflict_roots_excluded"].as_u64().unwrap_or(0),sky_model=meta["sky"]["model"].as_str().unwrap_or("uniform"),night_window_faces=meta["night_lighting"]["window_faces"].as_u64().unwrap_or(0),night_entrance_faces=meta["night_lighting"]["entrance_faces"].as_u64().unwrap_or(0),night_street_lamps=meta["night_lighting"]["street_lamps"].as_u64().unwrap_or(0),night_vehicle_headlights=meta["night_lighting"]["vehicle_headlights"].as_u64().unwrap_or(0),night_vehicle_taillight_faces=meta["night_lighting"]["vehicle_taillight_faces"].as_u64().unwrap_or(0),weather_volume_objects=meta["weather_volume"]["volume_objects"].as_u64().unwrap_or(0),weather_mode=meta["weather_volume"]["mode"].as_str().unwrap_or("unknown"),fog_grounding=meta["weather_volume"]["fog"]["grounding"].as_str().unwrap_or("none"),fog_height_m=meta["weather_volume"]["fog"]["height_agl_m"].as_f64().unwrap_or(0.),fog_visibility_m=meta["weather_volume"]["fog"]["visibility_m"].as_u64().unwrap_or(0),water_materials=meta["water"]["water_materials"].as_u64().unwrap_or(0),shore_mode=meta["water"]["shore_mode"].as_str().unwrap_or("unknown"),elapsed_ms=started.elapsed().as_secs_f64()*1000.,"blender_worker_complete");Ok(meta)
 }
 async fn check_png(path:&std::path::Path,size:u16)->Result<(),&'static str>{
  let mut f=tokio::fs::File::open(path).await.map_err(|_|"missing_blender_png")?;let len=f.metadata().await.map_err(|_|"invalid_blender_png")?.len();if !(24..=MAX_PNG).contains(&len){return Err("invalid_blender_png")}
@@ -250,10 +333,54 @@ fn default_device()->String{
  if !map_tile_render_gpu::gpu::hardware_required().unwrap_or(true){return "cpu".into()}
  match std::env::var("MAP_GPU_VENDOR").as_deref(){Ok("nvidia")=>"cuda",Ok("amd")=>"hip",Ok("intel")=>"oneapi",_=>"unconfigured"}.into()
 }
-pub(super) struct XyzSettings{cfg:Config,engine:Engine,device:Device,samples:u16,denoise:bool,camera:map_tile_render_gpu::engine::oblique_raster::Camera,light:map_tile_render_gpu::engine::oblique_raster::Lighting,span:f64,rect:TileRect,sensor:Sensor,weather:WeatherOptions,cloud:CloudType,lighting:LightingOptions,empty:bool}
-pub(super) fn xyz_settings(headers:&HeaderMap,peer:SocketAddr,engine:&str,device:Option<&str>,samples:Option<u16>,denoise:bool,quality:&str,camera:map_tile_render_gpu::engine::oblique_raster::Camera,light:map_tile_render_gpu::engine::oblique_raster::Lighting,rect:TileRect,sensor:Sensor,weather:WeatherOptions,cloud:CloudType,lighting:LightingOptions)->ApiResult<XyzSettings>{
+/// Independent Blender light controls. The native/Live renderer's legacy
+/// solar enum remains unchanged. Percentages scale the selected preset;
+/// angles override only direction, not inferred time or weather.
+#[derive(Clone,Copy,Debug)]
+pub(super) struct BlenderIllumination{
+ profile:&'static str, direction:[f64;3], direct_rgb:[f32;3], energy:f32,
+ ambient_rgb:[f32;3], ambient_power:f32, artificial:f32, night:bool,
+}
+impl BlenderIllumination{
+ pub(super) fn validated(light:map_tile_render_gpu::engine::oblique_raster::Lighting,profile:&str,azimuth:Option<u16>,elevation:Option<u8>,strength:u16,artificial:u16)->ApiResult<Self>{
+  use map_tile_render_gpu::engine::oblique_raster::Lighting;
+  if azimuth.is_some_and(|v|v>359)||elevation.is_some_and(|v|v>90)||strength>200||artificial>200||azimuth.is_some()!=elevation.is_some(){return Err(bad("Blender sun angles require azimuth 0..359 and elevation 0..90, light strengths 0..200"))}
+  let night=light==Lighting::Night;
+  let solar=light.solar();let mut result=Self{profile:"preset",direction:solar.direction,direct_rgb:solar.direct_rgb,energy:solar.intensity,ambient_rgb:solar.ambient_rgb,ambient_power:1.,artificial:f32::from(artificial)/100.,night};
+  // Truly dark moonless night: no hidden sunlight, very weak sky fill.
+  match profile{
+   "preset" if night=>{result.energy=0.;result.ambient_rgb=[0.018,0.026,0.065];result.ambient_power=0.025;},
+   "preset"=>{},
+   "moonlight" if night=>{result.profile="moonlight";result.direction=[0.60,0.35,0.7193747285];result.direct_rgb=[0.65,0.79,1.];result.energy=0.035;result.ambient_rgb=[0.05,0.08,0.18];result.ambient_power=0.045;},
+   "blue_hour" if night=>{result.profile="blue_hour";result.direction=[-0.77,-0.52,0.368];result.direct_rgb=[0.55,0.72,1.];result.energy=0.045;result.ambient_rgb=[0.21,0.30,0.58];result.ambient_power=0.22;},
+   "overcast" if !night=>{result.profile="overcast";result.direct_rgb=[0.92,0.96,1.];result.energy=0.12;result.ambient_rgb=[0.52,0.57,0.66];result.ambient_power=1.15;},
+   _=>return Err(bad("invalid Blender illumination profile for selected day/night mode")),
+  }
+  if let (Some(a),Some(e))=(azimuth,elevation){let a=f64::from(a).to_radians();let h=f64::from(e).to_radians();result.direction=[a.sin()*h.cos(),a.cos()*h.cos(),h.sin()];if e==0{result.energy=0.;}}
+  // Stable unit vector; a horizon source with zero energy has no shadow.
+  let norm=result.direction[0].hypot(result.direction[1]).hypot(result.direction[2]);result.direction=result.direction.map(|v|v/norm);
+  result.energy*=f32::from(strength)/100.;
+  Ok(result)
+ }
+ pub(super) fn shadow_direction(self)->[f64;3]{if self.energy>0.&&self.direction[2]>0.{self.direction}else{[0.,0.,1.]}}
+ pub(super) fn fixtures(self)->bool{self.night&&self.artificial>0.}
+ fn paper(self)->[u8;3]{if !self.night{[229,231,211]}else if self.profile=="blue_hour"{[10,16,30]}else if self.profile=="moonlight"{[4,6,12]}else{[1,2,4]}}
+}
+#[derive(Clone,Copy,Debug)]
+struct SkyEnvironment{model:&'static str,strength:u16,air:u16,dust:u16}
+impl SkyEnvironment{
+ fn validated(model:&str,strength:u16,air:u16,dust:u16,engine:Engine,night:bool)->ApiResult<Self>{
+  if strength>200||air>200||dust>1000{return Err(bad("Blender sky strength and air 0..200, dust 0..1000 required"))}
+  let model=match model{"uniform"=>"uniform","nishita" if night=>"uniform","nishita" if matches!(engine,Engine::Cycles)=>"nishita","nishita"=>return Err(bad("Nishita sky requires Blender Cycles")),_=>return Err(bad("invalid Blender sky model"))};
+  Ok(Self{model,strength,air,dust})
+ }
+}
+pub(super) struct XyzSettings{cfg:Config,engine:Engine,device:Device,samples:u16,denoise:bool,advanced:AdvancedRender,camera:map_tile_render_gpu::engine::oblique_raster::Camera,light:map_tile_render_gpu::engine::oblique_raster::Lighting,span:f64,rect:TileRect,sensor:Sensor,weather:WeatherOptions,cloud:CloudType,lighting:LightingOptions,fog_height_m:u16,fog_visibility_m:u16,weather_anisotropy:u8,illumination:BlenderIllumination,sky:SkyEnvironment,empty:bool}
+pub(super) fn xyz_settings(headers:&HeaderMap,peer:SocketAddr,engine:&str,device:Option<&str>,samples:Option<u16>,denoise:bool,quality:&str,camera:map_tile_render_gpu::engine::oblique_raster::Camera,light:map_tile_render_gpu::engine::oblique_raster::Lighting,rect:TileRect,sensor:Sensor,weather:WeatherOptions,cloud:CloudType,lighting:LightingOptions,fog_height_m:u16,fog_visibility_m:u16,weather_anisotropy:u8,illumination:BlenderIllumination,advanced:Option<&str>,sky_model:&str,sky_strength:u16,sky_air:u16,sky_dust:u16)->ApiResult<XyzSettings>{
  let cfg=authorize(headers,peer,false)?;
+ if !(5..=1000).contains(&fog_height_m)||!(20..=5000).contains(&fog_visibility_m)||weather_anisotropy>85{return Err(bad("Blender fog_height_m 5..1000, fog_visibility_m 20..5000, weather_anisotropy 0..85 required"))}
  let engine=match engine{"cycles"=>Engine::Cycles,"eevee"=>Engine::Eevee,_=>return Err(bad("invalid Blender renderer"))};
+ let sky=SkyEnvironment::validated(sky_model,sky_strength,sky_air,sky_dust,engine,illumination.night)?;
  let default=default_device();
  let device=match device.unwrap_or(&default){ "cpu"=>Device::Cpu,"cuda"=>Device::Cuda,"optix"=>Device::Optix,"hip"=>Device::Hip,"oneapi"=>Device::Oneapi,"metal"=>Device::Metal,_ if matches!(engine,Engine::Eevee)=>Device::Cpu,_=>return Err(bad("Blender GPU device not configured; select explicit supported device"))};
  if matches!(engine,Engine::Cycles)&&matches!(device,Device::Cpu)&&map_tile_render_gpu::gpu::hardware_required().map_err(super::fail)?{return Err(bad("Blender CPU forbidden by strict hardware policy"))}
@@ -261,7 +388,12 @@ pub(super) fn xyz_settings(headers:&HeaderMap,peer:SocketAddr,engine:&str,device
  let default_samples=match quality{"auto"=>16,"performance"=>4,"high"=>64,_=>return Err(bad("invalid 3D quality"))};
  let samples=samples.unwrap_or(default_samples);
  if !(1..=4096).contains(&samples)||usize::from(cfg.max_size)<rect.size(){return Err(bad("invalid Blender XYZ samples or render capacity; reduce viewport size or raise configured Blender maximum"))}
- Ok(XyzSettings{cfg,engine,device,samples,denoise,camera,light,span:0.,rect,sensor,weather,cloud,lighting,empty:false})
+ let advanced=AdvancedRender::parse(advanced,engine,device,samples,denoise)?;
+ if let Some(f)=advanced.focus{
+  if camera.tilt!=0{return Err(bad("Cycles focus requires nadir orthographic XYZ projection"))}
+  if f.mode==FocusMode::Cloud&&(!matches!(weather.weather,1|3|4)||weather.intensity==0){return Err(bad("Cycles cloud focus requires an active cloud volume"))}
+ }
+ Ok(XyzSettings{cfg,engine,device,samples,denoise,advanced,camera,light,span:0.,rect,sensor,weather,cloud,lighting,fog_height_m,fog_visibility_m,weather_anisotropy,illumination,sky,empty:false})
 }
 pub(super) async fn xyz_slot(s:&XyzSettings)->ApiResult<tokio::sync::MutexGuard<'static,()>>{
  admission::client_wait(tokio::time::timeout(s.cfg.timeout,PROCESS.lock())).await.ok_or_else(||ApiError(StatusCode::SERVICE_UNAVAILABLE,"Blender tile cancelled".into()))?.map_err(|_|ApiError(StatusCode::SERVICE_UNAVAILABLE,"Blender tile queue timeout".into()))
@@ -269,6 +401,8 @@ pub(super) async fn xyz_slot(s:&XyzSettings)->ApiResult<tokio::sync::MutexGuard<
 pub(super) async fn xyz_render(app:&Shared,t:map_tile_render_gpu::tile::Tile,ids:Vec<usize>,response:Response,s:&XyzSettings)->ApiResult<Response>{
  let surface=response.headers().get("x-map-3d-terrain-surface").cloned();
  let grounding=response.headers().get("x-map-3d-terrain-grounding").cloned();
+ let reference_method=response.headers().get("x-map-3d-reference-method").cloned();
+ let reference_m=response.headers().get("x-map-3d-reference-m").cloned();
  let faces=response.headers().get("x-map-3d-source-faces").cloned();
  let imagery=response.headers().get("x-map-imagery").cloned();
  let empty=faces.as_ref().and_then(|v|v.to_str().ok())==Some("0");
@@ -280,17 +414,17 @@ pub(super) async fn xyz_render(app:&Shared,t:map_tile_render_gpu::tile::Tile,ids
  if bytes.len()!=expected{return Err(ApiError(StatusCode::INTERNAL_SERVER_ERROR,"projected GLB length mismatch".into()))}
  if bytes.len()<20||&bytes[..4]!=b"glTF"||u32::from_le_bytes(bytes[8..12].try_into().unwrap())as usize!=bytes.len(){return Err(ApiError(StatusCode::INTERNAL_SERVER_ERROR,"invalid projected native GLB".into()))}
  let b=t.bounds();
- let s=XyzSettings{cfg:s.cfg.clone(),engine:s.engine,device:s.device,samples:s.samples,denoise:s.denoise,camera:s.camera,light:s.light,span:(b[2]-b[0])*s.rect.size() as f64/f64::from(t.size()),rect:s.rect,sensor:s.sensor,weather:s.weather,cloud:s.cloud,lighting:s.lighting,empty};
+ let s=XyzSettings{cfg:s.cfg.clone(),engine:s.engine,device:s.device,samples:s.samples,denoise:s.denoise,advanced:s.advanced,camera:s.camera,light:s.light,span:(b[2]-b[0])*s.rect.size() as f64/f64::from(t.size()),rect:s.rect,sensor:s.sensor,weather:s.weather,cloud:s.cloud,lighting:s.lighting,fog_height_m:s.fog_height_m,fog_visibility_m:s.fog_visibility_m,weather_anisotropy:s.weather_anisotropy,illumination:s.illumination,sky:s.sky,empty};
  // Cache exact generated source bytes plus renderer script, selected settings
  // and installed executable identity. This is process-local L1 only; no
  // durable cross-machine GPU reuse without actual adapter/driver attestation.
- let mut h=Sha256::new();h.update(b"blender-xyz-affine-v3-volume-forest");h.update(&bytes);h.update(SCRIPT);h.update(WATER_SCRIPT);h.update(FOREST_SCRIPT);h.update(WEATHER_VOLUME_SCRIPT);for(_,data)in GROUND_ASSETS.into_iter().chain(FOREST_MODELS){h.update(data);}h.update(s.cfg.executable.to_string_lossy().as_bytes());
+ let mut h=Sha256::new();h.update(b"blender-xyz-affine-v4-lighting-fog");h.update(&bytes);if let Some(v)=reference_method.as_ref(){h.update(v.as_bytes());}h.update(SCRIPT);h.update(WATER_SCRIPT);h.update(FOREST_SCRIPT);h.update(WEATHER_VOLUME_SCRIPT);h.update(NIGHT_LIGHT_SCRIPT);for(_,data)in GROUND_ASSETS.into_iter().chain(FOREST_MODELS){h.update(data);}h.update(s.cfg.executable.to_string_lossy().as_bytes());
  let exec=std::fs::metadata(&s.cfg.executable).map_err(|_|disabled())?;h.update(exec.len().to_le_bytes());
  if let Ok(modified)=exec.modified().and_then(|v|v.duration_since(std::time::UNIX_EPOCH).map_err(std::io::Error::other)){h.update(modified.as_nanos().to_le_bytes());}
- h.update(s.engine.name());h.update(s.device.name());h.update(s.samples.to_le_bytes());h.update([s.denoise as u8]);h.update(s.span.to_le_bytes());h.update(format!("{:?}",s.light));h.update([s.camera.tilt]);h.update(s.camera.azimuth.to_le_bytes());h.update(s.sensor.bytes());h.update(s.weather.bytes());h.update([s.cloud as u8]);h.update(s.lighting.bytes());
+ h.update(s.engine.name());h.update(s.device.name());h.update(s.samples.to_le_bytes());h.update([s.denoise as u8]);h.update(s.advanced.json());h.update(s.span.to_le_bytes());h.update(format!("{:?}",s.light));h.update([s.camera.tilt]);h.update(s.camera.azimuth.to_le_bytes());h.update(s.sensor.bytes());h.update(s.weather.bytes());h.update([s.cloud as u8]);h.update(s.lighting.bytes());h.update(s.fog_height_m.to_le_bytes());h.update(s.fog_visibility_m.to_le_bytes());h.update([s.weather_anisotropy]);h.update(format!("{:?}",s.illumination));h.update(format!("{:?}",s.sky));
  let key=super::tile_cache::Key::Oblique{version:18,tile:t,layers:ids,tilt:s.camera.tilt,azimuth:s.camera.azimuth,night:!s.light.is_daylight(),fallback:0,render_stamp:h.finalize().into(),source_stamp:None};
  let cacheable=true;
- let reply=|data:Vec<u8>,hit:bool|{let mut r=no_store(([(header::CONTENT_TYPE,"image/png")],data).into_response());let headers=r.headers_mut();headers.insert("x-map-3d-backend",format!("blender-{}",s.engine.name()).parse().unwrap());headers.insert("x-map-3d-cache",if hit{"hit"}else{"rendered"}.parse().unwrap());headers.insert("x-map-3d-projection","EPSG:3857-ground-registered-affine".parse().unwrap());headers.insert("x-map-3d-device",if matches!(s.engine,Engine::Eevee){"graphics-auto"}else{s.device.name()}.parse().unwrap());headers.insert("x-map-imagery",imagery.clone().unwrap_or_else(||"synthetic-scene-not-satellite".parse().unwrap()));headers.insert("x-map-3d-lighting","blender-sun-ambient-approximate;native-ao-inactive;nadir-local-shadow-horizon".parse().unwrap());headers.insert("x-map-3d-cloud-type",cloud_name(s.cloud).parse().unwrap());headers.insert("x-map-3d-atmosphere",if volumetric_weather_active(s.weather){"blender-participating-media-synthetic"}else{"clear"}.parse().unwrap());if let Some(v)=faces.clone(){headers.insert("x-map-3d-source-faces",v);}if matches!(s.sensor.mode,1|2|3){let g=s.sensor.sampling(t.z,s.rect.halo);for(key,value)in[("x-map-3d-gsd-requested-m",g.requested_ground_m),("x-map-3d-gsd-effective-ground-m",g.effective_ground_m),("x-map-3d-gsd-effective-projected-m",g.effective_projected_m),("x-map-3d-gsd-source-ground-m",g.source_ground_m)]{headers.insert(key,format!("{value:.4}").parse().unwrap());}headers.insert("x-map-3d-gsd-limit",g.limited.parse().unwrap());}if let Some(v)=surface.clone(){headers.insert("x-map-3d-terrain-surface",v);}if let Some(v)=grounding.clone(){headers.insert("x-map-3d-terrain-grounding",v);}r};
+ let reply=|data:Vec<u8>,hit:bool|{let mut r=no_store(([(header::CONTENT_TYPE,"image/png")],data).into_response());let headers=r.headers_mut();headers.insert("x-map-3d-backend",format!("blender-{}",s.engine.name()).parse().unwrap());headers.insert("x-map-3d-blender-settings",s.advanced.json().parse().expect("fixed settings header"));headers.insert("x-map-3d-cache",if hit{"hit"}else{"rendered"}.parse().unwrap());headers.insert("x-map-3d-projection","EPSG:3857-ground-registered-affine".parse().unwrap());headers.insert("x-map-3d-device",if matches!(s.engine,Engine::Eevee){"graphics-auto"}else{s.device.name()}.parse().unwrap());headers.insert("x-map-imagery",imagery.clone().unwrap_or_else(||"synthetic-scene-not-satellite".parse().unwrap()));headers.insert("x-map-3d-lighting","blender-sun-ambient-approximate;native-ao-inactive;nadir-local-shadow-horizon".parse().unwrap());headers.insert("x-map-3d-sky",s.sky.model.parse().unwrap());headers.insert("x-map-3d-illumination",s.illumination.profile.parse().unwrap());headers.insert("x-map-3d-artificial-light",if s.illumination.fixtures(){"source-apertures-and-illustrative-building-entrances"}else{"off"}.parse().unwrap());headers.insert("x-map-3d-cloud-type",cloud_name(s.cloud).parse().unwrap());headers.insert("x-map-3d-atmosphere",if volumetric_weather_active(s.weather){"blender-participating-media-synthetic"}else{"clear"}.parse().unwrap());if let Some(v)=faces.clone(){headers.insert("x-map-3d-source-faces",v);}if matches!(s.sensor.mode,1|2|3){let g=s.sensor.sampling(t.z,s.rect.halo);for(key,value)in[("x-map-3d-gsd-requested-m",g.requested_ground_m),("x-map-3d-gsd-effective-ground-m",g.effective_ground_m),("x-map-3d-gsd-effective-projected-m",g.effective_projected_m),("x-map-3d-gsd-source-ground-m",g.source_ground_m)]{headers.insert(key,format!("{value:.4}").parse().unwrap());}headers.insert("x-map-3d-gsd-limit",g.limited.parse().unwrap());}if let Some(v)=surface.clone(){headers.insert("x-map-3d-terrain-surface",v);}if let Some(v)=grounding.clone(){headers.insert("x-map-3d-terrain-grounding",v);}if let Some(v)=reference_method.clone(){headers.insert("x-map-3d-reference-method",v);}if let Some(v)=reference_m.clone(){headers.insert("x-map-3d-reference-m",v);}r};
  if cacheable{if let Some(hit)=app.cache.lock().unwrap().get_fresh(&key){return Ok(reply((*hit).clone(),true))}}
  let req=Request{id:"0".repeat(32),z:t.z,x:t.x,y:t.y,layers:Vec::new(),revision:None,engine:s.engine,device:s.device,denoise:s.denoise,view:View::Nadir,size:s.rect.size() as u16,samples:s.samples,fallback_height:10};
  let job=Job::new(app.project_slug.as_deref().unwrap_or("configured"),app.project_revision.clone(),req)?;
@@ -300,21 +434,22 @@ pub(super) async fn xyz_render(app:&Shared,t:map_tile_render_gpu::tile::Tile,ids
  let meta=run_blender(&job,&s.cfg,Some(&s)).await.map_err(|code|if code=="forest_proxy_memory_exhausted"{
   ApiError::typed(StatusCode::SERVICE_UNAVAILABLE,"Blender XYZ: forest_proxy_memory_exhausted","forest_proxy_memory_exhausted",false).at("forest_instances",None)
  }else{ApiError(StatusCode::SERVICE_UNAVAILABLE,format!("Blender XYZ: {code}").into())})?;
+ if meta["sky"]["model"].as_str()!=Some(s.sky.model){return Err(ApiError(StatusCode::INTERNAL_SERVER_ERROR,"Blender did not attest requested sky model".into()))}
  if meta.get("xyz_projection").and_then(|x|x.get("crs")).and_then(Value::as_str)!=Some("EPSG:3857"){return Err(ApiError(StatusCode::INTERNAL_SERVER_ERROR,"Blender did not attest XYZ projection".into()))}
  let raw=tokio::fs::read(job.dir.path().join("preview.png")).await.map_err(|_|disabled())?;
- let (rect,sensor,weather,light)=(s.rect,s.sensor,s.weather,s.light);
+ let (rect,sensor,weather,light)=(s.rect,s.sensor,s.weather,s.light);let paper=s.illumination.paper();
  let data=tokio::task::spawn_blocking(move||->anyhow::Result<Vec<u8>>{
   let image=image::load_from_memory_with_format(&raw,image::ImageFormat::Png)?.to_rgba8();
   if image.dimensions()!=(rect.size() as u32,rect.size() as u32){anyhow::bail!("invalid Blender overscan dimensions")}
   let mut rgba=image.into_raw();
   // Blender world is used for lighting, not a substitute for missing mapped
   // surface data. Blend transparent background on the existing paper colour.
-  for p in rgba.chunks_exact_mut(4){let a=u32::from(p[3]);for i in 0..3{p[i]=((u32::from(p[i])*a+u32::from([229u8,231,211][i])*(255-a)+127)/255)as u8;}p[3]=255;}
+  for p in rgba.chunks_exact_mut(4){let a=u32::from(p[3]);for i in 0..3{p[i]=((u32::from(p[i])*a+u32::from(paper[i])*(255-a)+127)/255)as u8;}p[3]=255;}
   // Volume scattering, cloud shadows and fog are already integrated by
   // Blender. Do not apply a second native atmosphere or seasonal grade.
   // Keep the existing resolvable falling-particle effect only.
   oblique_weather::apply_precipitation_only(rect,light,weather,&mut rgba)?;
-  let core=if sensor.mode!=0{oblique_sensor::apply(&rgba,rect,sensor)?}else if rect.halo!=0{
+  let core=if sensor.mode!=0{oblique_sensor::apply_with_night(&rgba,rect,sensor,!light.is_daylight())?}else if rect.halo!=0{
    let n=rect.size();let side=256*usize::from(rect.span);let halo=usize::from(rect.halo);let mut core=Vec::with_capacity(side*side*4);for y in 0..side{let start=((y+halo)*n+halo)*4;core.extend_from_slice(&rgba[start..start+side*4]);}core
   }else{rgba};
   use image::ImageEncoder;let mut png=Vec::new();image::codecs::png::PngEncoder::new(&mut png).write_image(&core,256*u32::from(rect.span),256*u32::from(rect.span),image::ExtendedColorType::Rgba8)?;Ok(png)
@@ -390,6 +525,20 @@ pub(super) async fn image(scope:&str,id:&str,headers:&HeaderMap,peer:SocketAddr)
 
 #[cfg(test)]mod tests{
  use super::*;
+ #[test]fn blender_custom_sun_and_dark_night_validate(){
+  use map_tile_render_gpu::engine::oblique_raster::Lighting;
+  assert_eq!(SkyEnvironment::validated("nishita",100,100,100,Engine::Cycles,false).ok().unwrap().model,"nishita");
+  assert_eq!(SkyEnvironment::validated("nishita",100,100,100,Engine::Cycles,true).ok().unwrap().model,"uniform");
+  assert!(SkyEnvironment::validated("nishita",100,100,100,Engine::Eevee,false).is_err());
+  assert!(SkyEnvironment::validated("nishita",201,100,100,Engine::Cycles,false).is_err());
+  let night=BlenderIllumination::validated(Lighting::Night,"preset",None,None,100,100).ok().unwrap();assert_eq!(night.energy,0.);assert!(night.fixtures());assert_eq!(night.shadow_direction(),[0.,0.,1.]);
+  let moon=BlenderIllumination::validated(Lighting::Night,"moonlight",Some(90),Some(30),100,0).ok().unwrap();assert!(!moon.fixtures());assert!(moon.energy>0.);assert!((moon.direction[0]-0.86602540378).abs()<1e-8);assert!((moon.direction[2]-0.5).abs()<1e-8);
+  let horizon=BlenderIllumination::validated(Lighting::Day,"preset",Some(0),Some(0),100,100).ok().unwrap();assert_eq!(horizon.energy,0.);
+  assert!(BlenderIllumination::validated(Lighting::Day,"moonlight",None,None,100,100).is_err());
+  assert!(BlenderIllumination::validated(Lighting::Day,"preset",Some(360),Some(30),100,100).is_err());
+  assert!(BlenderIllumination::validated(Lighting::Day,"preset",Some(0),None,100,100).is_err());
+  assert!(BlenderIllumination::validated(Lighting::Day,"preset",None,None,201,100).is_err());
+ }
  #[test]fn viewport_crop_uses_exact_native_pixel_centers(){
   use map_tile_render_gpu::tile::{Tile,ORIGIN};
   let z=17u8;let t=Tile::viewport(z,12345,45678,3).unwrap();let [w,_,_,n]=t.bounds();let step=2.*ORIGIN/(256.*f64::from(1u32<<z));

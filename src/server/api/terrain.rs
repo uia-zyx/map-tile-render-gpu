@@ -581,6 +581,7 @@ pub(super) struct ObliqueDem {
 #[derive(Clone,Copy,Debug)]
 pub(super) struct ObliqueDemProfile {
     pub(super) reference_m:f64,
+    pub(super) reference_method:&'static str,
     min_m:f64,
     max_m:f64,
     pub max_relative_projected_m:f64,
@@ -680,12 +681,54 @@ fn approximate_grounding_spacing(meta:&Value,w:u64,h:u64)->Option<f64>{
     let spacing=(distance(a,b).min(distance(c,d))/h as f64).min(distance(b,c).min(distance(d,a))/w as f64);
     (spacing.is_finite()&&spacing>0.).then_some(spacing)
 }
+/// Select the most detailed validated overview that fits the existing bounded
+/// DEM operation budget. Large rasters are never scanned in full to choose a
+/// camera projection origin. The 64x64 nearest sample is a representative
+/// vertical reference, NOT a measured local ground altitude or extrema estimate.
+fn bounded_reference_overview(meta:&Value)->Option<(usize,usize,usize)>{
+    meta["bands"][0]["overviews"].as_array()?.iter().enumerate().find_map(|(i,o)|{
+        let x=usize::try_from(o["size"][0].as_u64()?).ok()?;
+        let y=usize::try_from(o["size"][1].as_u64()?).ok()?;
+        (x>0&&y>0&&x.checked_mul(y).is_some_and(|n|n<=MAX_CELLS))
+            .then_some((i,x.min(64),y.min(64)))
+    })
+}
+fn representative_reference(values:impl Iterator<Item=f64>,nodata:Option<f64>)->Option<(f64,usize)>{
+    let mut valid:Vec<_>=values.filter(|z|z.is_finite()&&(-12000.0..=10000.).contains(z)&&Some(*z)!=nodata).collect();
+    valid.sort_by(f64::total_cmp);
+    let n=valid.len();if n==0{return None}
+    let mid=if n%2==0{(valid[n/2-1]+valid[n/2])*0.5}else{valid[n/2]};
+    Some((mid,n))
+}
+async fn representative_dem_reference(path:&Path,meta:&Value)->Result<(f64,usize)>{
+    let (overview,w,h)=bounded_reference_overview(meta).ok_or_else(||bad("3D DEM sample requires bounded internal overview"))?;
+    let dir=tempfile::tempdir().map_err(|_|failed())?;
+    let sample=dir.path().join("reference.tif");
+    // Explicit index guarantees a bounded overview read, never AUTO fallback
+    // to the full input. Nearest sampling preserves signed values and NoData.
+    command("gdal_translate",&["-q".into(),"-if".into(),"GTiff".into(),"-of".into(),"GTiff".into(),
+        "-ovr".into(),overview.to_string(),"-outsize".into(),w.to_string(),h.to_string(),
+        "-r".into(),"nearest".into(),"-ot".into(),"Float64".into(),string_path(path)?,string_path(&sample)?]).await?;
+    let sampled=info(&sample).await?;
+    if sampled["size"][0].as_u64()!=Some(w as u64)||sampled["size"][1].as_u64()!=Some(h as u64)||sampled["bands"].as_array().is_none_or(|v|v.len()!=1){return Err(failed())}
+    let samples=read_binary_samples(&sample,dir.path(),w,h).await?;
+    representative_reference(samples.values(),meta["bands"][0]["noDataValue"].as_f64()).ok_or_else(||bad("3D DEM overview sample has no valid elevations"))
+}
+
 pub(super) async fn oblique_dem_profile(dem:&ObliqueDem)->Result<ObliqueDemProfile>{
     static PROFILES:std::sync::OnceLock<std::sync::Mutex<HashMap<[u8;32],ObliqueDemProfile>>>=std::sync::OnceLock::new();
     if !dem.unchanged(){return Err(bad("3D DEM changed"))}
     let profiles=PROFILES.get_or_init(||std::sync::Mutex::new(HashMap::new()));
     if let Some(v)=profiles.lock().map_err(|_|failed())?.get(&dem.identity).copied(){return Ok(v)}
-    let _permit=terrain_permit()?;
+    // Cold profile requests may precede the image cache lookup because the
+    // measured projection origin is part of that cache identity. Wait for the
+    // bounded terrain slot and re-check the source profile under that slot,
+    // rather than racing concurrent first requests and repeatedly resampling.
+    let _permit=tokio::time::timeout(TIME_LIMIT,PROCESSOR.acquire()).await
+        .map_err(|_|TerrainError(StatusCode::GATEWAY_TIMEOUT,"3D DEM profiling queue timed out"))?
+        .map_err(|_|failed())?;
+    if !dem.unchanged(){return Err(bad("3D DEM changed"))}
+    if let Some(v)=profiles.lock().map_err(|_|failed())?.get(&dem.identity).copied(){return Ok(v)}
     let profile=tokio::time::timeout(TIME_LIMIT,async{
         let meta=info(&dem.source.path).await?;
         let (w,h)=(meta["size"][0].as_u64().unwrap_or(0),meta["size"][1].as_u64().unwrap_or(0));
@@ -707,20 +750,30 @@ pub(super) async fn oblique_dem_profile(dem:&ObliqueDem)->Result<ObliqueDemProfi
         // Compute exact physical extrema for bounded small assets once. Large
         // sources use a conservative terrestrial range; no expensive whole
         // raster scan and no trust in possibly stale metadata statistics.
-        let (min_m,max_m)=if w.checked_mul(h).is_some_and(|n|n<=MAX_CELLS as u64){
+        let (min_m,max_m,reference_m,reference_method)=if w.checked_mul(h).is_some_and(|n|n<=MAX_CELLS as u64){
             let out=command("gdalinfo",&["-json".into(),"-nomd".into(),"-noct".into(),"-norat".into(),"-nogcp".into(),"-mm".into(),"-if".into(),"GTiff".into(),string_path(&dem.source.path)?]).await?;
             let v:Value=serde_json::from_slice(&out).map_err(|_|failed())?;
             let band=&v["bands"][0];
             let min=band["computedMin"].as_f64().filter(|v|(-12000.0..=10000.).contains(v)).ok_or_else(||bad("DEM has no valid bounded minimum"))?;
             let max=band["computedMax"].as_f64().filter(|v|(*v>=min)&&(-12000.0..=10000.).contains(v)).ok_or_else(||bad("DEM has no valid bounded maximum"))?;
-            (min,max)
-        }else{(-12000.,10000.)};
-        // A single, source-wide vertical datum keeps tile seams aligned. Only
-        // a constant vertical origin is translated; relief is not fabricated.
-        let reference_m=(min_m+max_m)*0.5;
+            (min,max,(min+max)*0.5,"exact_extrema_midpoint")
+        }else{
+            // Approximate a useful projection origin from a bounded source-wide
+            // overview. This replaces the arbitrary -1000m midpoint of the
+            // conservative terrestrial envelope, which pushed tilted views by
+            // kilometres over lowland maps. The envelope itself stays conservative.
+            let (reference,method)=match tokio::time::timeout(Duration::from_secs(12),representative_dem_reference(&dem.source.path,&meta)).await{
+                Ok(Ok((reference,n)))=>{tracing::info!(target:"map_tile_render_gpu::terrain",reference_m=reference,valid_samples=n,reference_method="bounded_overview_median","3D DEM projection reference");(reference,"bounded_overview_median")},
+                Ok(Err(_))|Err(_)=>{tracing::warn!(target:"map_tile_render_gpu::terrain",reference_m=0.,reference_method="vertical_datum_zero_fallback","3D DEM representative projection reference unavailable; using source datum zero (not local ground elevation)");(0.,"vertical_datum_zero_fallback")},
+            };
+            (-12000.,10000.,reference,method)
+        };
+        // Keep one deterministic reference per immutable source. The maximum
+        // relative distance is no longer half the envelope around its midpoint;
+        // calculate both signed sides so query/shadow overscan stays conservative.
         let latitude=max_lat.min(85.0511287798066).to_radians();
-        let max_relative_projected_m=((max_m-min_m)*0.5+0.02)/latitude.cos();
-        Ok::<_,TerrainError>(ObliqueDemProfile{reference_m,min_m,max_m,max_relative_projected_m,max_structure_projected_m:300./latitude.cos()})
+        let max_relative_projected_m=((min_m-reference_m).abs().max((max_m-reference_m).abs())+0.02)/latitude.cos();
+        Ok::<_,TerrainError>(ObliqueDemProfile{reference_m,reference_method,min_m,max_m,max_relative_projected_m,max_structure_projected_m:300./latitude.cos()})
     }).await.map_err(|_|TerrainError(StatusCode::GATEWAY_TIMEOUT,"3D DEM profiling timed out"))??;
     if !dem.unchanged(){return Err(bad("3D DEM changed during profiling"))}
     let mut cache=profiles.lock().map_err(|_|failed())?;if cache.len()>=16{cache.clear()}cache.insert(dem.identity,profile);
@@ -1662,6 +1715,48 @@ mod subprocess_tests {
 mod surface_semantics_tests {
  use super::*;
  fn source(id:&str,kind:&str)->Dem{serde_json::from_value(json!({"id":id,"title":"DEM","path":"local.tif","target_epsg":32632,"units":"metres","surface_kind":kind})).unwrap()}
+ #[test]fn bounded_reference_sample_ignores_nodata_and_preserves_signed_values(){
+  let meta=json!({"bands":[{"overviews":[{"size":[4000,4000]},{"size":[800,900]},{"size":[40,20]}]}]});
+  assert_eq!(bounded_reference_overview(&meta),Some((1,64,64)));
+  assert_eq!(bounded_reference_overview(&json!({"bands":[{"overviews":[{"size":[8,12]}]}]})),Some((0,8,12)));
+  assert_eq!(bounded_reference_overview(&json!({"bands":[{"overviews":[{"size":[1001,1001]}]}]})),None);
+  assert_eq!(representative_reference([f64::NAN,f64::INFINITY,-32768.,3000.,500.,-12.,10.,20_000.].into_iter(),Some(-32768.)),Some((255.,4)));
+  assert_eq!(representative_reference([0.,-50.,10.].into_iter(),Some(0.)),Some((-20.,2)));
+  assert_eq!(representative_reference([0.,f64::NAN].into_iter(),Some(0.)),None);
+ }
+ #[tokio::test]async fn real_large_overview_projection_reference_is_source_wide_and_seam_stable(){
+  use std::io::{BufWriter,Write};
+  use map_tile_render_gpu::tile::Tile;
+  if !std::process::Command::new("gdal_translate").arg("--version").output().is_ok_and(|r|r.status.success()) {
+   assert!(std::env::var("CI").ok().as_deref()!=Some("true"),"CI requires GDAL");return;
+  }
+  let dir=tempfile::tempdir().unwrap();let asc=dir.path().join("source.asc");let tif=dir.path().join("source.tif");
+  // More than one million cells, deliberately skewed elevation distribution,
+  // with explicit NoData. Neither terrestrial nor measured extrema midpoint
+  // equals the representative source height 340m.
+  {
+   let mut w=BufWriter::new(std::fs::File::create(&asc).unwrap());
+   writeln!(w,"ncols 1024\nnrows 1024\nxllcorner 44.8\nyllcorner 42.8\ncellsize 0.0004\nNODATA_value -32768").unwrap();
+   let row=(0..1024).map(|x|if x<64{"-32768 "}else if x>=896{"2100 "}else{"340 "}).collect::<String>();
+   for _ in 0..1024{writeln!(w,"{row}").unwrap()}
+  }
+  command("gdal_translate",&["-q".into(),"-if".into(),"AAIGrid".into(),"-of".into(),"GTiff".into(),"-ot".into(),"Int16".into(),"-co".into(),"TILED=YES".into(),"-a_srs".into(),"EPSG:4326".into(),string_path(&asc).unwrap(),string_path(&tif).unwrap()]).await.unwrap();
+  command("gdaladdo",&["-q".into(),"-r".into(),"nearest".into(),string_path(&tif).unwrap(),"2".into(),"4".into(),"8".into(),"16".into()]).await.unwrap();
+  let meta=info(&tif).await.unwrap();validate_window_metadata(&meta).unwrap();
+  assert_eq!(representative_dem_reference(&tif,&meta).await.unwrap(),(340.,3840));
+  let mut d=source("projection-reference-fixture","dtm");d.path=tif;d.target_epsg=32638;
+  let dem=ObliqueDem{identity:dem_identity(&d).unwrap(),source:d,project_asset:false,shared_asset:None};
+  let p=oblique_dem_profile(&dem).await.unwrap();
+  let p2=oblique_dem_profile(&dem).await.unwrap();
+  assert_eq!(p.reference_method,"bounded_overview_median");assert_eq!(p.reference_m,340.);assert_eq!(p.reference_m.to_bits(),p2.reference_m.to_bits());
+  assert_eq!((p.min_m,p.max_m),(-12000.,10000.));
+  assert!(p.max_relative_projected_m>=12340.02);
+  let left=Tile::new(15,20479,12040).unwrap();let right=Tile::new(15,20480,12040).unwrap();
+  let a=oblique_dem_grid(&dem,p,left,32.).await.unwrap();let b=oblique_dem_grid(&dem,p2,right,32.).await.unwrap();
+  let bb=left.bounds();let x=bb[2];let y=(bb[1]+bb[3])*0.5;
+  assert!(a.has_faces()&&b.has_faces());
+  assert_eq!(a.sample(x,y),Some(0.));assert_eq!(a.sample(x,y),b.sample(x,y));
+ }
  #[test]fn coarse_dsm_spacing_guard_rejects_high_resolution(){
   let footprint=json!({"wgs84Extent":{"coordinates":[[[7.419,43.746],[7.419,43.7298889],[7.4370556,43.7298889],[7.4370556,43.746],[7.419,43.746]]] }});
   assert!(approximate_grounding_spacing(&footprint,65,58).unwrap()>20.);

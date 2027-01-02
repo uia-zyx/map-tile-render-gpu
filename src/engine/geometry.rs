@@ -1679,6 +1679,10 @@ impl Scene {
                                 .or_else(||v.as_f64().filter(|n|n.is_finite()&&(0.0..=360.).contains(n)).map(|n|n.rem_euclid(360.))));
                             building_appearance::append_with_roof_geometry(mesh,tri,rings,h,order,tile.z,appearance,Hints{building:tag("building").or_else(||tag("building:part")),roof_shape:tag("roof:shape"),roof_material:tag("roof:material"),roof_color:tag("roof:colour").or_else(||tag("roof:color")),wall_material:tag("building:material"),wall_color:tag("building:colour").or_else(||tag("building:color"))},options.color,building_appearance::RoofGeometryHints{height_projected:dim.roof_m.map(|n|r::mercator_height(n,north)),orientation:tag("roof:orientation"),direction})?;
                         }else{mesh.building_prism(tri,rings,h,color,order)?;}
+                        if mesh.blender_night_fixtures()&&base<=0.{
+                            let building=feature_property(&item.properties,"building").or_else(||item.properties.get("tags").and_then(|v|v.get("building"))).and_then(|v|v.as_str());
+                            super::building_appearance::append_entrance_fixture(mesh,rings,h,order,building)?;
+                        }
                         if base>0.{mesh.raise_building_from(start,base,tri,color,order)?;stats.building_raised_parts+=1;}
                         if is_part{stats.building_parts+=1;}
                         stats.buildings+=1;

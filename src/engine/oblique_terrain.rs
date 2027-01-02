@@ -70,7 +70,10 @@ impl TerrainGrid {
         self.set_visibility_with_light(rect,camera,halo_px,super::oblique_raster::Lighting::Day);
     }
     pub fn set_visibility_with_light(&mut self,rect:TileRect,camera:Camera,halo_px:f64,light:super::oblique_raster::Lighting){
-        let dir=light.solar().direction;let light_slope=[dir[0]/dir[2],dir[1]/dir[2]];
+        self.set_visibility_with_direction(rect,camera,halo_px,light.solar().direction);
+    }
+    fn set_visibility_with_direction(&mut self,rect:TileRect,camera:Camera,halo_px:f64,dir:[f64;3]){
+        let light_slope=[dir[0]/dir[2],dir[1]/dir[2]];
         let m=metres_per_pixel(rect.z);let halo=(halo_px.max(0.)+2.)*m;let s=f64::from(rect.span)*256.*m;
         let x=-WORLD+f64::from(rect.x)*256.*m;let y=WORLD-f64::from(rect.y)*256.*m;
         let t=f64::from(camera.tilt).to_radians().tan();let angle=f64::from(camera.azimuth).to_radians();
@@ -104,7 +107,10 @@ impl TerrainGrid {
     /// for an overhead shot. Local terrain and all potentially contributing
     /// original feature geometry are retained within the configured horizon.
     pub fn set_projected_visibility(&mut self,rect:TileRect,camera:Camera,halo_px:f64,light:super::oblique_raster::Lighting){
-        self.set_visibility_with_light(rect,camera,halo_px,light);
+        self.set_projected_visibility_direction(rect,camera,halo_px,light.solar().direction);
+    }
+    pub fn set_projected_visibility_direction(&mut self,rect:TileRect,camera:Camera,halo_px:f64,direction:[f64;3]){
+        self.set_visibility_with_direction(rect,camera,halo_px,direction);
         if camera.tilt!=0{return}
         if let Some(mut v)=self.visibility{
             if let Some(z)=self.height_bounds(v.bounds){

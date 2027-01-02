@@ -12,3 +12,18 @@ Add `pub mod oblique_weather;` to `src/engine/mod.rs` and import `WeatherOptions
 - Frontend camera: `weather`, `weatherIntensity`, `season`, `weatherSeed`. Label simulated weather; add query to PNG source. No source mutation. The live renderer needs its own real browser scene weather implementation (not claimed here).
 
 Tests: same scene independently rendered siblings match metatile postprocess byte-for-byte, all modes and seeds distinct, broad zoom cloud field nonuniform. Actual original synthetic fixture rendered with `rustc --edition=2021 -O tools/oblique_weather_fixture.rs -o /tmp/weather-fixture`; use the fixture input described in [oblique PNG documentation](oblique-png-tiles.md). Output folder argument contains six local-view PPMs + a wide cloud-field proof. 512² shared CPU single-run postprocessing measurements: clear 0 ms, cloudy25 ms, fog25 ms, rain33 ms, snow57 ms, spring131 ms (contention-variable; not hardware benchmark).
+
+## Blender Cycles / Eevee: ground fog and cloud scattering
+
+For the server-side Blender render path, weather is an actual participating medium with a closed volume boundary, not the native 2D fog recipe above. Height is measured locally from DEM facets (not from the source-wide elevation reference, roofs, or vegetation). The worker samples the exact exported terrain into a bounded, world-aligned height texture; no new terrain elevation is invented at missing samples. If no DEM facets exist, the worker reports an explicitly flat synthetic reference. Clouds use synthetic profile altitudes relative to the source vertical datum zero. Mountains can physically intersect clouds. Weather remains a simulated scenario and is not satellite-observed weather.
+
+Parameters available for both XYZ and full-screen Blender PNG:
+
+| Query | Default | Range | Meaning |
+| --- | ---: | --- | --- |
+| `fog_height_m` | 100 | 5–1000 | approximate top of fog above local terrain |
+| `fog_visibility_m` | 160 | 20–5000 | meteorological visibility used to estimate extinction, i.e. how far visible contrast survives; lower means more opaque |
+| `weather_anisotropy` | 35 | 0–85 | phase-function scattering directionality in percent, larger values scatter more strongly along the incident light direction |
+| `weather_intensity` | 50 | 0–100 | multiplier of extinction / cloud coverage; zero is clear |
+
+For example, `renderer=cycles&weather=fog&weather_intensity=85&fog_height_m=65&fog_visibility_m=160` places dense low fog over actual terrain; `weather=cloudy&cloud_type=cumulus&fog_height_m=650&fog_visibility_m=1000&weather_anisotropy=80` gives clouds above a faint aerosol layer and allows physically lit shadow/scattering structures when the solar direction and camera are suitable. It does not paint artificial shafts or guarantee them for every view. Rain and snow retain the existing synthetic falling-particle effect after Blender's volumetric shading. Sensor haze is a separate optical simulation. The seasonal selector changes surface materials alone, so winter snow cover and falling snow remain independent.

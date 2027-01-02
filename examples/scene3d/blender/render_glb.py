@@ -21,6 +21,7 @@ def arguments():
     p.add_argument("--samples", type=int, required=True)
     p.add_argument("--view", choices=("nadir", "oblique"), required=True)
     p.add_argument("--no-denoise", action="store_true")
+    p.add_argument("--advanced-json", default="{}")
     p.add_argument("--xyz-span", type=float)
     p.add_argument("--xyz-tilt", type=int, default=0)
     p.add_argument("--xyz-azimuth", type=int, default=135)
@@ -31,12 +32,136 @@ def arguments():
     p.add_argument("--xyz-sun-angle", type=float, default=0.035)
     p.add_argument("--xyz-energy", type=float, default=3.0)
     p.add_argument("--xyz-ambient", type=float, default=0.5)
+    p.add_argument("--xyz-night", action="store_true")
+    p.add_argument("--xyz-artificial-light", type=float, default=1.0)
+    p.add_argument("--xyz-sky-model", choices=("uniform", "nishita"), default="uniform")
+    p.add_argument("--xyz-sky-strength", type=int, default=100)
+    p.add_argument("--xyz-sky-air", type=int, default=100)
+    p.add_argument("--xyz-sky-dust", type=int, default=100)
+    p.add_argument("--xyz-sky-direction", nargs=3, type=float, default=(-0.48,-0.37,0.794))
     p.add_argument("--xyz-weather", choices=("clear", "cloudy", "fog", "rain", "snow"), default="clear")
     p.add_argument("--xyz-weather-intensity", type=int, default=50)
     p.add_argument("--xyz-weather-seed", type=int, default=1)
+    p.add_argument("--xyz-fog-height-m", type=int, default=100)
+    p.add_argument("--xyz-fog-visibility-m", type=int, default=160)
+    p.add_argument("--xyz-weather-anisotropy", type=int, default=35)
     p.add_argument("--xyz-cloud-type", choices=("auto","cumulus","stratus","cirrus","cumulonimbus"), default="auto")
     return p.parse_args(sys.argv[sys.argv.index("--") + 1:])
 
+
+def configure_advanced(scene, a, camera):
+    """Apply only explicitly requested settings, then attest their actual RNA values."""
+    if len(a.advanced_json) > 1024:
+        raise ValueError("Invalid advanced renderer settings length")
+    settings = json.loads(a.advanced_json)
+    if type(settings) is not dict or set(settings) - {"bounces", "adaptive", "denoiser", "eevee_raytracing", "focus"}:
+        raise ValueError("Invalid advanced renderer settings")
+    actual = {}
+    focus_report = None
+    if a.engine == "cycles":
+        if "eevee_raytracing" in settings:
+            raise ValueError("Invalid Cycles advanced setting")
+        c = scene.cycles
+        if "bounces" in settings:
+            b = settings["bounces"]
+            names = {"max": "max_bounces", "diffuse":"diffuse_bounces", "glossy":"glossy_bounces",
+                     "transmission":"transmission_bounces", "transparent":"transparent_max_bounces", "volume":"volume_bounces"}
+            if type(b) is not dict or set(b) != set(names) or any(type(n) is not int or n < 0 or n > 64 for n in b.values()) or any(n > b["max"] for n in b.values()):
+                raise ValueError("Invalid Cycles bounce settings")
+            for key, prop in names.items():
+                setattr(c, prop, b[key])
+            actual["bounces"] = {key: getattr(c, prop) for key, prop in names.items()}
+        if "adaptive" in settings:
+            v = settings["adaptive"]
+            if type(v) is not dict or set(v)-{"enabled","threshold_milli","min_samples"} or type(v.get("enabled")) is not bool:
+                raise ValueError("Invalid adaptive settings")
+            if not v["enabled"] and len(v) != 1:
+                raise ValueError("Inactive adaptive settings")
+            c.use_adaptive_sampling = v["enabled"]
+            actual["adaptive"] = {"enabled": c.use_adaptive_sampling}
+            if "threshold_milli" in v:
+                threshold = v["threshold_milli"]
+                if type(threshold) is not int or not 0 <= threshold <= 1000:
+                    raise ValueError("Invalid adaptive threshold")
+                c.adaptive_threshold = threshold/1000
+                actual["adaptive"]["threshold_milli"] = round(c.adaptive_threshold*1000)
+            if "min_samples" in v:
+                minimum = v["min_samples"]
+                if type(minimum) is not int or not 0 <= minimum <= a.samples:
+                    raise ValueError("Invalid adaptive minimum")
+                c.adaptive_min_samples = minimum
+                actual["adaptive"]["min_samples"] = c.adaptive_min_samples
+        if "denoiser" in settings:
+            d = settings["denoiser"]
+            if a.no_denoise or d not in ("oidn_cpu","optix") or d == "optix" and a.device != "optix":
+                raise ValueError("Invalid explicit denoiser configuration")
+            try:
+                c.denoiser = "OPENIMAGEDENOISE" if d == "oidn_cpu" else "OPTIX"
+                if d == "oidn_cpu":
+                    c.denoising_use_gpu = False
+                if c.denoiser != ("OPENIMAGEDENOISE" if d == "oidn_cpu" else "OPTIX") or d == "oidn_cpu" and c.denoising_use_gpu:
+                    raise ValueError("denoiser RNA did not retain selection")
+            except (TypeError, ValueError, RuntimeError, AttributeError) as exc:
+                raise ValueError("Requested denoiser unavailable in this Blender build/device") from exc
+            actual["denoiser"] = d
+        if "focus" in settings:
+            f=settings["focus"]
+            if type(f) is not dict or set(f)-{"mode","height_m","aperture_cm"} or f.get("mode") not in ("ground","cloud","height"):
+                raise ValueError("Invalid Cycles focus mode")
+            mode=f["mode"]
+            diameter=f.get("aperture_cm")
+            if type(diameter) is not int or not 1<=diameter<=200000 or (mode=="height")!=("height_m" in f) or ("height_m" in f and (type(f["height_m"]) is not int or not -1000<=f["height_m"]<=20000)):
+                raise ValueError("Invalid Cycles focus height or virtual aperture")
+            if a.xyz_span is None or a.xyz_tilt!=0 or camera.data.type!="ORTHO":
+                raise ValueError("Requested advanced setting unavailable: depth of field requires nadir XYZ")
+            from weather_volume import source_reference
+            _,scale,reference=source_reference(a.source)
+            target=0.
+            if mode=="height":
+                target=f["height_m"]*scale
+            elif mode=="cloud":
+                # Actual volume box produced by weather worker; not a preset
+                # guessed when no clouds are present. Only nadir is admitted.
+                clouds=[o for o in scene.objects if o.type=="MESH" and o.name.startswith("RustMap actual cloud volume")]
+                if not clouds:
+                    raise ValueError("Requested advanced setting unavailable: cloud focus needs cloud geometry")
+                zs=[(o.matrix_world@Vector(v)).z for o in clouds for v in o.bound_box]
+                target=(min(zs)+max(zs))/2
+            # Camera height may increase without changing ground pixel registration.
+            # Cycles orthographic DOF keeps world XY and orthographic scale fixed.
+            shift=max(0., target+max(camera.data.clip_start,1.)-camera.location.z)
+            if shift:
+                camera.location.z+=shift
+                camera.data.clip_end+=shift
+            dof=camera.data.dof
+            dof.use_dof=True
+            dof.focus_distance=camera.location.z-target
+            projected_diameter=(diameter/100.)*scale
+            dof.aperture_fstop=(camera.data.lens/1000.)/projected_diameter
+            applied_diameter=round((camera.data.lens/1000.)/dof.aperture_fstop/scale*100)
+            if not dof.use_dof or applied_diameter!=diameter or abs(dof.focus_distance-(camera.location.z-target))>max(0.01,abs(dof.focus_distance)*1e-6):
+                raise ValueError("Requested advanced setting unavailable: Cycles DOF settings not retained")
+            actual["focus"]={"mode":mode,"aperture_cm":applied_diameter}
+            if mode=="height":actual["focus"]["height_m"]=f["height_m"]
+            focus_report={"model":"native_cycles_orthographic_dof","reference_m":reference,"focus_height_source_relative_m":target/scale,
+                          "focus_distance_projected_m":dof.focus_distance,"virtual_aperture_m":applied_diameter/100.,
+                          "fstop":dof.aperture_fstop,"ortho_scale":camera.data.ortho_scale}
+    elif a.engine == "eevee":
+        if set(settings)-{"eevee_raytracing"}:
+            raise ValueError("Invalid Eevee advanced settings")
+        if "eevee_raytracing" in settings:
+            v=settings["eevee_raytracing"]
+            if type(v) is not bool:
+                raise ValueError("Invalid Eevee ray tracing setting")
+            # Eevee Next exposes screen-space ray tracing only on compatible
+            # Blender versions. Do not silently drop it on another build.
+            if bpy.app.version < (4,2,0) or not hasattr(scene.eevee,"use_raytracing"):
+                raise ValueError("Requested advanced setting unavailable: Eevee Next ray tracing")
+            scene.eevee.use_raytracing = v
+            actual["eevee_raytracing"] = scene.eevee.use_raytracing
+    if actual != settings:
+        raise ValueError("Requested advanced setting unavailable: Blender did not retain the exact setting")
+    return actual,focus_report
 
 def configure_device(scene, engine, device):
     if engine == "eevee":
@@ -84,6 +209,39 @@ GROUND_STYLES = {
     "unclassified backdrop": ((3, 9, 27, 81, 243, 729, 2187), (0.68, 0.65, 0.61), (1.0, 0.99, 0.95), 0.06),
     "settlement ground": ((2, 6, 18, 54, 162, 486, 1458), (0.66, 0.65, 0.62), (1.0, 0.99, 0.96), 0.06),
 }
+# Ground material mean (linear RGB multiplier of the authored paint) and
+# residual contrast at distant footprints. Unknown background is deliberately
+# neutral: there is no evidence for vegetation/crop boundaries in unmapped
+# space. Settlement and actual mapped surface categories remain distinct.
+GROUND_MACRO = {
+    "forest": ((.49,.57,.45),.30),
+    "grass/meadow": ((.73,.80,.62),.32),
+    "scrub/heath": ((.68,.74,.57),.28),
+    "sand/beach": ((.92,.88,.80),.20),
+    "bare rock/scree": ((.79,.79,.78),.28),
+    "agricultural land": ((.72,.80,.55),.26),
+    "bare soil": ((.68,.59,.48),.25),
+    "wetland": ((.59,.70,.57),.23),
+    "unclassified backdrop": ((.78,.78,.76),.08),
+    "settlement ground": ((.73,.76,.78),.13),
+}
+
+
+def ground_appearance(profile, footprint):
+    """Keep fine textures resolvable; fade their contrast rather than enlarge
+    a microscopic texture into high-amplitude, fake kilometre-wide clouds."""
+    _,dark,light,_=GROUND_STYLES[profile]
+    mean,minimum=GROUND_MACRO[profile]
+    t=max(0.,min(1.,(footprint-4.)/28.))
+    fine=1.-t*t*(3.-2.*t)
+    strength=minimum+(1.-minimum)*fine
+    # Preserve the detailed native material endpoints near the surface.
+    # At distant zooms converge toward a class-specific subdued mean.
+    def endpoint(end):
+        return tuple(max(0.,min(1.25,mean[i]+(end[i]-mean[i])*strength)) for i in range(3))
+    return endpoint(dark),endpoint(light),strength,fine
+
+
 GROUND_PHOTOS = {
     "grass/meadow": ("grass-rock.jpg", 16.0),
     "scrub/heath": ("grass-rock.jpg", 16.0),
@@ -154,7 +312,8 @@ def enhance_projected_ground(meshes, source, span, size):
     images = {}
     reports = {}
     for material, profile in targets.values():
-        scales, dark, light, bump_strength = GROUND_STYLES[profile]
+        scales, _, _, bump_strength = GROUND_STYLES[profile]
+        dark, light, macro_strength, fine_detail = ground_appearance(profile, footprint)
         weights = ground_scale_pair(scales, footprint)
         tree = material.node_tree
         nodes, links = tree.nodes, tree.links
@@ -268,10 +427,10 @@ def enhance_projected_ground(meshes, source, span, size):
         authored_normal = material.get("rustmapPbrNormalStrength", 0.5)
         if not isinstance(authored_normal, (int, float)) or not math.isfinite(authored_normal) or not 0 <= authored_normal <= 4:
             raise ValueError("Invalid native ground normal-strength")
-        if authored_normal > 0:
+        if authored_normal > 0 and fine_detail > 0.001:
             bump = nodes.new("ShaderNodeBump")
             bump.inputs["Strength"].default_value = 0.24
-            bump.inputs["Distance"].default_value = bump_strength * authored_normal / 0.5
+            bump.inputs["Distance"].default_value = bump_strength * authored_normal / 0.5 * fine_detail
             links.new(fac, bump.inputs["Height"])
             normal = bsdf.inputs["Normal"]
             if normal.is_linked:
@@ -279,12 +438,76 @@ def enhance_projected_ground(meshes, source, span, size):
             links.new(bump.outputs["Normal"], normal)
         report = reports.setdefault(profile, {"materials": 0, "projected_scales_m": [scale for scale, _ in weights],
                                                "source_asset": asset_used, "source_asset_status": photo_status,
+                                               "optical_contrast_fraction": macro_strength, "bump_detail_fraction": fine_detail,
+                                               "albedo_base": "raw_vertex_paint" if material.get("rustmapProjectedGroundBase")=="vertex-linear" else "legacy_prebaked_ground",
                                                "normal_strength_range": [authored_normal, authored_normal]})
         report["materials"] += 1
         report["normal_strength_range"][0] = min(report["normal_strength_range"][0], authored_normal)
         report["normal_strength_range"][1] = max(report["normal_strength_range"][1], authored_normal)
     return {"mode": "mapped-ground-procedural-optical-not-measured", "classified_materials": len(targets),
             "projected_footprint_m": footprint, "profiles": reports}
+
+
+def configure_xyz_sky(scene, background, affine, args):
+    """Fixed directional environment, separate from direct Sun and weather volumes.
+
+    Shader vectors use the source ENU frame, not the deformed map camera.
+    Source direction rotates Nishita around +Z; Blender's zero is +Y.
+    """
+    report = {"model": "uniform", "sun_disc": False, "reason": "selected"}
+    if args.xyz_sky_model != "nishita":
+        return report
+    if args.xyz_night:
+        report["reason"] = "night_preserves_dark_sky"
+        return report
+    if args.engine != "cycles":
+        raise ValueError("Nishita sky is supported by Cycles only")
+    if not (0 <= args.xyz_sky_strength <= 200 and 0 <= args.xyz_sky_air <= 200
+            and 0 <= args.xyz_sky_dust <= 1000):
+        raise ValueError("Invalid sky strength or atmospheric density")
+    direction = Vector(args.xyz_sky_direction).normalized()
+    if direction.length == 0 or direction.z < 0:
+        raise ValueError("Invalid sky sun direction")
+    tree = scene.world.node_tree
+    sky = tree.nodes.new("ShaderNodeTexSky")
+    # Blender 4.x algorithm; 5.x renamed the single-scattering model.
+    models = {v.identifier for v in sky.bl_rna.properties["sky_type"].enum_items}
+    sky.sky_type = "NISHITA" if "NISHITA" in models else "SINGLE_SCATTERING"
+    sky.sun_disc = False  # Existing SUN object supplies all direct solar light.
+    sky.sun_elevation = math.asin(max(-1., min(1., direction.z)))
+    rotation = (math.atan2(direction.y, direction.x) - math.pi / 2) % (2 * math.pi)
+    sky.sun_rotation = rotation
+    sky.air_density = args.xyz_sky_air / 100
+    sky.dust_density = args.xyz_sky_dust / 100
+    sky.altitude = 0  # Synthetic atmosphere, no inferred actual sensor altitude.
+    # Inverse linear affine for tilt; explicit direction prevents following
+    # camera azimuth and preserves geographical light/reflection orientation.
+    coord = tree.nodes.new("ShaderNodeTexCoord")
+    source = coord.outputs["Normal"]
+    matrix = affine.to_3x3().inverted()
+    rows = []
+    for row in matrix:
+        dot = tree.nodes.new("ShaderNodeVectorMath")
+        dot.operation = "DOT_PRODUCT"
+        tree.links.new(source, dot.inputs[0])
+        dot.inputs[1].default_value = -row  # World Normal points back along the incoming ray.
+        rows.append(dot.outputs["Value"])
+    combine = tree.nodes.new("ShaderNodeCombineXYZ")
+    for value, channel in zip(rows, ("X", "Y", "Z")):
+        tree.links.new(value, combine.inputs[channel])
+    unit = tree.nodes.new("ShaderNodeVectorMath")
+    unit.operation = "NORMALIZE"
+    tree.links.new(combine.outputs["Vector"], unit.inputs[0])
+    tree.links.new(unit.outputs["Vector"], sky.inputs["Vector"])
+    tree.links.new(sky.outputs["Color"], background.inputs["Color"])
+    # Nishita models daylight with a large radiance range; fixed art-directed
+    # scale allows the existing exposure/ambient controls to remain useful.
+    background.inputs["Strength"].default_value = args.xyz_ambient * 0.1 * args.xyz_sky_strength / 100
+    return {"model": "nishita", "sun_disc": False, "synthetic": True,
+            "sun_enu": list(direction), "sun_elevation_deg": math.degrees(sky.sun_elevation), "nishita_rotation_deg": math.degrees(sky.sun_rotation),
+            "sun_azimuth_deg": math.degrees(math.atan2(direction.x, direction.y)) % 360,
+            "air": args.xyz_sky_air, "dust": args.xyz_sky_dust,
+            "strength": args.xyz_sky_strength, "world_strength": background.inputs["Strength"].default_value}
 
 
 def main():
@@ -310,7 +533,7 @@ def main():
         # Preserve its visibility ordering in q.z. This inverse ground
         # foreshortening is an affine camera-space deformation, not a physical
         # perspective camera; shading at nonzero tilt is approximate.
-        if not math.isfinite(a.xyz_span) or a.xyz_span <= 0 or a.xyz_tilt not in (0,30,45,60) or a.xyz_azimuth not in range(0,360,45):
+        if not math.isfinite(a.xyz_span) or a.xyz_span <= 0 or not 0 <= a.xyz_tilt <= 60 or not 0 <= a.xyz_azimuth < 360:
             raise ValueError("Invalid projected XYZ camera")
         t, az = math.radians(a.xyz_tilt), math.radians(a.xyz_azimuth)
         e,n = math.sin(az),math.cos(az)
@@ -371,7 +594,7 @@ def main():
     sun.rotation_euler = Vector((-0.45, 0.35, -1)).to_track_quat("-Z", "Y").to_euler()
     sun.data.energy = 3.0
     if a.xyz_span is not None:
-        sun.rotation_euler = (-Vector(a.xyz_sun)).to_track_quat("-Z","Y").to_euler()
+        sun.rotation_euler = (-(affine.to_3x3()@Vector(a.xyz_sun)).normalized()).to_track_quat("-Z","Y").to_euler()
         sun.data.energy = a.xyz_energy
         sun.data.color = a.xyz_sun_color
     sun.data.angle = a.xyz_sun_angle if a.xyz_span is not None else 0.035
@@ -384,11 +607,20 @@ def main():
         bg.inputs["Color"].default_value = (*a.xyz_ambient_color,1)
         scene.render.film_transparent = True
         scene.render.image_settings.color_mode = "RGBA"
+    sky_report = configure_xyz_sky(scene, bg, affine, a) if a.xyz_span is not None else {"model": "uniform"}
     if a.engine == "cycles":
         scene.cycles.samples = a.samples
         scene.cycles.use_denoising = not a.no_denoise
     else:
         scene.eevee.taa_render_samples = a.samples
+    effective_samples = scene.cycles.samples if a.engine == "cycles" else scene.eevee.taa_render_samples
+    if effective_samples != a.samples:
+        raise ValueError("Requested advanced setting unavailable: sample count not retained")
+    night_report = {"mode": "off", "window_faces": 0, "entrance_faces": 0, "street_lamps": 0, "vehicle_headlights": 0, "vehicle_headlight_faces": 0, "vehicle_taillight_faces": 0}
+    if a.xyz_span is not None and a.xyz_night and not a.xyz_empty and a.xyz_artificial_light > 0:
+        sys.path.insert(0, str(Path(__file__).parent))
+        from night_lighting import apply
+        night_report = apply(meshes, a.source, affine, a.xyz_night, a.xyz_artificial_light)
     weather_report = {"mode": "clear", "volume_objects": 0}
     if a.xyz_span is not None and a.xyz_weather != "clear" and a.xyz_weather_intensity != 0:
         sys.path.insert(0, str(Path(__file__).parent))
@@ -396,7 +628,10 @@ def main():
         weather_report = add_weather(scene, camera, a.source, affine, a.xyz_span,
                                      a.xyz_sun, a.xyz_tilt, a.xyz_weather,
                                      a.xyz_weather_intensity, a.xyz_cloud_type,
-                                     a.xyz_weather_seed, lo.z)
+                                     a.xyz_weather_seed, lo.z, a.xyz_fog_height_m,
+                                     a.xyz_fog_visibility_m, a.xyz_weather_anisotropy)
+    sys.path.insert(0,str(Path(__file__).parent))
+    advanced_report,focus_report = configure_advanced(scene, a, camera)
     scene.render.resolution_x = a.size
     scene.render.resolution_y = a.size
     scene.render.resolution_percentage = 100
@@ -405,15 +640,15 @@ def main():
     scene.view_settings.view_transform = "AgX"
     source_meshes = {o.data.as_pointer(): o.data for o in meshes}
     metadata = {"engine": a.engine, "device": device, "blender": bpy.app.version_string,
-                "size": a.size, "samples": a.samples,
-                "denoise": a.engine == "cycles" and not a.no_denoise,
+                "size": a.size, "samples": effective_samples, "advanced": advanced_report, "focus_effective":focus_report,
+                "denoise": a.engine == "cycles" and scene.cycles.use_denoising,
                 "mesh_objects": len(meshes), "unique_meshes": len(source_meshes),
                 "source_faces": sum(len(o.data.polygons) for o in meshes),
                 "unique_mesh_faces": sum(len(data.polygons) for data in source_meshes.values()),
                 "unique_mesh_vertices": sum(len(data.vertices) for data in source_meshes.values()),
                 "camera": {"view": a.view, "location": list(camera.location),
                            "rotation": list(camera.rotation_euler), "ortho_scale": camera.data.ortho_scale},
-                "source_bounds": [list(lo), list(hi)], "ground_material_detail": ground_detail, "water": water_report, "physical_forest": forest_report, "weather_volume": weather_report}
+                "source_bounds": [list(lo), list(hi)], "ground_material_detail": ground_detail, "water": water_report, "physical_forest": forest_report, "weather_volume": weather_report, "night_lighting": night_report, "sky": sky_report}
     if a.xyz_span is not None:
         metadata["xyz_projection"] = {"crs":"EPSG:3857","span":a.xyz_span,"tilt":a.xyz_tilt,"azimuth":a.xyz_azimuth}
     before = time.monotonic()

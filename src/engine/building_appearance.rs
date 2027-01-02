@@ -328,6 +328,39 @@ pub fn append_with_roof_geometry(mesh:&mut Mesh,roof:&[[f64;2]],rings:&[Vec<[f64
  Ok(())
 }
 
+/// One illustrative, building-attached exterior aperture on a deterministic
+/// subset of occupied-compatible buildings. Never a surveyed lamp or a
+/// screen-space dot; placement is restricted to the original exterior
+/// wall. Blender can sample this true emissive mesh even when detailed
+/// facade geometry is below the mapped viewing resolution.
+pub(super) fn append_entrance_fixture(mesh:&mut Mesh,rings:&[Vec<[f64;2]>],height:f64,order:u32,building:Option<&str>)->anyhow::Result<()>{
+ if !mesh.blender_night_fixtures(){return Ok(())}
+ if building.is_some_and(|v|matches!(v,"garage"|"garages"|"shed"|"roof"|"ruins"|"barn"|"greenhouse"|"construction"|"transformer_tower"|"industrial"|"warehouse")){return Ok(())}
+ let Some(ring)=rings.first().filter(|r|r.len()>=3)else{return Ok(())};
+ let seed=stable(rings,0xa918_6f31);
+ if seed%100>=45{return Ok(())}
+ let scale=(ring[0][1]/6_378_137.).cosh();if height<2.8*scale{return Ok(())}
+ // Longest real exterior edge, tie-broken by absolute world coordinates.
+ let mut edges=ring.iter().enumerate().map(|(i,a)|(*a,ring[(i+1)%ring.len()])).filter(|(a,b)|dist(*a,*b)>=3.5*scale).collect::<Vec<_>>();
+ edges.sort_by(|(a,b),(c,d)|dist(*c,*d).total_cmp(&dist(*a,*b)).then(a[0].min(b[0]).total_cmp(&c[0].min(d[0]))).then(a[1].min(b[1]).total_cmp(&c[1].min(d[1]))));
+ let Some((a,b))=edges.first().copied()else{return Ok(())};
+ let len=dist(a,b);let tangent=[(b[0]-a[0])/len,(b[1]-a[1])/len];
+ let winding=if area(ring)>0.{1.}else{-1.};
+ let outward=[winding*tangent[1],-winding*tangent[0]];
+ let middle=[(a[0]+b[0])*0.5,(a[1]+b[1])*0.5];
+ let z=height.mul_add(0.75,0.).min(2.6*scale);
+ let p=|u:f64,v:f64|[middle[0]+(tangent[0]*u+outward[0]*v)*scale,middle[1]+(tangent[1]*u+outward[1]*v)*scale,z];
+ // Aperture 36cm by 30cm, protrudes by 9–39cm. A real geometric emitter,
+ // downward facing, no enlarged light at coarse map zooms.
+ let mut q=[p(-0.18,0.09),p(0.18,0.09),p(0.18,0.39),p(-0.18,0.39)];
+ if winding<0.{q.reverse();}
+ for v in [[q[0],q[1],q[2]],[q[0],q[2],q[3]]]{
+   mesh.triangle(v,[180,141,88],order,true)?;
+   mesh.set_material_surface(mesh.triangles().len()-1,Some(material::MaterialSurface::emitter(material::NightEmission::EntranceLamp)));
+ }
+ Ok(())
+}
+
 #[cfg(test)]
 mod tests{
  use super::*;

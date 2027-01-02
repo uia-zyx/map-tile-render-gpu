@@ -1,3 +1,4 @@
+import {defaultBounces,bounceKeys,updateBounce,type BlenderAdvanced,type BounceSettings,type FocusSettings} from '../../domain/render/blenderAdvanced';
 import {useEffect,useRef,useState} from 'react';
 import {createPortal} from 'react-dom';
 import type {HomeView,Layer} from '../../domain/types';
@@ -58,4 +59,40 @@ export function BlenderControls({prefix,revision,capability,layers,getView,fallb
   {preview&&<button type="button" className="secondary wide" onClick={()=>setOpen(true)}>{t('Показать результат Blender')}</button>}
   {preview&&open&&portal&&createPortal(<div className="blender-preview-overlay"><section className="blender-preview-card" aria-label={t('Предпросмотр Blender')}><header><strong>{render?.engine==='eevee'?'Eevee':'Cycles'} · {t('Предпросмотр Blender')}</strong><button type="button" className="secondary" onClick={()=>setOpen(false)} aria-label={t('Закрыть')}>×</button></header><img src={preview} alt={t('Синтетический рендер тайла Blender')}/><small>{job?.xyz?.join('/')??''} · {render?.size??size} × {render?.size??size} px · {render?.source_faces??0} {t('граней')} · {render?.render_seconds?.toFixed(2)??'—'} {t('с')}</small><small>{render?.device?.selection??''} · {job?.metadata?.terrain_surface??'—'} · GLB {job?.metadata?.source_sha256?.slice(0,12)??'—'}</small><small>{t('Не геопривязанный тайловый слой и не спутниковый снимок.')}</small><a className="secondary" href={preview} download={`rustmap-blender-${job?.xyz?.join('-')??'preview'}.png`}>{t('Скачать PNG')}</a></section></div>,portal)}
  </div>
+}
+
+export function BlenderAdvancedControls({engine,advanced,samples,denoise,device,tilt,cloudAvailable,onChange}:{
+ engine:'cycles'|'eevee';advanced?:BlenderAdvanced;samples:number;denoise:boolean;device?:string;tilt:number;cloudAvailable:boolean;onChange:(value:BlenderAdvanced|undefined)=>void;
+}){
+ const {t}=useTranslation(),cfg=advanced??{},b=cfg.bounces,a=cfg.adaptive,f=cfg.focus;
+ const patch=(value:Partial<BlenderAdvanced>)=>onChange({...cfg,...value});
+ const titles:Record<keyof BounceSettings,string>={max:'Максимум отскоков',diffuse:'Рассеянные',glossy:'Глянцевые отражения',transmission:'Преломления',transparent:'Прозрачные',volume:'Объёмные'};
+ return <details className="blender-advanced-controls" style={{border:'1px solid var(--line)',borderRadius:8,padding:8}}>
+  <summary style={{cursor:'pointer',fontWeight:600}}>{t('Расширенные настройки Blender')}</summary>
+  <div style={{display:'grid',gap:7,paddingTop:8}}>
+  <button type="button" className="secondary" onClick={()=>onChange(undefined)}>{t('Сбросить расширенные настройки')}</button>
+  {engine==='cycles'?<>
+   <label className="checkbox-row"><input type="checkbox" checked={!!b} onChange={e=>patch({bounces:e.target.checked?{...defaultBounces}:undefined})}/>{t('Настроить отскоки лучей вручную')}</label>
+   {b&&<>{(['max',...bounceKeys] as const).map(key=><label key={key} className="field">{t(titles[key])} · {b[key]}<input aria-label={t(titles[key])} type="range" min="0" max={key==='max'?64:b.max} value={b[key]} onChange={e=>patch({bounces:updateBounce(b,key,Number(e.target.value))})}/></label>)}
+   <small>{t('Отскоки определяют, сколько отражений, преломлений и рассеяний рассчитывает Cycles. Меньший лимит ускоряет рендер, но может потерять свет в глубоких объёмах и прозрачных участках.')}</small></>}
+   <label className="field">{t('Адаптивные выборки')}<select aria-label={t('Адаптивные выборки')} value={a===undefined?'default':a.enabled?'on':'off'} onChange={e=>patch({adaptive:e.target.value==='default'?undefined:e.target.value==='on'?{enabled:true,threshold_milli:10,min_samples:0}:{enabled:false}})}><option value="default">{t('По умолчанию Blender')}</option><option value="on">{t('Включено')}</option><option value="off">{t('Выключено')}</option></select></label>
+   {a?.enabled&&<>
+    <label className="field">{t('Порог шума')}<input aria-label={t('Порог шума')} type="number" min="0" max="1" step=".001" value={(a.threshold_milli??10)/1000} onChange={e=>patch({adaptive:{...a,threshold_milli:Math.max(0,Math.min(1000,Math.round(Number(e.target.value)*1000)))}})}/></label>
+    <label className="field">{t('Минимум выборок (0 — авто)')}<input aria-label={t('Минимум выборок (0 — авто)')} type="number" min="0" max={samples} value={Math.min(a.min_samples??0,samples)} onChange={e=>patch({adaptive:{...a,min_samples:Math.max(0,Math.min(samples,Math.round(Number(e.target.value))))}})}/></label>
+    <small>{t('Адаптивный режим прекращает выборки в уже чистых пикселях. Чем меньше порог, тем больше время; 0 выбирает порог автоматически.')}</small>
+   </>}
+   <label className="field">{t('Оптическая глубина резкости Cycles')}<select aria-label={t('Оптическая глубина резкости Cycles')} disabled={tilt!==0} value={f?.mode??'off'} onChange={e=>{const mode=e.target.value as FocusSettings['mode']|'off';patch({focus:mode==='off'?undefined:{mode,aperture_cm:f?.aperture_cm??10000,...(mode==='height'?{height_m:f?.height_m??1200}:{})}});}}><option value="off">{t('Выключено')}</option><option value="ground">{t('Фокус на опорной поверхности')}</option><option value="cloud" disabled={!cloudAvailable}>{t('Фокус на объёмном облаке')}</option><option value="height">{t('Фокус на заданной высоте')}</option></select></label>
+   {tilt!==0&&<small>{t('Глубина резкости доступна только при взгляде строго сверху (0°), чтобы сохранять геопривязку.')}</small>}
+   {f?.mode==='cloud'&&!cloudAvailable&&<small>{t('Включите объёмные облака, чтобы активировать фокус на облаке.')}</small>}
+   {f&&tilt===0&&<>{f.mode==='height'&&<label className="field">{t('Высота от опорной поверхности, м')}<input type="number" aria-label={t('Высота от опорной поверхности, м')} min="-1000" max="20000" step="1" value={f.height_m??1200} onChange={e=>patch({focus:{...f,height_m:Math.min(20000,Math.max(-1000,Math.round(Number(e.target.value))))}})}/></label>}
+    <label className="field">{t('Виртуальный диаметр диафрагмы, м')}<input type="number" aria-label={t('Виртуальный диаметр диафрагмы, м')} min=".01" max="2000" step=".01" value={f.aperture_cm/100} onChange={e=>patch({focus:{...f,aperture_cm:Math.max(1,Math.min(200000,Math.round(Number(e.target.value)*100)))}})}/></label>
+    <small>{t('Настоящая глубина резкости Cycles: выбранная высота резкая, прочие размываются в зависимости от расстояния. Большая виртуальная диафрагма усиливает эффект; на километровых сценах это художественная имитация, не реальные параметры космической камеры.')}</small>
+   </>}
+   {denoise&&<><label className="field">{t('Алгоритм шумоподавления')}<select aria-label={t('Алгоритм шумоподавления')} value={cfg.denoiser==='optix'&&device!=='optix'?'':cfg.denoiser??''} onChange={e=>patch({denoiser:(e.target.value||undefined) as BlenderAdvanced['denoiser']})}><option value="">{t('По умолчанию Blender')}</option><option value="oidn_cpu">Open Image Denoise (CPU)</option><option value="optix" disabled={device!=='optix'}>NVIDIA OptiX</option></select></label><small>{t('Open Image Denoise использует CPU. OptiX требует выбранного устройства OptiX. Наличие алгоритма проверяется при запуске Blender; при несовместимости будет ошибка, а не незаметная замена.')}</small></>}
+  </>:<>
+   <label className="field">{t('Трассировка лучей Eevee Next')}<select aria-label={t('Трассировка лучей Eevee Next')} value={cfg.eevee_raytracing===undefined?'default':cfg.eevee_raytracing?'on':'off'} onChange={e=>patch({eevee_raytracing:e.target.value==='default'?undefined:e.target.value==='on'})}><option value="default">{t('По умолчанию Blender')}</option><option value="on">{t('Включено')}</option><option value="off">{t('Выключено')}</option></select></label>
+   <small>{t('Экранная трассировка Eevee Next требует Blender 4.2 или новее. Это приближённые отражения и рассеянный свет, а не трассировка путей Cycles; несовместимая сборка вернёт ошибку.')}</small>
+  </>}
+  </div>
+ </details>;
 }

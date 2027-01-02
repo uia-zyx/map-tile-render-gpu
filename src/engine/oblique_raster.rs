@@ -45,7 +45,7 @@ pub struct Camera {
 impl Default for Camera { fn default() -> Self { Self { tilt: 45, azimuth: 135 } } }
 impl Camera {
     pub fn new(tilt:u8, azimuth:u16)->Result<Self, Error> {
-        if !matches!(tilt,0|30|45|60)||azimuth>=360||azimuth%45!=0{return Err(Error("unsupported 3D camera (tilt 0/30/45/60 and azimuth 0..315 step 45)"));}
+        if tilt>60||azimuth>=360{return Err(Error("unsupported 3D camera (integer tilt 0..60 and azimuth 0..359 degrees)"));}
         Ok(Self{tilt,azimuth})
     }
     fn basis(self)->([f64;2],f64,f64,f64){
@@ -106,7 +106,7 @@ pub(super) enum FoliageFace {
     SolidGrass,
 }
 #[derive(Default)]
-pub struct Mesh { triangles:Vec<Triangle>, draped:Vec<bool>, roofs:Vec<bool>, material_surfaces:Vec<Option<super::building_material::MaterialSurface>>, foliage:Vec<FoliageFace>, canopy:Vec<super::scene_assets::GroundProfile>, dem_surface:bool, imagery:Option<super::oblique_imagery::ImageryGrid>, imagery_roofs:bool, roof_relief_requested:bool, roof_relief_known:std::collections::BTreeMap<usize,f64>, raster_capacity_bytes:Option<usize>, blender_forest_proxies:Option<u8> }
+pub struct Mesh { triangles:Vec<Triangle>, draped:Vec<bool>, roofs:Vec<bool>, material_surfaces:Vec<Option<super::building_material::MaterialSurface>>, foliage:Vec<FoliageFace>, canopy:Vec<super::scene_assets::GroundProfile>, dem_surface:bool, imagery:Option<super::oblique_imagery::ImageryGrid>, imagery_roofs:bool, roof_relief_requested:bool, roof_relief_known:std::collections::BTreeMap<usize,f64>, raster_capacity_bytes:Option<usize>, blender_forest_proxies:Option<u8>, blender_night_fixtures:bool }
 impl Mesh {
     /// Explicit admitted CPU raster storage (flat or measured terrain).
     /// Caller must own exclusive cold-admission and account for resident
@@ -161,6 +161,8 @@ impl Mesh {
     }
     pub fn set_blender_forest_proxies(&mut self,season:u8){self.blender_forest_proxies=Some(season);}
     pub fn blender_forest_proxies(&self)->Option<u8>{self.blender_forest_proxies}
+    pub fn set_blender_night_fixtures(&mut self,enabled:bool){self.blender_night_fixtures=enabled;}
+    pub(super) fn blender_night_fixtures(&self)->bool{self.blender_night_fixtures}
     pub fn triangles(&self)->&[Triangle]{&self.triangles}
     pub fn dem_surface(&self)->bool{self.dem_surface}
     pub fn set_imagery(&mut self,imagery:super::oblique_imagery::ImageryGrid){self.imagery=Some(imagery)}
@@ -743,6 +745,27 @@ mod tests {
   let covered=b.rgba.chunks_exact(4).filter(|p|p[3]>0&&p[3]<255).collect::<Vec<_>>();
   assert!(covered.len()>100&&covered.iter().all(|p|p[..3]==[255,255,255]));
   assert!(render_with_quality(&m,rect,camera,[0;3],Lighting::Day,2).is_err());
+ }
+ #[test]fn arbitrary_integer_camera_angles_keep_ground_and_tile_seams(){
+  for tilt in 0..=60{for azimuth in 0..360{
+   let camera=Camera::new(tilt,azimuth).unwrap();
+   let ground=project([18.,-9.,0.],18,camera);let overhead=project([18.,-9.,0.],18,Camera::new(0,0).unwrap());
+   assert_eq!(ground.px,overhead.px);
+   let (axis,tan,_,_)=camera.basis();let h=95.;let roof=project([18.,-9.,h],18,camera);
+   let m=metres_per_pixel(18);
+   assert!(((roof.px[0]-ground.px[0])*m+axis[0]*h*tan).abs()<1e-6);
+   assert!(((roof.px[1]-ground.px[1])*m-axis[1]*h*tan).abs()<1e-6);
+   assert!(camera.query_pad_px(18,h)>=h*tan/m);
+  }}
+  assert!(Camera::new(61,0).is_err());assert!(Camera::new(0,360).is_err());
+  let mesh=test_mesh();let z=18;let a=1u32<<(z-1);let rect=TileRect::new(z,a-1,a-1,2).unwrap();
+  let custom=Camera::new(37,123).unwrap();let big=render_with_quality(&mesh,rect,custom,[227,229,206],Lighting::Day,1).unwrap();
+  let other=render_with_quality(&mesh,rect,Camera::new(38,124).unwrap(),[227,229,206],Lighting::Day,1).unwrap();
+  assert_ne!(big.rgba,other.rgba);
+  for dy in 0..2u32{for dx in 0..2u32{
+   let tile=render_with_quality(&mesh,TileRect::new(z,a-1+dx,a-1+dy,1).unwrap(),custom,[227,229,206],Lighting::Day,1).unwrap();
+   for y in 0..256usize{let src=((dy as usize*256+y)*512+dx as usize*256)*4;assert_eq!(&tile.rgba[y*256*4..(y+1)*256*4],&big.rgba[src..src+256*4]);}
+  }}
  }
  #[test]fn sibling_and_metatile_pixels_are_identical(){let m=test_mesh();let c=Camera::default();let z=18;let a=1u32<<(z-1);let rect=TileRect::new(z,a-1,a-1,2).unwrap();let big=render(&m,rect,c,[227,229,206]).unwrap();
   for dy in 0..2{for dx in 0..2{let small=render(&m,TileRect::new(z,a-1+dx,a-1+dy,1).unwrap(),c,[227,229,206]).unwrap();for y in 0..256{let start=((dy as usize*256+y)*512+dx as usize*256)*4;assert_eq!(&big.rgba[start..start+1024],&small.rgba[y*1024..(y+1)*1024]);}}}

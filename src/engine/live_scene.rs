@@ -188,7 +188,7 @@ fn export_mode(mesh:&Mesh,bounds:[f64;4],content_uri:&str,reference_m:f64,projec
  // physical object: DEM draping deliberately marks overlays lit for shading.
  // Standard glTF readers need no proprietary extension to retain layer order.
  use super::scene_assets::GroundProfile;
- let mut groups:BTreeMap<(Option<u32>,Option<[u8;3]>,bool,Option<Profile>,GroundProfile,Option<&'static str>,Option<u32>),Vec<_>>=BTreeMap::new();
+ let mut groups:BTreeMap<(Option<u32>,Option<[u8;3]>,bool,Option<Profile>,GroundProfile,Option<&'static str>,Option<u32>,bool,Option<&'static str>),Vec<_>>=BTreeMap::new();
  // Existing ground textures take precedence. Roof variants can have hundreds
  // of paint colors, so share a source texture only for genuinely opaque
  // normal imagery; otherwise preserve paint with bounded per-color textures.
@@ -219,12 +219,18 @@ fn export_mode(mesh:&Mesh,bounds:[f64;4],content_uri:&str,reference_m:f64,projec
    _ if mesh.is_roof(index)&&!mesh.material_surface(index).is_some_and(|s|s.kind==BuildingMaterial::Glass||s.night_emission!=NightEmission::Off)=>Some("roof"),
    _=>None,
   }};
-  groups.entry((draped.then_some(t.order.min(128)),image_color,leaf,skin,ground,season_surface,palette.and_then(|p|p.contains_key(&t.order).then_some(t.order)))).or_default().push((index,t));
+  let emission=if projected.is_some()&&image_color.is_none(){mesh.material_surface(index).and_then(|s|s.night_emission.blender_semantic())}else{None};
+  groups.entry((draped.then_some(t.order.min(128)),image_color,leaf,skin,ground,season_surface,palette.and_then(|p|p.contains_key(&t.order).then_some(t.order)),mesh.dem_surface()&&t.order==0&&!mesh.is_draped(index),emission)).or_default().push((index,t));
  }}
  let mut buffer=Vec::new();let mut views=Vec::new();let mut accessors=Vec::new();let mut primitives=Vec::new();let mut materials=Vec::new();let mut images=Vec::new();let mut textures=Vec::new();let mut image_by_color:BTreeMap<[u8;3],usize>=BTreeMap::new();let mut image_bytes=0usize;let mut leaf_texture_index=None;let mut ground_texture_indices:BTreeMap<GroundProfile,usize>=BTreeMap::new();let mut material_textures:BTreeMap<(&str,u8),[usize;3]>=BTreeMap::new();
  let(mut lo,mut hi)=([f64::INFINITY;3],[f64::NEG_INFINITY;3]);let mut count=0usize;
- for ((order,image_color,foliage,skin,ground,season_surface,material_order),group) in groups{
+ for ((order,image_color,foliage,skin,ground,season_surface,material_order,fog_terrain,emission),group) in groups{
   let canopy=ground!=GroundProfile::None;
+  // Projected Blender materials use raw authored vertex albedo and a
+  // world-aligned worker shader. Baking the optical ground noise here too
+  // would multiply the same kind of synthetic texture twice and produce
+  // cloud-like mottling at distant zooms. Legacy Live3D still needs its atlas.
+  let projected_ground=canopy&&projected.is_some();
   let photo=skin.filter(|(k,l)|*l>0&&source(*k).is_some());
   let mut pos=Vec::new();let mut norms=Vec::new();let mut colors=Vec::new();let mut uv=Vec::new();let(mut group_lo,mut group_hi)=([f64::INFINITY;3],[f64::NEG_INFINITY;3]);
   // Stable per saved-layer rank, not per-tile compacted rank: adjacent tiles
@@ -243,7 +249,7 @@ fn export_mode(mesh:&Mesh,bounds:[f64;4],content_uri:&str,reference_m:f64,projec
      if data.capacity()-data.len()<extra{let chunk=(1024*1024).min(max_bytes-data.len()).max(extra);data.try_reserve_exact(chunk).map_err(|_|anyhow::anyhow!("projected GLB allocation failed"))?;}
     }
    }
-   for (vertex,xyz) in v.into_iter().enumerate(){if foliage{let q=[p[0],p[i],p[i+1]][vertex];for u in clipped_uv(q,t.vertices,mesh.foliage_uv(index).expect("leaf card group")){uv.extend(u.to_le_bytes());} }else if canopy{let q=[p[0],p[i],p[i+1]][vertex];for u in canopy_uv(clip_bounds,q){uv.extend(u.to_le_bytes());}}else if photo.is_some(){let q=[p[0],p[i],p[i+1]][vertex];for u in clipped_uv(q,t.vertices,mesh.material_surface(index).expect("PBR group").uv){uv.extend(u.to_le_bytes());}}else if image_color.is_some(){let q=[p[0],p[i],p[i+1]][vertex];for u in mesh.imagery().expect("group texture").uv(q[0],q[1]){uv.extend(u.to_le_bytes());}}for j in 0..3{let f=xyz[j] as f32;group_lo[j]=group_lo[j].min(f as f64);group_hi[j]=group_hi[j].max(f as f64);pos.extend(f.to_le_bytes());norms.extend((n[j]as f32).to_le_bytes());colors.extend(if image_color.is_some(){1f32}else{(linear(t.color[j])*(if canopy{CANOPY_TEX_GAIN.powf(2.2) as f32}else{1.+photo.map_or(0.,|(_,l)|0.315*f32::from(l)/4.)})).min(1.)}.to_le_bytes());}}
+   for (vertex,xyz) in v.into_iter().enumerate(){if foliage{let q=[p[0],p[i],p[i+1]][vertex];for u in clipped_uv(q,t.vertices,mesh.foliage_uv(index).expect("leaf card group")){uv.extend(u.to_le_bytes());} }else if canopy{let q=[p[0],p[i],p[i+1]][vertex];for u in canopy_uv(clip_bounds,q){uv.extend(u.to_le_bytes());}}else if photo.is_some(){let q=[p[0],p[i],p[i+1]][vertex];for u in clipped_uv(q,t.vertices,mesh.material_surface(index).expect("PBR group").uv){uv.extend(u.to_le_bytes());}}else if image_color.is_some(){let q=[p[0],p[i],p[i+1]][vertex];for u in mesh.imagery().expect("group texture").uv(q[0],q[1]){uv.extend(u.to_le_bytes());}}for j in 0..3{let f=xyz[j] as f32;group_lo[j]=group_lo[j].min(f as f64);group_hi[j]=group_hi[j].max(f as f64);pos.extend(f.to_le_bytes());norms.extend((n[j]as f32).to_le_bytes());colors.extend(if image_color.is_some(){1f32}else{(linear(t.color[j])*(if canopy&&!projected_ground{CANOPY_TEX_GAIN.powf(2.2) as f32}else{1.+photo.map_or(0.,|(_,l)|0.315*f32::from(l)/4.)})).min(1.)}.to_le_bytes());}}
   }}
   let n=pos.len()/12;if n==0{continue}
   for j in 0..3{lo[j]=lo[j].min(group_lo[j]);hi[j]=hi[j].max(group_hi[j]);}
@@ -268,6 +274,11 @@ fn export_mode(mesh:&Mesh,bounds:[f64;4],content_uri:&str,reference_m:f64,projec
    material["pbrMetallicRoughness"]["baseColorTexture"]=json!({"index":tex,"texCoord":0});
    material["alphaMode"]=json!("MASK");material["alphaCutoff"]=json!(super::scene_assets::LEAF_ALPHA_CUTOFF);
    material["extras"]=json!({"rustmapLeafCutout":true,"source":"Poly Haven CC0 derivative"});
+  }else if projected_ground{
+   // COLOR_0 retains the exact authored linear RGB. TEXCOORD_0 still
+   // reconstructs world coordinates on the original clipped geometry.
+   material["extras"]["rustmapProjectedGroundBase"]=json!("vertex-linear");
+   if ground==GroundProfile::Forest{material["extras"]["rustmapSyntheticCanopy"]=json!(true);}else{material["extras"]["rustmapSyntheticGround"]=json!(ground.label());}
   }else if canopy{
    let tex=if let Some(&v)=ground_texture_indices.get(&ground){v}else{
     let encoded=ground_texture(clip_bounds,ground)?;let view=views.len();views.push(json!({"buffer":0,"byteOffset":buffer.len(),"byteLength":encoded.len()}));append_buffer(&mut buffer,&encoded,max_bytes)?;align(&mut buffer,0);
@@ -345,6 +356,8 @@ fn export_mode(mesh:&Mesh,bounds:[f64;4],content_uri:&str,reference_m:f64,projec
    }
    if authored.kind==MaterialKind::Unlit{material["extensions"]["KHR_materials_unlit"]=json!({});}
   }
+  if fog_terrain&&projected.is_some(){material["extras"]["rustmapFogGround"]=json!(true);}
+  if let Some(emission)=emission{material["extras"]["rustmapNightEmission"]=json!(emission);}
   materials.push(material);primitives.push(json!({"attributes":attrs,"material":mat}));
  }
  if count==0&&projected.is_none(){bail!("region has no supported 3D geometry")}
@@ -361,6 +374,7 @@ fn export_mode(mesh:&Mesh,bounds:[f64;4],content_uri:&str,reference_m:f64,projec
  if !textures.is_empty(){root["images"]=json!(images);root["textures"]=json!(textures);root["samplers"]=json!([{"magFilter":9729,"minFilter":9987,"wrapS":33071,"wrapT":33071},{"magFilter":9729,"minFilter":9987,"wrapS":10497,"wrapT":10497}]);if !image_by_color.is_empty(){root["extras"]["imagery"]=json!("georeferenced raster projected on measured terrain; optional source-colored roofs; not synthetic satellite");}if leaf_texture_index.is_some(){root["extras"]["foliage"]=json!("Alpha-tested photographed leaf atlas; illustrative canopy, not surveyed species");}}
  if ground_texture_indices.contains_key(&GroundProfile::Forest){root["extras"]["forestCanopy"]=json!("Synthetic continuous whole-canopy reflectance on exact source forest polygons; not measured imagery or surveyed crowns");}
  if ground_texture_indices.keys().any(|p|*p!=GroundProfile::Forest){root["extras"]["groundReflectance"]=json!("Synthetic class-specific mapped ground optical reflectance; not measured imagery or terrain");}
+ if projected.is_some()&&root["materials"].as_array().is_some_and(|m|m.iter().any(|v|v["extras"]["rustmapProjectedGroundBase"]=="vertex-linear")){root["extras"]["groundReflectance"]=json!("Raw mapped ground paint; one footprint-filtered projected renderer material pass, no baked optical texture");}
  if !material_textures.is_empty(){root["extras"]["buildingMaterials"]=json!({"source":"Poly Haven CC0 256px derivatives; illustrative, not surveyed material observations","textureSets":material_textures.len(),"strengthQuantization":0.25,"unsupported":"analytic shaders, height parallax, transparency, rotated stochastic texture blend"});}
  if mesh.imagery_roofs(){root["extras"]["roofImagery"]=json!({"requested":true,"texturedSourceTriangles":roof_imagery_triangles,"materialBudgetOmittedSourceTriangles":roof_budget_omitted});}
  let mut pos=buffer;
@@ -373,6 +387,19 @@ fn export_mode(mesh:&Mesh,bounds:[f64;4],content_uri:&str,reference_m:f64,projec
  Ok(Export{glb,tileset,triangles:count/3})
 }
 #[cfg(test)]mod tests{use super::*;
+ #[test]fn projected_night_apertures_keep_exact_emission_semantics(){
+  use super::super::building_material::{MaterialSurface,NightEmission};
+  let mut m=Mesh::default();
+  for i in 0..4{let x=i as f64*2.;m.triangle([[x,0.,0.],[x+1.,0.,0.],[x,1.,0.]],[70,80,90],1,true).unwrap();}
+  for (i,e) in [(0,NightEmission::Warm),(1,NightEmission::StreetLamp),(2,NightEmission::EntranceLamp)]{m.set_material_surface(i,Some(MaterialSurface::emitter(e)));}
+  let b=[-1.,-1.,8.,3.];let cap=ProjectedCapacity{mesh_bytes:8*1024*1024,glb_bytes:8*1024*1024};
+  let projected=export_mercator(&m,b,b,0.,cap).unwrap();
+  let jlen=u32::from_le_bytes(projected.glb[12..16].try_into().unwrap())as usize;let doc:Value=serde_json::from_slice(&projected.glb[20..20+jlen]).unwrap();
+  let markers=doc["materials"].as_array().unwrap().iter().filter_map(|m|m["extras"]["rustmapNightEmission"].as_str()).collect::<std::collections::BTreeSet<_>>();
+  assert_eq!(markers,std::collections::BTreeSet::from(["entrance_lamp","street_lamp","window_warm"]));assert_eq!(projected.triangles,4);
+  let live=export(&m,b,"model.glb").unwrap();let len=u32::from_le_bytes(live.glb[12..16].try_into().unwrap())as usize;let old:Value=serde_json::from_slice(&live.glb[20..20+len]).unwrap();
+  assert!(old["materials"].as_array().unwrap().iter().all(|m|m["extras"]["rustmapNightEmission"].is_null()));
+ }
  #[test]fn authored_layer_materials_survive_projected_glb_without_merging_layers(){
   use super::super::{oblique_pbr::{MaterialKind,MaterialPalette,PbrMaterial},scene_assets::GroundProfile};
   let mut m=Mesh::default();
@@ -439,6 +466,20 @@ fn export_mode(mesh:&Mesh,bounds:[f64;4],content_uri:&str,reference_m:f64,projec
   assert_eq!(j["images"].as_array().unwrap().len(),1);assert_eq!(j["textures"].as_array().unwrap().len(),1);
   let p=j["meshes"][0]["primitives"].as_array().unwrap();
   assert_eq!(p.iter().filter(|v|!v["attributes"]["TEXCOORD_0"].is_null()).count(),1);
+ }
+ #[test]fn projected_ground_has_raw_paint_and_uv_without_baked_texture(){
+  use super::super::scene_assets::GroundProfile;
+  let bounds=[0.,0.,1024.,1024.];let mut mesh=Mesh::default();
+  let color=[220,155,90];mesh.triangle([[0.,0.,0.],[1024.,0.,0.],[0.,1024.,0.]],color,1,false).unwrap();mesh.set_ground_profile(0,GroundProfile::Background);
+  let cap=ProjectedCapacity{mesh_bytes:8*1024*1024,glb_bytes:8*1024*1024};
+  let glb=export_mercator(&mesh,bounds,bounds,0.,cap).unwrap().glb;
+  let len=u32::from_le_bytes(glb[12..16].try_into().unwrap())as usize;let j:Value=serde_json::from_slice(&glb[20..20+len]).unwrap();
+  let mat=&j["materials"][0];assert_eq!(mat["extras"]["rustmapProjectedGroundBase"],"vertex-linear");assert_eq!(mat["extras"]["rustmapSyntheticGround"],"unclassified backdrop");assert!(mat["pbrMetallicRoughness"]["baseColorTexture"].is_null());assert!(j["images"].is_null());
+  let p=&j["meshes"][0]["primitives"][0];assert!(!p["attributes"]["TEXCOORD_0"].is_null());
+  let buffer=&glb[28+len..];let acc=&j["accessors"][p["attributes"]["COLOR_0"].as_u64().unwrap()as usize];let view=&j["bufferViews"][acc["bufferView"].as_u64().unwrap()as usize];let offset=view["byteOffset"].as_u64().unwrap()as usize;
+  for i in 0..3{let actual=f32::from_le_bytes(buffer[offset+i*4..offset+(i+1)*4].try_into().unwrap());assert!((actual-linear(color[i])).abs()<1e-6);}
+  // Ordinary Live3D still has the baked class texture; its contract is not changed.
+  let live=export(&mesh,bounds,"model.glb").unwrap().glb;let n=u32::from_le_bytes(live[12..16].try_into().unwrap())as usize;let j:Value=serde_json::from_slice(&live[20..20+n]).unwrap();assert_eq!(j["images"].as_array().unwrap().len(),1);assert!(!j["materials"][0]["pbrMetallicRoughness"]["baseColorTexture"].is_null());
  }
  #[test]fn universal_canopy_live_texture_and_gutter_match(){
   let bounds=[0.,0.,1024.,1024.];let mut mesh=Mesh::default();super::super::scene_assets::paint_canopy_surface(&[[0.,0.],[1024.,0.],[0.,1024.]],[55,95,58],1,&mut mesh).unwrap();

@@ -31,6 +31,7 @@ examples/scene3d/blender/*
 !examples/scene3d/blender/water_material.py
 !examples/scene3d/blender/forest_proxies.py
 !examples/scene3d/blender/weather_volume.py
+!examples/scene3d/blender/night_lighting.py
 !examples/tests/
 examples/tests/*
 !examples/tests/geometry_preparation_profile.rs

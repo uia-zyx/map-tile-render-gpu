@@ -475,9 +475,9 @@ fn emit(opts:&AssetPlacement,p:[f64;2],z:u8,order:u32,hash:u64,tint:Option<[u8;3
  let model=model(opts.asset.model(hash));
  let variant=if opts.asset.vegetation(){0.78+unit(mix(hash^0x542a))*0.44}else{1.};
  let h=r::mercator_height(opts.height_m*variant,p[1]);
- // Kenney vehicle long axis is local Y. Clockwise from north on the source
- // maps to clockwise XY rotation. Other point assets retain seeded orientation.
- let angle=heading.filter(|h|matches!(opts.asset,Asset::Sedan|Asset::Van)&&h.is_finite()&&(0.0..360.).contains(h)).map(|h|-h.to_radians()).unwrap_or_else(||unit(mix(hash^0x9876))*std::f64::consts::TAU);let(s,c)=angle.sin_cos();
+ // Pinned Kenney vehicle front is -Y (headlamp palette), not +Y.
+ // Align the actual front with clockwise heading from source north.
+ let angle=heading.filter(|h|matches!(opts.asset,Asset::Sedan|Asset::Van)&&h.is_finite()&&(0.0..360.).contains(h)).map(|h|std::f64::consts::PI-h.to_radians()).unwrap_or_else(||unit(mix(hash^0x9876))*std::f64::consts::TAU);let(s,c)=angle.sin_cos();
  // The source sedan mesh has cartoon-short proportions. Preserve its
  // height and width but bring the longitudinal silhouette to ~4.2 m for
  // a 1.55 m sedan; the van's ~4.5 m shape already has realistic proportions.
@@ -508,6 +508,19 @@ fn emit(opts:&AssetPlacement,p:[f64;2],z:u8,order:u32,hash:u64,tint:Option<[u8;3
    // In the pinned Kenney streetlight model, palette slot 9 is the
    // lamp-head face only. This is illustrative emission, not measured
    // operating status. Never mark the pole or a nearby arbitrary color.
+   if mesh.blender_night_fixtures()&&matches!(opts.asset,Asset::Sedan|Asset::Van){
+    use super::building_material::{MaterialSurface,NightEmission};
+    // Exact pinned model palettes, and only the outward front panels,
+    // not side indicators or unrelated yellow/red bodywork.
+    let ys=[model.vertices[f[0] as usize][1],model.vertices[f[1] as usize][1],model.vertices[f[2] as usize][1]];
+    let semantic=match opts.asset{
+     Asset::Sedan if (140..=143).contains(&f[3])&&ys==[-3702;3]=>Some(NightEmission::VehicleHeadlight),
+     Asset::Sedan if (149..=150).contains(&f[3])=>Some(NightEmission::VehicleTaillight),
+     Asset::Van if (155..=162).contains(&f[3])&&ys==[-3868;3]=>Some(NightEmission::VehicleHeadlight),
+     Asset::Van if (163..=164).contains(&f[3])=>Some(NightEmission::VehicleTaillight),
+     _=>None};
+    if let Some(semantic)=semantic{mesh.set_material_surface(mesh.triangles().len()-1,Some(MaterialSurface::emitter(semantic)));}
+   }
    if opts.asset==Asset::Streetlight&&f[3]==9{
     use super::building_material::{MaterialSurface,NightEmission};
     mesh.set_material_surface(mesh.triangles().len()-1,Some(MaterialSurface::emitter(NightEmission::StreetLamp)));
@@ -544,6 +557,27 @@ fn emit(opts:&AssetPlacement,p:[f64;2],z:u8,order:u32,hash:u64,tint:Option<[u8;3
   for (low,high,color) in [(base,belt,body),(glass_base,top,window)]{
    for i in 0..4{let j=(i+1)%4;mesh.triangle([low[i],low[j],high[j]],color,order,true)?;mesh.triangle([low[i],high[j],high[i]],color,order,true)?;}
    mesh.triangle([high[0],high[1],high[2]],body,order,true)?;mesh.triangle([high[0],high[2],high[3]],body,order,true)?;
+  }
+  if mesh.blender_night_fixtures(){
+   use super::building_material::{MaterialSurface,NightEmission};
+   // Two physical front/rear apertures on the existing low-detail car.
+   // Their x and z proportions are from the pinned source lamps; the y
+   // location follows the corresponding simplified body end. Eight
+   // triangles fit the already-reserved 28-triangle low-LOD budget.
+   let x1=if opts.asset==Asset::Sedan{860}else{1043};
+   let x2=if opts.asset==Asset::Sedan{1733}else{1669};
+   let z1=if opts.asset==Asset::Sedan{1890}else{1820};
+   let z2=if opts.asset==Asset::Sedan{2206}else{2162};
+   for (front,semantic,color) in [(true,NightEmission::VehicleHeadlight,[250,240,210]),(false,NightEmission::VehicleTaillight,[225,65,58])]{
+    let y=if front{min[1]-8}else{max[1]+8};
+    for (xlo,xhi) in [(-x2,-x1),(x1,x2)]{
+     let corners=[coord([xlo,y,z1]),coord([xhi,y,z1]),coord([xhi,y,z2]),coord([xlo,y,z2])];
+     for inds in if front{[[0,1,2],[0,2,3]]}else{[[0,2,1],[0,3,2]]}{
+      mesh.triangle(inds.map(|i|corners[i]),color,order,true)?;
+      mesh.set_material_surface(mesh.triangles().len()-1,Some(MaterialSurface::emitter(semantic)));
+     }
+    }
+   }
   }
  }else{
   // Simplified oriented bounding box; actual imported mesh replaces it at
@@ -781,6 +815,20 @@ mod tests{
   assert!(xy.iter().all(|p|p[2]>=5.&&p[2]<=6.55));
   let roofs:Vec<_>=m.triangles().iter().filter(|t|t.vertices.iter().all(|p|p[2]>6.5)).collect();
   assert_eq!(roofs.len(),2);assert!(roofs.iter().all(|t|t.color[0]>200&&t.color[1]>90));
+ }
+ #[test]fn blender_vehicle_lamps_preserve_forward_heading_at_both_lods(){
+  use super::super::building_material::NightEmission;
+  for asset in [Asset::Sedan,Asset::Van]{for z in [15,20]{
+   let opts=AssetPlacement{asset,placement:Placement::Points,min_zoom:15,detail_zoom:20,height_m:1.55,..Default::default()};
+   let mut m=Mesh::default();m.set_blender_night_fixtures(true);let mut b=PlacementBudget::default();
+   assert!(b.point_grounded_heading(&opts,[0.,0.],z,1,None,&mut m,None,Some(90.)).unwrap());
+   let heads:Vec<_>=m.triangles().iter().enumerate().filter(|(i,_)|m.material_surface(*i).is_some_and(|s|s.night_emission==NightEmission::VehicleHeadlight)).collect();
+   let tails:Vec<_>=m.triangles().iter().enumerate().filter(|(i,_)|m.material_surface(*i).is_some_and(|s|s.night_emission==NightEmission::VehicleTaillight)).collect();
+   assert!(heads.len()>=4&&tails.len()>=4);
+   assert!(heads.iter().all(|(_,t)|t.vertices.iter().all(|v|v[0]>0.)));
+   assert!(tails.iter().all(|(_,t)|t.vertices.iter().all(|v|v[0]<0.)));
+   if z<20{assert_eq!(m.triangles().len(),28);}
+  }}
  }
  #[test]fn source_vehicle_heading_aligns_long_axis(){
   let opts=AssetPlacement{asset:Asset::Sedan,placement:Placement::Points,min_zoom:15,detail_zoom:18,..Default::default()};

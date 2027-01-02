@@ -17,10 +17,10 @@ export function ScenePresetsPanel({camera,defaults,context,onApply}:{camera:Obli
  const items=catalog?primaryScenePresets(catalog).filter(p=>p.mode==='both'||p.mode===(context.live?'live':'png')):[];
  const selected=items.find(p=>{const target=presetCamera(p,defaults,context);return target&&matches(camera,target,context.live)});
  const caption=t(missing?'Недоступно':catalog?'Съёмка':'Загрузка примеров…');
- return <select className="photo-profile-select" aria-label={t('Профиль съёмки')} title={t('Синтетическая съёмка · параметры камеры. Стиль и данные текущего проекта не меняются.')} value={selected?.id??''} disabled={!catalog||missing}
+ return <><select className="photo-profile-select" aria-label={t('Профиль съёмки')} title={t('Синтетическая съёмка · параметры камеры. Стиль и данные текущего проекта не меняются.')} value={selected?.id??''} disabled={!catalog||missing}
   onChange={e=>{const p=items.find(p=>p.id===e.target.value);if(!p)return;const next=presetCamera(p,defaults,context);if(next)onApply(next)}}>
   <option value="" disabled>{caption}</option>{items.map(p=><option key={p.id} value={p.id} disabled={!presetUsable(p,context)}>{language==='ru'?p.title_ru:p.title}</option>)}
- </select>;
+ </select><select className="photo-profile-select" aria-label={t('Сезон материалов')} title={t('Меняет сезон поверхности независимо от погоды и камеры.')} value={camera.season??'summer'} onChange={e=>onApply({...camera,season:e.target.value as ObliqueCamera['season']})}>{([['spring','Весна'],['summer','Лето'],['autumn','Осень'],['winter','Зима']] as const).map(([v,n])=><option key={v} value={v}>{t(n)}</option>)}</select></>;
 }
 /** Explicit opt-in to a different project, never a camera preset side effect. */
 export function PhotoStyleRecommendation({currentProject,onChooseProject}:{currentProject?:string;onChooseProject?:(id:string)=>void}){

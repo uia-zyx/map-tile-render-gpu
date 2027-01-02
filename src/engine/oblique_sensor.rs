@@ -1,11 +1,11 @@
 //! Synthetic optical sensor response to rendered scene radiance, not imagery.
 use super::oblique_raster::{Error,TileRect,metres_per_pixel};
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-pub struct Sensor { pub mode:u8,pub gsd_cm:u16,pub blur:u8,pub haze:u8,pub noise:u8,pub noise_kind:u8,pub motion:u8,pub motion_angle:u16,pub reference_lat_e6:i32,pub context_margin:u8,pub contrast:u16,pub exposure:i16,pub saturation:u16 }
-impl Default for Sensor{fn default()->Self{Self{mode:0,gsd_cm:100,blur:2,haze:8,noise:3,noise_kind:1,motion:0,motion_angle:0,reference_lat_e6:0,context_margin:0,contrast:100,exposure:0,saturation:100}}}
+pub struct Sensor { pub mode:u8,pub gsd_cm:u16,pub blur:u8,pub haze:u8,pub noise:u8,pub noise_kind:u8,pub motion:u8,pub motion_angle:u16,pub reference_lat_e6:i32,pub context_margin:u8,pub contrast:u16,pub exposure:i16,pub saturation:u16,pub gamma:u16,pub shadows:i16,pub highlights:i16 }
+impl Default for Sensor{fn default()->Self{Self{mode:0,gsd_cm:100,blur:2,haze:8,noise:3,noise_kind:1,motion:0,motion_angle:0,reference_lat_e6:0,context_margin:0,contrast:100,exposure:0,saturation:100,gamma:100,shadows:0,highlights:0}}}
 impl Sensor{
- pub fn validate(self)->Result<Self,Error>{if self.mode>4||!(10..=1000).contains(&self.gsd_cm)||self.blur>8||self.haze>60||self.noise>20||self.noise_kind>3||self.motion>8||self.motion_angle>=360||self.reference_lat_e6.abs_diff(0)>85_051_129||self.context_margin>10||self.contrast>200||self.exposure.abs_diff(0)>100||self.saturation>200{return Err(Error("sensor requires mode 0..4, GSD 10..1000 cm, blur 0..8 px, haze 0..60%, noise 0..20, motion 0..8 px and motion angle 0..359, reference latitude within Mercator, contrast/saturation 0..200 and exposure -100..100"))}Ok(self)}
- pub fn bytes(self)->[u8;21]{let [a,b]=self.gsd_cm.to_le_bytes();let [c,d]=self.motion_angle.to_le_bytes();let [e,f,g,h]=self.reference_lat_e6.to_le_bytes();let [i,j]=self.contrast.to_le_bytes();let [k,l]=self.exposure.to_le_bytes();let [m,n]=self.saturation.to_le_bytes();[self.mode,a,b,self.blur,self.haze,self.noise,self.noise_kind,self.motion,c,d,e,f,g,h,self.context_margin,i,j,k,l,m,n]}
+ pub fn validate(self)->Result<Self,Error>{if self.mode>4||!(10..=1000).contains(&self.gsd_cm)||self.blur>8||self.haze>60||self.noise>20||self.noise_kind>3||self.motion>8||self.motion_angle>=360||self.reference_lat_e6.abs_diff(0)>85_051_129||self.context_margin>10||self.contrast>200||self.exposure.abs_diff(0)>100||self.saturation>200||!(50..=200).contains(&self.gamma)||self.shadows.abs_diff(0)>100||self.highlights.abs_diff(0)>100{return Err(Error("sensor requires mode 0..4, GSD 10..1000 cm, blur 0..8 px, haze 0..60%, noise 0..20, motion 0..8 px and motion angle 0..359, reference latitude within Mercator, contrast/saturation 0..200 exposure/shadows/highlights -100..100, gamma 50..200"))}Ok(self)}
+ pub fn bytes(self)->[u8;27]{let [a,b]=self.gsd_cm.to_le_bytes();let [c,d]=self.motion_angle.to_le_bytes();let [e,f,g,h]=self.reference_lat_e6.to_le_bytes();let [i,j]=self.contrast.to_le_bytes();let [k,l]=self.exposure.to_le_bytes();let [m,n]=self.saturation.to_le_bytes();let [o,p]=self.gamma.to_le_bytes();let [q,r]=self.shadows.to_le_bytes();let [s,t]=self.highlights.to_le_bytes();[self.mode,a,b,self.blur,self.haze,self.noise,self.noise_kind,self.motion,c,d,e,f,g,h,self.context_margin,i,j,k,l,m,n,o,p,q,r,s,t]}
  fn ground_mpp(self,z:u8)->f64{metres_per_pixel(z)*(self.reference_lat_e6 as f64/1e6).to_radians().cos()}
  fn requested_step(self,z:u8)->f64{(self.gsd_cm as f64/100./self.ground_mpp(z)).max(if self.mode==3{4.}else{1.})}
  fn margin(self)->usize{self.blur as usize+self.motion as usize+1+self.context_margin as usize}
@@ -35,9 +35,41 @@ fn random(x:i64,y:i64,z:u8,c:u8)->f32{
  let mut h=(x as u64).wrapping_mul(0x9E3779B185EBCA87)^(y as u64).wrapping_mul(0xC2B2AE3D27D4EB4F)^(z as u64)<<48^(c as u64)<<32;
  h=(h^(h>>30)).wrapping_mul(0xBF58476D1CE4E5B9);h=(h^(h>>27)).wrapping_mul(0x94D049BB133111EB);((h^(h>>31))>>40) as f32/16777215.
 }
+fn luminance(rgb:[f32;3])->f32{0.2126*rgb[0]+0.7152*rgb[1]+0.0722*rgb[2]}
+/// Tone adjustment in linear RGB. Neutral controls are bitwise identity;
+/// contrast changes luminance around 18% middle gray instead of independently
+/// clipping channels. Preserve hue/chroma ratios, compressing chroma only if
+/// necessary to keep the target luminance inside the RGB gamut.
+struct ToneAdjust {s:Sensor,exposure:f32,contrast:f32,saturation:f32,gamma_inverse:f32,shadows:f32,highlights:f32,curve:bool}
+impl ToneAdjust{
+ fn new(s:Sensor)->Self{Self{s,exposure:2f32.powf(s.exposure as f32/100.),contrast:s.contrast as f32/100.,saturation:s.saturation as f32/100.,gamma_inverse:100./s.gamma as f32,shadows:s.shadows as f32/100.,highlights:s.highlights as f32/100.,curve:s.contrast!=100||s.gamma!=100||s.shadows!=0||s.highlights!=0}}
+ fn apply(&self,mut rgb:[f32;3],mono:bool)->[f32;3]{
+ let s=self.s;
+ if !mono&&s.saturation!=100{let lum=luminance(rgb);rgb=rgb.map(|v|lum+(v-lum)*self.saturation);}
+ if s.exposure!=0{rgb=rgb.map(|v|v*self.exposure);}
+ if !self.curve{return if s.exposure!=0{rgb.map(|v|v.clamp(0.,1.))}else{rgb};}
+ let lum=luminance(rgb).max(0.);
+ let mut target=((lum-0.18)*self.contrast+0.18).clamp(0.,1.);
+ if s.gamma!=100{target=target.powf(self.gamma_inverse);}
+ // Bounded monotone shadow/highlight curves with unchanged black/white
+ // endpoints; positive settings lift their respective tonal ranges.
+ if s.shadows!=0{target+=self.shadows*target*(1.-target)*(1.-target);}
+ if s.highlights!=0{target+=self.highlights*target*target*(1.-target);}
+ target=target.clamp(0.,1.);
+ if mono||lum<=1e-8{return [target;3]}
+ let adjusted=rgb.map(|v|v*target/lum);
+ let mut chroma=1f32;
+ for v in adjusted{let d=v-target;if v>1.{chroma=chroma.min((1.-target)/d);}else if v<0.{chroma=chroma.min(-target/d);}}
+ adjusted.map(|v|(target+(v-target)*chroma).clamp(0.,1.))
+}
+}
+#[cfg(test)]fn adjust_tone(rgb:[f32;3],mono:bool,s:Sensor)->[f32;3]{ToneAdjust::new(s).apply(rgb,mono)}
 /// Applies full Gaussian PSF on real scene overscan, then globally aligned
 /// square sensor footprints, haze and stable detector noise. Returns core.
-pub fn apply(source:&[u8],rect:TileRect,sensor:Sensor)->Result<Vec<u8>,Error>{
+pub fn apply(source:&[u8],rect:TileRect,sensor:Sensor)->Result<Vec<u8>,Error>{apply_with_night(source,rect,sensor,false)}
+/// Night haze attenuates observed lights without adding a daylight-colored veil.
+/// The daytime path remains exactly the same for existing callers.
+pub fn apply_with_night(source:&[u8],rect:TileRect,sensor:Sensor,night:bool)->Result<Vec<u8>,Error>{
  let s=sensor.validate()?;let n=rect.size();let core=256*rect.span as usize;let halo=rect.halo as usize;
  if s.mode==0{return Ok(source.to_vec())}
  if halo<32||source.len()!=n*n*4{return Err(Error("sensor requires scene overscan"))}
@@ -47,15 +79,8 @@ pub fn apply(source:&[u8],rect:TileRect,sensor:Sensor)->Result<Vec<u8>,Error>{
  let sum=weights[0]+2.*weights.iter().skip(1).sum::<f32>();for w in &mut weights{*w/=sum}
  let decode:[f32;256]=std::array::from_fn(|i|{let v=i as f32/255.;if v<=0.04045{v/12.92}else{((v+0.055)/1.055).powf(2.4)}});
  let encode:[f32;4097]=std::array::from_fn(|i|{let v=i as f32/4096.;if v<=0.0031308{12.92*v}else{1.055*v.powf(1./2.4)-0.055}});
- let exposure=2f32.powf(s.exposure as f32/100.);
- let contrast=s.contrast as f32/100.;let saturation=s.saturation as f32/100.;
- let tone=|mut rgb:[f32;3],mono:bool|->[f32;3]{
-    if !mono&&s.saturation!=100{let lum=0.2126*rgb[0]+0.7152*rgb[1]+0.0722*rgb[2];rgb=rgb.map(|v|lum+(v-lum)*saturation);}
-    // Linear display exposure and contrast around middle gray; not HDR
-    // radiance capture. Defaults are the exact identity.
-    if s.exposure!=0||s.contrast!=100{rgb=rgb.map(|v|((v*exposure-0.18)*contrast+0.18).clamp(0.,1.));}
-    rgb
- };
+ let adjust=ToneAdjust::new(s);
+ let tone=|rgb:[f32;3],mono:bool|adjust.apply(rgb,mono);
  // Mode 4 is clean luminance conversion, independent of optics and GSD.
  if s.mode==4{let mut result=vec![0;core*core*4];for y in 0..core{for x in 0..core{let i=((y+halo)*n+x+halo)*4;let c=&source[i..i+4];let lum=0.2126*decode[c[0] as usize]+0.7152*decode[c[1] as usize]+0.0722*decode[c[2] as usize];let lum=tone([lum;3],true)[0];let v=(encode[(lum*4096.).round().clamp(0.,4096.) as usize]*255.).round() as u8;let j=(y*core+x)*4;let v=if c[3]>0{v}else{0};result[j..j+4].copy_from_slice(&[v,v,v,c[3]]);}}return Ok(result)}
  let mut linear=vec![[0f32;4];n*n];for(i,p)in source.chunks_exact(4).enumerate(){
@@ -114,6 +139,10 @@ pub fn apply(source:&[u8],rect:TileRect,sensor:Sensor)->Result<Vec<u8>,Error>{
  let cols=(xaxis[core-1].0-kx+if s.mode==3{1}else{2}) as usize;
  let rows=(yaxis[core-1].0-ky+if s.mode==3{1}else{2}) as usize;
  let mut detector=vec![[0f32;4];cols*rows];let haze=s.haze as f32/100.;
+ // In the absence of daylight, atmospheric scattering cannot create a bright
+ // blue-gray veil over unlit terrain. Local lamp illumination is already
+ // integrated by the scene render; this post-process only attenuates it.
+ let haze_color=if night{[0.00035,0.0005,0.0008]}else{[0.68,0.73,0.80]};
  // Exact area overlap of source pixel squares with fractional detector cells.
  // Every detector is processed in ascending global y/x order independent of
  // the request tile; no summed-area floating cancellation from different origins.
@@ -132,7 +161,7 @@ pub fn apply(source:&[u8],rect:TileRect,sensor:Sensor)->Result<Vec<u8>,Error>{
   let area=sampling.step_px*sampling.step_px;
   let alpha=(mean[3]/area).clamp(0.,1.) as f32;
   let mut cell=[0f32;4];cell[3]=alpha;
-  let rgb=tone(std::array::from_fn(|c|{let v=if mean[3]>1e-8{(mean[c]/mean[3]) as f32}else{0.};v*(1.-haze)+[0.68,0.73,0.80][if s.mode==2{1}else{c}]*haze}),s.mode==2);
+  let rgb=tone(std::array::from_fn(|c|{let v=if mean[3]>1e-8{(mean[c]/mean[3]) as f32}else{0.};v*(1.-haze)+haze_color[if s.mode==2{1}else{c}]*haze}),s.mode==2);
   for c in 0..3{
     let encoded=encode[(rgb[c].clamp(0.,1.)*4096.).round() as usize];
     let channel=if s.mode==2{0}else{c as u8};let rand=random(dx,dy,rect.z,channel);
@@ -225,6 +254,61 @@ pub fn apply(source:&[u8],rect:TileRect,sensor:Sensor)->Result<Vec<u8>,Error>{
   let bright=apply(&src,rect,Sensor{exposure:100,contrast:130,saturation:0,..s}).unwrap();
   assert_ne!(base,bright);assert!(bright.chunks_exact(4).all(|p|p[0]==p[1]&&p[1]==p[2]&&p[3]==127));
   assert!(Sensor{contrast:201,..s}.validate().is_err());assert!(Sensor{exposure:-101,..s}.validate().is_err());
+ }
+
+ #[test]fn night_haze_does_not_restore_daylight_or_erase_alpha(){
+  let rect=TileRect::new(18,1,1,1).unwrap().with_halo(32).unwrap();
+  let src=[0,0,0,255].repeat(rect.size()*rect.size());
+  for mode in [1,2]{
+   let s=Sensor{mode,gsd_cm:10,haze:60,blur:0,noise:0,..Default::default()};
+   let day=apply(&src,rect,s).unwrap();
+   let night=apply_with_night(&src,rect,s,true).unwrap();
+   assert_eq!(day,apply_with_night(&src,rect,s,false).unwrap());
+   assert!(day.chunks_exact(4).all(|p|p[0]>100 && p[3]==255));
+   assert!(night.chunks_exact(4).all(|p|p[..3].iter().all(|v|*v<=3) && p[3]==255));
+   let white=[255,255,255,255].repeat(rect.size()*rect.size());
+   let attenuated=apply_with_night(&white,rect,s,true).unwrap();
+   assert!(attenuated.chunks_exact(4).all(|p|p[0]>100 && p[0]<230 && p[3]==255));
+  }
+ }
+
+ #[test]fn contrast_luminance_pivot_and_distinct_tonal_curves(){
+  let base=Sensor::default();
+  let c=Sensor{contrast:150,..base};
+  assert_eq!(adjust_tone([0.05;3],true,base),[0.05;3]);
+  assert!((adjust_tone([0.18;3],true,c)[0]-0.18).abs()<1e-6);
+  assert!(adjust_tone([0.08;3],true,c)[0]<0.08);
+  assert!(adjust_tone([0.4;3],true,c)[0]>0.4);
+  let color=[0.35,0.2,0.1];let adjusted=adjust_tone(color,false,c);
+  assert!((adjusted[0]/adjusted[1]-color[0]/color[1]).abs()<1e-5);
+  assert!(adjust_tone([0.25;3],true,Sensor{gamma:150,..base})[0]>0.25);
+  assert!(adjust_tone([0.25;3],true,Sensor{gamma:50,..base})[0]<0.25);
+  let shadow_delta=|v:f32|adjust_tone([v;3],true,Sensor{shadows:100,..base})[0]-v;
+  let highlight_delta=|v:f32|adjust_tone([v;3],true,Sensor{highlights:100,..base})[0]-v;
+  assert!(shadow_delta(0.25)>highlight_delta(0.25));assert!(highlight_delta(0.75)>shadow_delta(0.75));
+  for gamma in [50,100,200]{for shadows in [-100,0,100]{for highlights in [-100,0,100]{
+   let s=Sensor{gamma,shadows,highlights,..base};let mut prev=-1.;
+   for i in 0..=1000{let y=adjust_tone([i as f32/1000.;3],true,s)[0];assert!(y+1e-6>=prev&&(0.0..=1.0).contains(&y));prev=y;}
+  }}}
+  assert!(Sensor{gamma:49,..base}.validate().is_err());assert!(Sensor{highlights:101,..base}.validate().is_err());assert!(Sensor{shadows:-101,..base}.validate().is_err());
+  assert_ne!(base.bytes(),Sensor{gamma:110,..base}.bytes());
+ }
+
+ #[test]fn tonal_controls_change_actual_sensor_pixels_without_touching_alpha_or_mono(){
+  let rect=TileRect::new(18,1,1,1).unwrap().with_halo(32).unwrap();
+  let n=rect.size();let src:Vec<u8>=(0..n*n).flat_map(|i|{let v=if i%n<n/2{70}else{190};[v,v,v,127]}).collect();
+  for mode in [1,2,4]{
+   let s=Sensor{mode,gsd_cm:10,haze:0,noise:0,blur:0,..Default::default()};
+   let base=apply(&src,rect,s).unwrap();
+   let contrast=apply(&src,rect,Sensor{contrast:150,..s}).unwrap();
+   let gamma=apply(&src,rect,Sensor{gamma:150,..s}).unwrap();
+   let shadow=apply(&src,rect,Sensor{shadows:100,..s}).unwrap();
+   let highlight=apply(&src,rect,Sensor{highlights:100,..s}).unwrap();
+   let x=32*4;let y=224*4;
+   assert!(contrast[x]<base[x]&&contrast[y]>base[y]);assert!(gamma[x]>base[x]&&gamma[y]>base[y]);
+   assert!(shadow[x]>base[x]&&highlight[y]>base[y]);assert_ne!(shadow,highlight);
+   for im in [contrast,gamma,shadow,highlight]{assert!(im.chunks_exact(4).all(|p|p[3]==127&&p[0]==p[1]&&p[1]==p[2]));}
+  }
  }
 
 }

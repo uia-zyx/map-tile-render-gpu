@@ -187,7 +187,218 @@ def link_old_or_value(links, old, destination, default):
         destination.default_value=default
 
 
-def enhances(material, center, span, size, tilt, azimuth, shore):
+# Real dielectric Fresnel with a procedural multi-direction wave spectrum.
+# Wave heights below exist only in the shader. Never displace the imported
+# hydrography/DEM triangles or change the mapped shoreline.
+WAVE_BANDS = (
+    # ground wavelength m, illustrative height amplitude m, crest aspect,
+    # heading radians, approximate RMS slope for unresolved microfacets
+    (24.0, 0.40, 3.8, 0.31, 0.050),
+    (7.5, 0.20, 2.5, -0.84, 0.070),
+    (2.1, 0.07, 3.2, 1.18, 0.085),
+    (0.55, 0.018, 2.0, -0.19, 0.080),
+)
+
+
+def wave_visibility(footprint, period):
+    # A short wave narrower than 2 pixels contributes microfacet roughness,
+    # not a false point-sampled stripe. Fade continuously over the transition.
+    t=max(0.,min(1.,(footprint/period-0.18)/0.28))
+    return 1.-t*t*(3.-2.*t)
+
+
+def wave_hash(ix,iy,seed):
+    # Stable world coordinates. Hash64 uses deliberate wrapping arithmetic.
+    # Unlike shader absolute float32 positions, sub-metre cells remain exact
+    # at global EPSG:3857 offsets in the NumPy float64 coordinate generator.
+    with np.errstate(over="ignore"):
+        h=ix.astype(np.uint64)*np.uint64(0x9E3779B97F4A7C15)
+        h^=iy.astype(np.uint64)*np.uint64(0xD6E8FEB86659FD93)
+        h^=np.uint64(seed)
+        h^=h>>np.uint64(30)
+        h*=np.uint64(0xBF58476D1CE4E5B9)
+        h^=h>>np.uint64(27)
+        h*=np.uint64(0x94D049BB133111EB)
+        h^=h>>np.uint64(31)
+    return (h>>np.uint64(11)).astype(np.float64)/(1<<53)-.5
+
+
+def smooth_value_noise(u,v,seed):
+    ix,iy=np.floor(u).astype(np.int64),np.floor(v).astype(np.int64)
+    fx,fy=u-ix,v-iy
+    # Quintic interpolation yields continuous slope at the lattice edge.
+    wx=fx*fx*fx*(fx*(fx*6.-15.)+10.)
+    wy=fy*fy*fy*(fy*(fy*6.-15.)+10.)
+    a=wave_hash(ix,iy,seed)*(1.-wx)+wave_hash(ix+1,iy,seed)*wx
+    b=wave_hash(ix,iy+1,seed)*(1.-wx)+wave_hash(ix+1,iy+1,seed)*wx
+    return a*(1.-wy)+b*wy
+
+
+def directional_wave(x,y,period,aspect,angle,seed):
+    """World-anchored smooth curved crests without periodic bands."""
+    c,s=math.cos(angle),math.sin(angle)
+    u=(x*c+y*s)/period
+    v=(-x*s+y*c)/(period*aspect)
+    # Independent low-frequency domain warps bend and break wave crests;
+    # all coordinates stay in float64. No repeated sinusoidal stripe field.
+    du=smooth_value_noise(u*.26,v*.33,seed+0x5143)*1.6
+    dv=smooth_value_noise(u*.29,v*.22,seed+0x793d)*.8
+    return smooth_value_noise(u+du,v+dv,seed)
+
+
+def water_max_abs_elevation(meshes,tilt,azimuth):
+    # Water height is inherited from the source mesh. Expand the image
+    # domain only as needed for the visible affine camera projection; no
+    # bathymetry or displacement is invented.
+    if not tilt:
+        return 0.
+    t,az=math.radians(tilt),math.radians(azimuth)
+    e,n=math.sin(az),math.cos(az)
+    inverse=np.asarray(Matrix(((1,0,-e*math.tan(t)),(0,1,-n*math.tan(t)),(e*math.sin(t),n*math.sin(t),math.cos(t)))).inverted(),dtype=np.float64)
+    maximum=0.
+    for obj in meshes:
+        mesh=obj.data
+        slots={i for i,mat in enumerate(mesh.materials) if is_water(mat)}
+        if not slots:
+            continue
+        mesh.calc_loop_triangles()
+        faces=mesh.loop_triangles
+        ids=np.empty(len(faces),np.int32)
+        faces.foreach_get("material_index",ids)
+        keep=np.isin(ids,list(slots))
+        if not keep.any():
+            continue
+        indices=np.empty(len(faces)*3,np.int32)
+        faces.foreach_get("vertices",indices)
+        indices=np.unique(indices.reshape(-1,3)[keep])
+        coords=np.empty(len(mesh.vertices)*3,np.float32)
+        mesh.vertices.foreach_get("co",coords)
+        m=np.asarray(obj.matrix_world,dtype=np.float64)
+        points=coords.reshape(-1,3)[indices].astype(np.float64)@m[:3,:3].T+m[:3,3]
+        z=points@inverse[2]
+        if len(z):
+            maximum=max(maximum,float(np.max(np.abs(z))))
+    return maximum
+
+
+def wave_image(center,span,size,tilt,max_elevation=0.,enabled=True):
+    """One bounded shared procedural map; FP64 positions/no shader stack blowup.
+
+    The output remains source geometry + shader normals only. At coarse
+    footprints unresolved waves are integrated into microfacet roughness, not
+    point-sampled stripes. Cubic height sampling needs only a modest 1.18×
+    oversample; preserve physical detail by integrating unresolved slopes.
+    """
+    footprint=span/size
+    mercator_scale=math.cosh(center[1]/6378137.)
+    # Conservative linear memory admission: image pixels plus Blender upload
+    # and bounded 64-row synthesis scratch. On Docker use cgroup remaining.
+    available=[]
+    try:
+        for line in Path("/proc/meminfo").read_text().splitlines():
+            if line.startswith("MemAvailable:"):
+                available.append(int(line.split()[1])*1024)
+    except OSError:
+        pass
+    for limit,used in (("/sys/fs/cgroup/memory.max","/sys/fs/cgroup/memory.current"),
+                       ("/sys/fs/cgroup/memory/memory.limit_in_bytes","/sys/fs/cgroup/memory/memory.usage_in_bytes")):
+        try:
+            v=Path(limit).read_text().strip()
+            if v!="max":
+                available.append(max(0,int(v)-int(Path(used).read_text())))
+        except (OSError,ValueError):
+            pass
+    capacity=min(available,default=2*1024**3)
+    # Texture is optional only as a resolved-wave carrier; any band below
+    # resulting sampling resolution remains present as unresolved roughness.
+    limit=min(2048,max(64,int(math.sqrt(capacity*.08/32))))
+    margin=2*footprint+max_elevation*math.tan(math.radians(tilt))
+    extent=span+2*margin
+    n=min(limit,max(16,int(math.ceil(extent/(footprint*.85)))))
+    px=extent/n
+    # Cubic interpolation maintains smooth first derivatives; account for
+    # a conservative 1.5 carrier-texel footprint rather than overallocating
+    # a 2x image. Any newly unresolved band still enters the GGX variance.
+    effective=max(footprint,1.5*px)
+    bands=[]
+    for ground_period,height,aspect,angle,slope in WAVE_BANDS:
+        weight=wave_visibility(effective,ground_period*mercator_scale) if enabled else 0.
+        bands.append((ground_period,height,aspect,angle,slope,weight))
+    envelope=sum(height*weight for _,height,_,_,_,weight in bands)
+    origin=-extent/2
+    image=None
+    if envelope>1e-8:
+        # Fixed projected origin and pixel centres, nonperiodic noise; shifting
+        # camera changes sampling, not the underlying water field. Work in
+        # bounded row batches, never allocate full float64 coordinate grids.
+        coords=origin+(np.arange(n,dtype=np.float64)+.5)*px
+        x=coords[None,:]+center[0]
+        pix=np.ones((n,n,4),np.float32)
+        for begin in range(0,n,64):
+            end=min(n,begin+64)
+            y=coords[begin:end,None]+center[1]
+            # Deterministic global local-ground approximation: meridional
+            # arc and latitude-adjusted easting. Unlike a per-tile scale or
+            # latitude belt this keeps the phase continuous across every
+            # viewport/latitude boundary. Locally it approximates metre scale,
+            # with smooth map-projection shear, not a measured wave spectrum.
+            latitude=np.arctan(np.sinh(y/6378137.))
+            gx=x*np.cos(latitude)
+            gy=6378137.*latitude
+            h=np.zeros((end-begin,n),np.float64)
+            for i,(period,height,aspect,angle,_,weight) in enumerate(bands):
+                if weight>1e-5:
+                    h+=directional_wave(gx,gy,period,aspect,angle,81+i*37)*height*weight
+            # Range [0,1] is conservative; the bump's Distance restores the
+            # actual illustrative ground-metre wave amplitudes.
+            pix[begin:end,:,:3]=(0.5+h/(2*envelope))[:,:,None]
+        image=bpy.data.images.new("World-anchored gravity-wave height (illustrative)",width=n,height=n,alpha=False,float_buffer=True)
+        image.colorspace_settings.name="Non-Color"
+        image.pixels.foreach_set(pix.ravel())
+        image.update()
+    return (image,origin,extent,envelope,mercator_scale,bands,effective,n)
+
+
+def apply_water_waves(material,bsdf,local,field):
+    nodes,links=material.node_tree.nodes,material.node_tree.links
+    strength=max(0.,min(4.,float(material.get("rustmapPbrNormalStrength",0.))))
+    # .32 is a moderate illustrative preset. This is not a measured sea state.
+    sea_state=math.sqrt(strength/.32) if strength>0. else 0.
+    image,origin,extent,envelope,mercator_scale,bands,effective,n=field
+    unresolved=sum((sea_state*slope)**2*(1.-weight*weight) for _,_,_,_,slope,weight in bands)
+    if image is not None and sea_state>0.:
+        tex=nodes.new("ShaderNodeTexImage");tex.image=image;tex.interpolation="Cubic";tex.extension="EXTEND"
+        tex.label="Nonperiodic multidirectional gravity-wave optical heights"
+        coord=vec_math(nodes,links,"ADD",local,(-origin,-origin,0.))
+        links.new(vec_math(nodes,links,"SCALE",coord,1./extent),tex.inputs["Vector"])
+        bump=nodes.new("ShaderNodeBump");bump.label="World-anchored gravity-wave optical normals"
+        bump.inputs["Strength"].default_value=1.
+        bump.inputs["Distance"].default_value=2*envelope*mercator_scale*sea_state
+        links.new(tex.outputs["Color"],bump.inputs["Height"])
+        existing=bsdf.inputs["Normal"]
+        if existing.is_linked:
+            links.new(existing.links[0].from_socket,bump.inputs["Normal"])
+        links.new(bump.outputs["Normal"],existing)
+    rough=bsdf.inputs["Roughness"]
+    authored_rough=max(0.,min(1.,float(rough.default_value)))
+    # GGX alpha=r^2. Add unresolved slope variance to alpha^2, so the
+    # effective roughness remains authored for a calm flat sea.
+    effective_rough=min(1.,(authored_rough**4+unresolved)**.25)
+    if unresolved>1e-12:
+        if rough.is_linked:
+            original=rough.links[0].from_socket
+            v=shader_math(nodes,links,"ADD",shader_math(nodes,links,"POWER",original,4.),unresolved)
+            r=shader_math(nodes,links,"MINIMUM",shader_math(nodes,links,"POWER",v,.25),1.)
+            links.new(r,rough)
+        else:
+            rough.default_value=effective_rough
+    material["rustmapWaterEffectiveRoughness"]=effective_rough
+    material["rustmapWaterVisibleWaveBands"]=sum(w>1e-4 for _,_,_,_,_,w in bands) if sea_state>0. else 0
+    return {"authored_roughness":authored_rough,"effective_roughness":effective_rough,
+            "visible_wave_bands":material["rustmapWaterVisibleWaveBands"],"normal_strength":strength}
+
+
+def enhances(material, center, span, size, tilt, azimuth, shore, wave_field=None):
     tree=material.node_tree
     if tree is None:
         return False
@@ -195,7 +406,6 @@ def enhances(material, center, span, size, tilt, azimuth, shore):
     bsdf=next((node for node in nodes if node.type=="BSDF_PRINCIPLED"),None)
     if bsdf is None:
         return False
-    normal_strength=max(0.,min(4.,float(material.get("rustmapPbrNormalStrength",0.0))))
     geo=nodes.new("ShaderNodeNewGeometry")
     local=geo.outputs["Position"]
     # Undo the fixed affine camera deformation in shader coordinates so
@@ -230,7 +440,6 @@ def enhances(material, center, span, size, tilt, azimuth, shore):
     # Detail waves affect normals, never create bright/dark stripes in colour.
     broad=shader_math(nodes,links,"ADD",centered_weight(1150.,.07,2.1,13.),centered_weight(330.,.035,1.5,47.))
     factor=shader_math(nodes,links,"ADD",broad,0.79)
-    ripple=shader_math(nodes,links,"ADD",centered_weight(17.,.75,2.,23.),centered_weight(46.,.25,2.,81.))
     base=bsdf.inputs["Base Color"];old=base.links[0].from_socket if base.is_linked else None
     multiply=nodes.new("ShaderNodeMixRGB");multiply.blend_type="MULTIPLY";multiply.label="Synthetic offshore optical variation"
     multiply.inputs[0].default_value=1.
@@ -264,19 +473,15 @@ def enhances(material, center, span, size, tilt, azimuth, shore):
         links.new(blend.outputs[0],shoal.inputs[1]);shoal.inputs[2].default_value=(0.18,0.28,0.18,1.)
         color=shoal.outputs[0]
     links.new(color,base)
-    if normal_strength>0.:
-        bump=nodes.new("ShaderNodeBump");bump.label="Footprint-filtered synthetic water ripples"
-        bump.inputs["Strength"].default_value=min(1.,normal_strength)*0.45
-        bump.inputs["Distance"].default_value=0.055*max(1.,normal_strength)
-        links.new(ripple,bump.inputs["Height"])
-        existing=bsdf.inputs["Normal"]
-        if existing.is_linked:
-            links.new(existing.links[0].from_socket,bump.inputs["Normal"])
-        links.new(bump.outputs["Normal"],existing)
-    # Preserve authored roughness, metallic and emission; opaque optical
-    # surface is intentional, without measurement of bottom or water depth.
+    # Explicit physical dielectric Fresnel (water IOR ~1.333 gives about
+    # 2% normal-incidence reflection). Direct Sun and actual sky shader, not
+    # painted glints or emission. Preserve intentional authored metallic and
+    # emission; the normal-strength control is separate from bed elevation.
     if "IOR" in bsdf.inputs:
         bsdf.inputs["IOR"].default_value=1.333
+    if "Specular IOR Level" in bsdf.inputs and not bsdf.inputs["Specular IOR Level"].is_linked:
+        bsdf.inputs["Specular IOR Level"].default_value=.5
+    apply_water_waves(material,bsdf,local,wave_field if wave_field is not None else wave_image(center,span,size,tilt,enabled=float(material.get("rustmapPbrNormalStrength",0.))>0.))
     material["rustmapWaterDepth"]="not_measured; shoreline-distance optical shelf, opaque surface"
     return True
 
@@ -289,7 +494,7 @@ def enhance_projected_water(source_path, xyz_span, image_size, xyz_tilt=0, xyz_a
         return {"water_materials":0,"shore_mode":"missing_projected_metadata"}
     bounds,source_bounds,has_imagery=meta
     if has_imagery:
-        return {"water_materials":0,"shore_mode":"georeferenced_imagery_preserved","measured_bathymetry":False,"optical_shelf_width_ground_m":SHELF_GROUND_METRES,"surface_spectrum":"aperiodic_micro_normals"}
+        return {"water_materials":0,"shore_mode":"georeferenced_imagery_preserved","measured_bathymetry":False,"optical_shelf_width_ground_m":SHELF_GROUND_METRES,"surface_spectrum":"world_anchored_aperiodic_directional_micro_normals"}
     pool=[mat for mat in bpy.data.materials if is_water(mat)]
     if not pool:
         return {"water_materials":0,"shore_mode":"no_explicit_water"}
@@ -299,5 +504,13 @@ def enhance_projected_water(source_path, xyz_span, image_size, xyz_tilt=0, xyz_a
                  shore_mask([obj for obj in bpy.context.scene.objects if obj.type=="MESH"],bounds,source_bounds,xyz_span,image_size,shelf_width)))
     # Call after any camera affine transform; mask is only built for nadir.
     center=((bounds[0]+bounds[2])/2,(bounds[1]+bounds[3])/2)
-    enhanced=sum(enhances(mat,center,xyz_span,image_size,xyz_tilt,xyz_azimuth,shore) for mat in pool)
-    return {"water_materials":enhanced,"shore_mode":mode,"measured_bathymetry":False,"optical_shelf_width_ground_m":shelf_width,"surface_spectrum":"aperiodic_micro_normals"}
+    wave_field=wave_image(center,xyz_span,image_size,xyz_tilt,water_max_abs_elevation(
+        [obj for obj in bpy.context.scene.objects if obj.type=="MESH"],xyz_tilt,xyz_azimuth),enabled=any(float(mat.get("rustmapPbrNormalStrength",0.))>0. for mat in pool))
+    enhanced=sum(enhances(mat,center,xyz_span,image_size,xyz_tilt,xyz_azimuth,shore,wave_field) for mat in pool)
+    return {"water_materials":enhanced,"shore_mode":mode,"measured_bathymetry":False,"optical_shelf_width_ground_m":shelf_width,
+            "surface_spectrum":"world_anchored_aperiodic_directional_micro_normals","reflection":"dielectric_fresnel_ior_1.333_actual_lighting",
+            "wave_geometry":"optical_normals_no_source_elevation_displacement",
+            "wave_bands_ground_m":[band[0] for band in WAVE_BANDS],
+            "wave_texture_size":wave_field[-1] if wave_field[0] is not None else 0,"wave_effective_footprint_projected_m":wave_field[-2],
+            "visible_wave_bands_max":max((int(m.get("rustmapWaterVisibleWaveBands",0)) for m in pool),default=0),
+            "effective_roughness_minmax":[min(float(m.get("rustmapWaterEffectiveRoughness",0.)) for m in pool),max(float(m.get("rustmapWaterEffectiveRoughness",0.)) for m in pool)]}
