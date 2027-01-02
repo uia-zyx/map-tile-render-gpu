@@ -95,6 +95,7 @@ impl Preset {
         }
     }
 }
+pub(super) fn bundled_symbols()->&'static [(&'static str,&'static [u8])]{SVG}
 const SVG: &[(&str, &[u8])] = &[
     (
         "aquarium",

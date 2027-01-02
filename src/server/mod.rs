@@ -1202,6 +1202,7 @@ pub(crate) async fn run() -> Result<()> {
     if std::env::var("MAP_EXAMPLE_SEED_PRESETS").as_deref() == Ok("1") {
         live_projects::seed_example_presets(project_store.clone(), app.clone()).await?;
     }
+    live_projects::refresh_existing_builtin_styles(project_store.clone(),app.clone()).await;
     let default_project=live_projects::seed_tegola_example(project_store.clone(),app.clone()).await;
     let project_router = live_projects::router_with_default(project_store.clone(), app.clone(),default_project);
     let router = Router::new()

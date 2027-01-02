@@ -1467,6 +1467,12 @@ async fn scoped_map_vision_analyze(State(s):State<Service>,AxPath(k):AxPath<Stri
     let app=qa_snapshot(&s,&k,&req.expected_revision).await?;
     Ok(no_store(super::ai_map_vision::analyze(app,k,headers,req).await?.into_response()))
 }
+// Paint releases are independent of imports and active project revisions.
+// A trusted stock template supplies appearance only; user source aliases,
+// filters, tree order, custom layers, DEM, view and linked styles stay intact.
+#[path = "builtin_style_refresh.rs"]
+mod builtin_style_refresh;
+pub(super) use builtin_style_refresh::refresh_existing_builtin_styles;
 /// Operator-enabled regional example provisioning. The existing project API
 /// validates each draft, installs its own symbols, and writes active.json.
 pub(super) async fn seed_example_presets(store: ProjectStore, base: Shared) -> Result<()> {
@@ -1547,29 +1553,11 @@ pub(super) async fn seed_example_presets(store: ProjectStore, base: Shared) -> R
             Err(ApiErrorData(_, message, _)) => bail!("cannot provision example project {key}: {message}"),
         }
     }
-    // Refresh only an exact, never-edited previous stock scene. Comparing
-    // the whole draft protects custom source/paint/visibility/range edits,
-    // even when an operator kept the original project title.
-    let legacy=builtin::regional_scene_drafts(&service.base,false,false,false).unwrap_or_default();
-    let previous=builtin::regional_scene_drafts(&service.base,true,false,false).unwrap_or_default();
-    let previous_nature=builtin::regional_scene_drafts(&service.base,true,true,false).unwrap_or_default();
+    // Existing scene paint is refreshed separately at every renderer startup.
+    // Seeding creates missing projects only; importing data is not a style update.
     match scenes {
         Ok(drafts)=>for (key,draft) in drafts {
-            if let Some((existing,revision))=service.store.read_active_revision(&key)?{
-                let matches_stock=|catalog:&[(String,ProjectDraft)]|catalog.iter().find(|(id,_)|id==&key).is_some_and(|(_,old)|matches!((serde_json::to_value(old),serde_json::to_value(&existing)),(Ok(a),Ok(b)) if a==b));
-                // The preceding automatic source-detail upgrade created rev2.
-                // No later or non-identical user draft is changed.
-                let unchanged_first=revision.as_deref().is_some_and(|r|r.starts_with("1-"))&&matches_stock(&legacy);
-                let unchanged_previous=revision.as_deref().is_some_and(|r|r.starts_with("1-")||r.starts_with("2-"))&&matches_stock(&previous);
-                let unchanged_nature=revision.as_deref().is_some_and(|r|r.starts_with("1-")||r.starts_with("2-")||r.starts_with("3-"))&&matches_stock(&previous_nature);
-                if unchanged_first||unchanged_previous||unchanged_nature {
-                    match service.activate_checked(&key,draft,false,None,revision,None).await {
-                        Ok(_)=>tracing::info!(target:"map_tile_render_gpu::live_projects",project=%key,"stock optical natural and illustrative urban coverage upgraded"),
-                        Err(_)=>tracing::warn!(target:"map_tile_render_gpu::live_projects",project=%key,"stock scene upgrade skipped; existing project retained"),
-                    }
-                }
-                continue;
-            }
+            if service.store.read_active(&key)?.is_some(){continue;}
             match service.activate(&key,draft,true,None).await {
                 Ok(_)=>tracing::info!(target:"map_tile_render_gpu::live_projects",project=%key,"regional synthetic scene provisioned"),
                 Err(ApiErrorData(StatusCode::CONFLICT,_,_))=>{},
@@ -1826,6 +1814,7 @@ pub(super) fn router_with_default(store:ProjectStore,base:Shared,default_project
         .route("/api/projects/{slug}/drawings/overlay",post(enable_local_drawing).layer(DefaultBodyLimit::max(4096)))
         .route("/api/projects/{slug}/drawings/{id}/features",post(append_drawing).layer(DefaultBodyLimit::max(128*1024)))
         .route("/api/projects/{slug}/history",get(revision_list))
+        .route("/api/projects/{slug}/builtin-style",get(builtin_style_refresh::status).post(builtin_style_refresh::apply).layer(DefaultBodyLimit::max(1024)))
         .route("/api/projects/{slug}/history/{revision}/diff",get(revision_diff))
         .route("/api/projects/{slug}/history/{revision}/rollback",post(revision_rollback).layer(DefaultBodyLimit::max(1024)))
         .route("/api/projects/{slug}/terrain/dem/import", post(scoped_dem_import))
@@ -2277,6 +2266,24 @@ mod tests {
         seed_example_presets(seeded.clone(),base.clone()).await.unwrap();
         let mut retained=seeded.read_active(key).unwrap().unwrap();
         assert_eq!(label_mut(&mut retained.nodes,"minor-roads").unwrap().line_layout,labels::LineLabelLayout::Tangent);
+        // A style release requires no importer and does not replace project data.
+        let style_routes=router(seeded.clone(),base.clone());
+        let key="example-russian-topo";
+        let (st,body)=call(&style_routes,"GET",&format!("/api/projects/{key}/builtin-style"),None).await;
+        assert_eq!(st,StatusCode::OK,"{}",String::from_utf8_lossy(&body));
+        let preview=value(&body);assert_eq!(preview["available"],true);assert_eq!(preview["update_available"],true);
+        let before=seeded.read_active(key).unwrap().unwrap();
+        let (st,_)=call(&style_routes,"POST",&format!("/api/projects/{key}/builtin-style"),Some(json!({"expected_revision":"stale","release":preview["release"]}))).await;
+        assert_eq!(st,StatusCode::CONFLICT);
+        let (st,body)=call(&style_routes,"POST",&format!("/api/projects/{key}/builtin-style"),Some(json!({"expected_revision":preview["revision"],"release":preview["release"]}))).await;
+        assert_eq!(st,StatusCode::OK,"{}",String::from_utf8_lossy(&body));assert_eq!(value(&body)["applied"],true);
+        let after=seeded.read_active(key).unwrap().unwrap();
+        assert_eq!(serde_json::to_value(&before.sources).unwrap(),serde_json::to_value(&after.sources).unwrap());
+        assert_eq!(serde_json::to_value(&before.view).unwrap(),serde_json::to_value(&after.view).unwrap());
+        assert_ne!(serde_json::to_value(&before.nodes).unwrap(),serde_json::to_value(&after.nodes).unwrap());
+        assert_eq!(seeded.revision_list(key).unwrap().unwrap()["current_revision"],value(&body)["revision"]);
+        refresh_existing_builtin_styles(seeded.clone(),base.clone()).await;
+        assert_eq!(seeded.active_revision(key).unwrap().as_deref(),value(&body)["revision"].as_str());
         for preset in builtin::Preset::LEGACY {
             let key = format!("example-{}", preset.slug());
             let mut active = seeded.read_active(&key).unwrap().unwrap();

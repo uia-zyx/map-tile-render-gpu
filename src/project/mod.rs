@@ -879,6 +879,18 @@ impl ProjectStore {
         let p=self.project(key,false)?.context("missing project")?.join("stock-curved-labels-v1.json");
         write_json(self.root()?,&p,&true)
     }
+    /// Last repository-owned template, separate from the data/import generation.
+    /// Never contains user edits: it is the baseline for a three-way paint refresh.
+    pub fn builtin_style_baseline(&self,key:&str)->Result<Option<ProjectDraft>>{
+        let p=self.project(key,false)?.context("missing project")?.join("builtin-style-baseline.json");
+        if !exists(&p)?{return Ok(None);}
+        read_json(self.root()?,&p).map(Some)
+    }
+    pub fn write_builtin_style_baseline(&self,key:&str,draft:&ProjectDraft)->Result<()>{
+        let _lock=self.inner.writer.lock().map_err(|_|anyhow!("storage lock poisoned"))?;
+        let p=self.project(key,false)?.context("missing project")?.join("builtin-style-baseline.json");
+        write_json(self.root()?,&p,draft)
+    }
     pub fn active_projects(&self) -> Result<Vec<(String, String)>> {
         let mut out = vec![];
         for key in list_dirs(self.root()?, MAX_PROJECTS)? {

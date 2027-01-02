@@ -358,15 +358,15 @@ function Studio({scope,onScope}:{scope:string;onScope:(id:string)=>void}){
   if(!current||!effectiveProject||styleDirty)return;
   applyStyleResources(disconnectLayerStyle(mergeProjectLayers(effectiveProject,layers),current.id));setSharedEdit(null);
  }
- async function reloadRestored(){
+ async function reloadRestored(kind?:"style"){
   setSaving(true);setHistoryOpen(false);setDraftTitle(null);setDraftTree(null);setDraftResources(null);setSharedEdit(null);setStyleLibraryOpen(false);setMapDirty(false);setDataDirty(false);setStyleDirty(false);
   setLayers([]);setSelected(null);setGeometryInfo(null);setDataRevision(v=>v+1);setRefreshEpoch(v=>v+1);
   try{
     const active=await getJson<ActiveProject>(prefix);
     if(active.applied&&active.id===scope){setProject(active.active);setRevision(active.revision??null);if(isHome(active.active.view))setHome(active.active.view);}
     await refreshLayers();
-    setProjectNotice("Версия восстановлена. Настройки и карта обновлены.");
-  }catch{setProjectNotice("Версия восстановлена на сервере. Обновите карту.");}finally{setSaving(false);}
+    setProjectNotice(kind==="style"?"Встроенный стиль обновлён. Данные не изменены.":"Версия восстановлена. Настройки и карта обновлены.");
+  }catch{setProjectNotice(kind==="style"?"Стиль обновлён на сервере. Обновите карту.":"Версия восстановлена на сервере. Обновите карту.");}finally{setSaving(false);}
  }
  function order(id:string,delta:number){setMapDirty(true);setLayers(ls=>{if(scope)return effectiveProject?moveProjectLayer(effectiveProject,ls,id,delta):ls;const i=ls.findIndex(l=>l.id===id),j=i+delta;if(i<0||j<0||j>=ls.length)return ls;const next=[...ls];[next[i],next[j]]=[next[j],next[i]];return next;});}
  function all(ids:string[],visible:boolean){setMapDirty(true);const set=new Set(ids);setLayers(ls=>ls.map(l=>set.has(l.id)?{...l,visible}:l));}
