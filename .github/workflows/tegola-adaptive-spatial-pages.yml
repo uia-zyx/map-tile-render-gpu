@@ -12,6 +12,11 @@ concurrency:
   group: rustmap-tegola-adaptive-spatial-pages-${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.ref || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
 
+# Dedicated blender-preview.yml exercises the real Blender container.
+env:
+  MAP_BLENDER_SUPPORT: "0"
+  MAP_BLENDER_ENABLE: "0"
+
 jobs:
   real-caucasus-original:
     runs-on: ubuntu-latest
@@ -29,28 +34,19 @@ jobs:
           go mod verify
           go test -mod=readonly -run 'TestGoSpatial(OwnershipAndGeneratedMVT|XYZKey|XYZPhysicalWrite|Admission|ReadTypedStream)' -v .
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends osmium-tool python3-pil
-      - name: Exact previously verified public Geofabrik artifact (ODbL)
+      - name: Exact dated public Geofabrik source (ODbL)
         shell: bash
-        env:
-          GH_ARTIFACT_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/caucasus-source" "$RUNNER_TEMP/adaptive-spatial-result"
           dir="$RUNNER_TEMP/caucasus-source"
-          curl --fail --location --proto '=https' --proto-redir '=https' --connect-timeout 20 --retry 4 --retry-all-errors --max-time 300 --max-filesize 150000000 -H "Authorization: Bearer $GH_ARTIFACT_TOKEN" "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/actions/artifacts/18214897488/zip" -o "$dir/source.zip"
-          echo "4c6fe53bffb43f8a39bc49e853a2c16913813ea645e609fe1cf5282911a8060e  $dir/source.zip" | sha256sum -c
-          python3 - "$dir" <<'PY'
-          import hashlib,pathlib,sys,zipfile
-          root=pathlib.Path(sys.argv[1]);sha=hashlib.sha256();md5=hashlib.md5()
-          with zipfile.ZipFile(root/'source.zip') as archive:
-              item=archive.getinfo('region.osm.pbf');assert item.file_size==130332838
-              with archive.open(item) as source,(root/'region.osm.pbf').open('wb') as out:
-                  while chunk:=source.read(1024*1024):sha.update(chunk);md5.update(chunk);out.write(chunk)
-          assert sha.hexdigest()=='88e6a4be6c4545b357bb5be662a4ecf6df9c886c52ae39bc6aa2938c5c85b9b0'
-          assert md5.hexdigest()=='6156c2f84bee80193ef752e6fa86bd2a'
-          (root/'source.zip').unlink()
-          print('CAUCASUS_ORIGINAL_EXACT_SOURCE',sha.hexdigest(),md5.hexdigest())
-          PY
+          # Retained CI artifacts are finite. The identical dated public ODbL
+          # source is still available at the original Geofabrik URL; require
+          # the same exact byte count and both original digests, never latest.
+          curl --fail --location --proto '=https' --proto-redir '=https' --connect-timeout 20 --retry 4 --retry-all-errors --max-time 300 --max-filesize 150000000 'https://download.geofabrik.de/russia/north-caucasus-fed-district/north-caucasus-fed-district-261229.osm.pbf' -o "$dir/region.osm.pbf"
+          test "$(wc -c < "$dir/region.osm.pbf")" -eq 130332838
+          echo "88e6a4be6c4545b357bb5be662a4ecf6df9c886c52ae39bc6aa2938c5c85b9b0  $dir/region.osm.pbf" | sha256sum -c
+          echo "6156c2f84bee80193ef752e6fa86bd2a  $dir/region.osm.pbf" | md5sum -c
       - name: One actual restricted PostGIS import, balanced weighted/XYZ layouts
         shell: bash
         run: |

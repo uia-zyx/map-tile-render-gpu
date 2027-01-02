@@ -158,6 +158,82 @@ pub(crate) fn same_origin(headers: &HeaderMap) -> bool {
     }
 }
 
+/// Narrow tokenless local-operator perimeter for the Blender job capability.
+/// Unlike the general Host allowlist, this only accepts canonical loopback
+/// HTTP authorities. The transport peer is checked too: a remote native
+/// client cannot gain access by merely forging `Host: localhost`.
+fn canonical_loopback_authority(raw:&str)->bool {
+    for name in ["localhost","127.0.0.1","[::1]"] {
+        if raw==name{return true;}
+        if let Some(port)=raw.strip_prefix(name).and_then(|s|s.strip_prefix(':')) {
+            return port.parse::<u16>().is_ok_and(|p|p!=0&&p.to_string()==port);
+        }
+    }
+    false
+}
+fn local_peer(peer:std::net::SocketAddr,trusted_gateway:Option<std::net::Ipv4Addr>)->bool {
+    // Docker may present its exact host-publishing bridge gateway. Never
+    // accept a private subnet or loopback Host as transport authentication.
+    let check=|ip:std::net::Ipv4Addr|ip.is_loopback()||trusted_gateway.is_some_and(|gateway|gateway.is_private()&&gateway==ip);
+    match peer.ip(){IpAddr::V4(ip)=>check(ip),IpAddr::V6(ip)=>ip.is_loopback()||ip.to_ipv4_mapped().is_some_and(check)}
+}
+pub(crate) fn blender_local_operator(headers:&HeaderMap,peer:std::net::SocketAddr,trusted_gateway:Option<std::net::Ipv4Addr>,mutation:bool)->bool {
+    if !local_peer(peer,trusted_gateway)||!fetch_same_site(headers) {return false;}
+    if headers.keys().any(|key|{
+        let name=key.as_str();
+        matches!(name,"forwarded"|"via"|"x-real-ip"|"x-original-host"|"x-original-url"|"x-rewrite-url"|"cf-connecting-ip"|"true-client-ip"|"x-client-ip"|"x-forwarded")||name.starts_with("x-forwarded-")||name.starts_with("proxy-")
+    }){return false;}
+    let Ok(Some(host))=one_header(headers,header::HOST) else{return false;};
+    if !canonical_loopback_authority(host){return false;}
+    match one_header(headers,header::ORIGIN) {
+        Ok(None)=>!mutation,
+        Ok(Some(origin))=>{
+            // RustMap's local listener is HTTP. TLS/reverse proxies are not
+            // supported by this capability; canonical default ports compare normally.
+            let Some(authority)=origin.strip_prefix("http://")else{return false;};
+            canonical_loopback_authority(authority)&&Host::parse(host).zip(Host::parse(authority)).is_some_and(|(a,b)|a.same(&b,"http"))
+        },
+        Err(_)=>false,
+    }
+}
+
+#[cfg(test)]
+mod blender_local_tests {
+    use super::*;
+    fn headers(host:&str,origin:Option<&str>)->HeaderMap {
+        let mut h=HeaderMap::new();h.insert(header::HOST,host.parse().unwrap());
+        if let Some(origin)=origin{h.insert(header::ORIGIN,origin.parse().unwrap());}h
+    }
+    fn peer(value:&str)->std::net::SocketAddr{value.parse().unwrap()}
+    #[test]fn tokenless_requires_actual_loopback_or_one_exact_gateway() {
+        let h=headers("127.0.0.1:8082",Some("http://127.0.0.1:8082"));
+        let gateway=Some(std::net::Ipv4Addr::new(172,18,0,1));
+        assert!(blender_local_operator(&h,peer("127.0.0.1:50000"),None,true));
+        assert!(blender_local_operator(&h,peer("[::ffff:127.0.0.1]:50000"),None,true));
+        assert!(!blender_local_operator(&h,peer("172.18.0.1:50000"),None,true));
+        assert!(blender_local_operator(&h,peer("172.18.0.1:50000"),gateway,true));
+        assert!(!blender_local_operator(&h,peer("172.18.0.2:50000"),gateway,true));
+        assert!(!blender_local_operator(&h,peer("8.8.8.8:50000"),Some(std::net::Ipv4Addr::new(8,8,8,8)),true));
+        let v6=headers("[::1]:8082",Some("http://[::1]:8082"));assert!(blender_local_operator(&v6,peer("[::1]:50000"),None,true));
+    }
+    #[test]fn canonical_host_origin_and_proxy_headers_are_checked() {
+        let p=peer("127.0.0.1:50000");
+        for host in ["localhost.","LOCALHOST:8082","127.0.0.2:8082","localhost:08082","example.com","[0:0:0:0:0:0:0:1]:8082"]{
+            assert!(!blender_local_operator(&headers(host,None),p,None,false),"{host}");
+        }
+        let missing=headers("localhost:8082",None);assert!(blender_local_operator(&missing,p,None,false));assert!(!blender_local_operator(&missing,p,None,true));
+        for origin in ["http://127.0.0.1:8082","https://localhost:8082","http://localhost:8083","http://evil.example","null"]{
+            assert!(!blender_local_operator(&headers("localhost:8082",Some(origin)),p,None,true),"{origin}");
+        }
+        let good=headers("localhost:8082",Some("http://localhost:8082"));assert!(blender_local_operator(&good,p,None,true));
+        for proxy in ["forwarded","x-forwarded-host","x-forwarded-for","x-forwarded-proto","x-real-ip","via","x-original-url","proxy-connection"]{
+            let mut h=good.clone();h.insert(HeaderName::from_static(proxy),"127.0.0.1".parse().unwrap());assert!(!blender_local_operator(&h,p,None,true),"{proxy}");
+        }
+        let mut h=good.clone();h.insert(HeaderName::from_static("sec-fetch-site"),"cross-site".parse().unwrap());assert!(!blender_local_operator(&h,p,None,false));
+        let mut h=good;h.append(header::HOST,"localhost:8082".parse().unwrap());assert!(!blender_local_operator(&h,p,None,true));
+    }
+}
+
 pub(crate) fn public_viewer_enabled() -> bool {
     std::env::var("MAP_PUBLIC_VIEWER").as_deref() == Ok("1")
 }

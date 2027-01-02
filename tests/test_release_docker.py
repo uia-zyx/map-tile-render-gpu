@@ -157,6 +157,9 @@ class ReleaseTests(unittest.TestCase):
         self.assertFalse(rel.allowed_path("examples/config/renderer.env",True))
         self.assertFalse(rel.allowed_path("examples/.env",True))
         self.assertFalse(rel.allowed_path("examples/store/vector/region.osm.pbf",True))
+        self.assertTrue(rel.allowed_path("examples/scene3d/blender/render_glb.py",False))
+        self.assertFalse(rel.allowed_path("examples/scene3d/blender/render_glb.py",True))
+        self.assertFalse(rel.allowed_path("examples/scene3d/blender/local_job.py",False))
 
     def test_reviewed_vendor_notice_included_without_broad_extension_allowlist(self):
         for path in rel.REVIEWED_VENDOR_NOTICES:

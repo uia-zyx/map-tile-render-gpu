@@ -50,7 +50,7 @@ DEMO_FILES = tuple("data/" + name for name in (
 ))
 ROOT_PATHS = (
     "Dockerfile", ".dockerignore", "Cargo.toml", "Cargo.lock", "src", "web",
-    "examples/presets", "examples/scene3d/scene_presets.json", "examples/scene3d/scene_styles.json", "examples/scene3d/style.json", "examples/tests/geometry_preparation_profile.rs", *TEGOLA_FILES, "LICENSE", "sdk/README.md", "sdk/examples/render_vector.rs", "config.json", "config.civil.example.json",
+    "examples/presets", "examples/scene3d/scene_presets.json", "examples/scene3d/scene_styles.json", "examples/scene3d/style.json", "examples/scene3d/blender/render_glb.py", "examples/tests/geometry_preparation_profile.rs", *TEGOLA_FILES, "LICENSE", "sdk/README.md", "sdk/examples/render_vector.rs", "config.json", "config.civil.example.json",
     "config.catalog.example.json", "docker/entrypoint.sh", "docker/install-duckdb-spatial.sh", *DEMO_FILES,
 )
 IMPORT_PATHS = tuple("examples/" + name for name in (

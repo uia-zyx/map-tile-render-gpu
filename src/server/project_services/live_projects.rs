@@ -1246,14 +1246,14 @@ async fn scoped_oblique(State(s):State<Service>,AxPath((k,z,x,y)):AxPath<(String
 async fn scoped_live3d(State(s):State<Service>,AxPath((k,z,x,y,file)):AxPath<(String,u8,u32,u32,String)>,Query(q):Query<super::oblique::Params>)->ApiResult<Response>{
     Ok(no_store(super::oblique::live(State(s.get(&k).await?),AxPath((z,x,y,file)),Query(q)).await?))
 }
-async fn scoped_blender_caps(AxPath(k):AxPath<String>)->ApiResult<Response>{slug(&k)?;Ok(super::blender::capabilities())}
-async fn scoped_blender_start(State(s):State<Service>,AxPath(k):AxPath<String>,headers:axum::http::HeaderMap,Json(q):Json<super::blender::Request>)->ApiResult<Response>{
-    super::blender::check_operator(&headers,true)?;
-    super::blender::start(&k,&headers,s.get(&k).await?,q).await
+async fn scoped_blender_caps(AxPath(k):AxPath<String>,axum::extract::ConnectInfo(peer):axum::extract::ConnectInfo<std::net::SocketAddr>,headers:axum::http::HeaderMap)->ApiResult<Response>{slug(&k)?;Ok(super::blender::capabilities(&headers,peer))}
+async fn scoped_blender_start(State(s):State<Service>,AxPath(k):AxPath<String>,axum::extract::ConnectInfo(peer):axum::extract::ConnectInfo<std::net::SocketAddr>,headers:axum::http::HeaderMap,Json(q):Json<super::blender::Request>)->ApiResult<Response>{
+    super::blender::check_operator(&headers,peer,true)?;
+    super::blender::start(&k,&headers,peer,s.get(&k).await?,q).await
 }
-async fn scoped_blender_status(AxPath((k,id)):AxPath<(String,String)>,headers:axum::http::HeaderMap)->ApiResult<Response>{slug(&k)?;super::blender::status(&k,&id,&headers)}
-async fn scoped_blender_cancel(AxPath((k,id)):AxPath<(String,String)>,headers:axum::http::HeaderMap)->ApiResult<Response>{slug(&k)?;super::blender::cancel(&k,&id,&headers)}
-async fn scoped_blender_image(AxPath((k,id)):AxPath<(String,String)>,headers:axum::http::HeaderMap)->ApiResult<Response>{slug(&k)?;super::blender::image(&k,&id,&headers).await}
+async fn scoped_blender_status(AxPath((k,id)):AxPath<(String,String)>,axum::extract::ConnectInfo(peer):axum::extract::ConnectInfo<std::net::SocketAddr>,headers:axum::http::HeaderMap)->ApiResult<Response>{slug(&k)?;super::blender::status(&k,&id,&headers,peer)}
+async fn scoped_blender_cancel(AxPath((k,id)):AxPath<(String,String)>,axum::extract::ConnectInfo(peer):axum::extract::ConnectInfo<std::net::SocketAddr>,headers:axum::http::HeaderMap)->ApiResult<Response>{slug(&k)?;super::blender::cancel(&k,&id,&headers,peer)}
+async fn scoped_blender_image(AxPath((k,id)):AxPath<(String,String)>,axum::extract::ConnectInfo(peer):axum::extract::ConnectInfo<std::net::SocketAddr>,headers:axum::http::HeaderMap)->ApiResult<Response>{slug(&k)?;super::blender::image(&k,&id,&headers,peer).await}
 async fn scoped_metatile_caps(State(s): State<Service>, AxPath(k): AxPath<String>) -> ApiResult<Json<Value>> {
     s.get(&k).await?;
     Ok(super::metatile::capabilities().await)

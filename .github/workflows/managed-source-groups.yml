@@ -23,6 +23,11 @@ concurrency:
   group: rustmap-managed-source-groups-${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.ref || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
 
+# Dedicated blender-preview.yml exercises the real Blender container.
+env:
+  MAP_BLENDER_SUPPORT: "0"
+  MAP_BLENDER_ENABLE: "0"
+
 jobs:
   real-pbf-browser:
     runs-on: ubuntu-latest

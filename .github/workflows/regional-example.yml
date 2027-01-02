@@ -2,6 +2,11 @@ name: Regional example import
 on:
   workflow_call:
   workflow_dispatch:
+# Dedicated blender-preview.yml exercises the real Blender container.
+env:
+  MAP_BLENDER_SUPPORT: "0"
+  MAP_BLENDER_ENABLE: "0"
+
 jobs:
   real-regional:
     runs-on: ubuntu-latest

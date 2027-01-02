@@ -1,0 +1,56 @@
+name: Packaged Blender preview
+on:
+  push:
+    branches: [main, 'validation/**']
+    paths:
+      - 'Dockerfile'
+      - '.dockerignore'
+      - 'docker/entrypoint.sh'
+      - 'compose.yml'
+      - 'examples/compose.yml'
+      - 'examples/scene3d/blender/render_glb.py'
+      - 'src/server/api/blender.rs'
+      - 'src/server/project_services/live_projects.rs'
+      - 'src/server/security/request_guard.rs'
+      - 'tests/blender_preview_http_smoke.py'
+      - '.github/workflows/blender-preview.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: rustmap-blender-preview-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  packaged-cycles:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - name: Validate regional defaults
+        run: |
+          docker compose -f examples/compose.yml --profile '*' config --format json |
+          python3 -c 'import json,sys; p=json.load(sys.stdin)["services"]; r=[v for k,v in p.items() if k.startswith("renderer")]; assert len(r)==6 and all(str(v["build"]["args"]["MAP_BLENDER_SUPPORT"])=="1" and v["environment"]["MAP_BLENDER_ENABLE"]=="1" and "MAP_BLENDER_TOKEN" not in v["environment"] and all(x["host_ip"]=="127.0.0.1" for x in v["ports"]) for v in r)'
+      - uses: docker/setup-buildx-action@e468171a9de216ec08956ac3ada2f0791b6bd435
+      - name: Build actual image with pinned Blender
+        uses: docker/build-push-action@263435318d21b8e681c14492fe198d362a7d2c83
+        with:
+          context: .
+          platforms: linux/amd64
+          load: true
+          tags: rustmap-blender-ci:local
+          build-args: |
+            MAP_BLENDER_SUPPORT=1
+            MAP_DUCKDB_SUPPORT=0
+          cache-from: type=gha,scope=rustmap-default-linux-amd64-v1
+          cache-to: type=gha,scope=rustmap-blender-preview-v1,mode=max,ignore-error=true
+      - name: Actual tokenless Blender preview in the container
+        shell: bash
+        run: |
+          set -euo pipefail
+          container=$(docker run -d -p 127.0.0.1::8080 -e MAP_RENDERER=cpu -e MAP_REQUIRE_HARDWARE_GPU=0 -e MAP_OBLIQUE_BACKEND=cpu -e MAP_AI_ENABLE=0 -e MAP_BLENDER_ENABLE=1 -e MAP_BLENDER_EXECUTABLE=/opt/blender/blender -e MAP_BLENDER_TRUSTED_PEER=auto-docker-gateway -e MAP_BLENDER_TIMEOUT_SECS=180 rustmap-blender-ci:local)
+          trap 'docker logs "$container" 2>&1 | tail -100; docker rm -f "$container" >/dev/null' EXIT
+          address=$(docker port "$container" 8080/tcp)
+          test "${address#127.0.0.1:}" != "$address"
+          for i in {1..60}; do curl -fsS "http://$address/healthz" >/dev/null && break; sleep 1; done
+          docker exec "$container" /opt/blender/blender --version
+          python3 tests/blender_preview_http_smoke.py "http://$address"

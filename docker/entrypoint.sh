@@ -63,5 +63,35 @@ if [ "${MAP_TEGOLA_ACTIVATION:-0}" = 1 ] || [ -d /app/store/cache/tegola/export 
 fi
 [ -n "${MAP_TEGOLA_PROJECT_FIELDS_JSON:-}" ] || unset MAP_TEGOLA_PROJECT_FIELDS_JSON
 [ -n "${MAP_TEGOLA_EXTERNAL_REVISIONS_JSON:-}" ] || unset MAP_TEGOLA_EXTERNAL_REVISIONS_JSON
+# Local operator Blender is tokenless only on a real loopback socket peer
+# or the exact private Docker bridge gateway. Never accept a CIDR or
+# arbitrary forwarded address. Compose binds the regional port to localhost.
+if [ "${MAP_BLENDER_ENABLE:-0}" = 1 ] && [ "${MAP_BLENDER_TRUSTED_PEER:-}" = auto-docker-gateway ]; then
+    gateway=$(/usr/bin/python3 - <<'PY_PEER'
+import ipaddress,socket,struct
+try:
+    private=[ipaddress.ip_network(n) for n in ("10.0.0.0/8","172.16.0.0/12","192.168.0.0/16")]
+    candidates=[]
+    with open("/proc/net/route",encoding="ascii") as f:
+        next(f,None)
+        for line in f:
+            cols=line.split()
+            if len(cols)<8 or cols[1]!="00000000" or cols[7]!="00000000" or not int(cols[3],16)&2:
+                continue
+            address=ipaddress.ip_address(socket.inet_ntoa(struct.pack("<I",int(cols[2],16))))
+            if any(address in n for n in private):
+                candidates.append((int(cols[6]),str(address)))
+    if candidates: print(min(candidates)[1])
+except (OSError,ValueError,struct.error):
+    pass
+PY_PEER
+)
+    if [ -n "$gateway" ]; then
+        export MAP_BLENDER_TRUSTED_PEER="$gateway"
+    else
+        unset MAP_BLENDER_TRUSTED_PEER
+        echo "Blender: no private Docker gateway detected; local socket peer only." >&2
+    fi
+fi
 exec map-tile-render-gpu "$@"
 

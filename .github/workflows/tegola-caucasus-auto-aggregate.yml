@@ -6,6 +6,11 @@ on:
 permissions:
   contents: read
   actions: read
+# Dedicated blender-preview.yml exercises the real Blender container.
+env:
+  MAP_BLENDER_SUPPORT: "0"
+  MAP_BLENDER_ENABLE: "0"
+
 jobs:
   real-caucasus-original:
     runs-on: ubuntu-latest

@@ -66,7 +66,7 @@ x-renderer-common: &renderer-common
   environment: &renderer-environment
     MAP_BLENDER_ENABLE: "${MAP_BLENDER_ENABLE:-0}"
     MAP_BLENDER_EXECUTABLE: "${MAP_BLENDER_EXECUTABLE:-/opt/blender/blender}"
-    MAP_BLENDER_TOKEN: "${MAP_BLENDER_TOKEN:-}"
+    MAP_BLENDER_TRUSTED_PEER: "${MAP_BLENDER_TRUSTED_PEER:-auto-docker-gateway}"
     MAP_BLENDER_MAX_SIZE: "${MAP_BLENDER_MAX_SIZE:-2048}"
     MAP_BLENDER_TIMEOUT_SECS: "${MAP_BLENDER_TIMEOUT_SECS:-3600}"
     HOME: /tmp

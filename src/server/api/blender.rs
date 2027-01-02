@@ -5,7 +5,7 @@ use axum::{body::to_bytes, extract::{Path as AxPath, Query, State}, http::{heade
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest,Sha256};
-use std::{path::PathBuf,process::Stdio,sync::{Arc,Mutex,atomic::{AtomicBool,Ordering}},time::Duration};
+use std::{net::{Ipv4Addr,SocketAddr},path::PathBuf,process::Stdio,sync::{Arc,Mutex,atomic::{AtomicBool,Ordering}},time::Duration};
 use tokio::{io::{AsyncRead,AsyncReadExt},process::Command,sync::Notify};
 
 const SCRIPT:&str=include_str!("../../../examples/scene3d/blender/render_glb.py");
@@ -16,33 +16,36 @@ const LOG_TAIL:usize=8192;
 static ACTIVE:Mutex<Option<Arc<Job>>>=Mutex::new(None);
 
 #[derive(Clone)]
-struct Config { executable:PathBuf, token_hash:[u8;32], max_size:u16, timeout:Duration }
+struct Config { executable:PathBuf, trusted_gateway:Option<Ipv4Addr>, max_size:u16, timeout:Duration }
 fn disabled()->ApiError{ApiError(StatusCode::SERVICE_UNAVAILABLE,"Blender operator preview is not configured".into())}
 fn config()->Option<Config>{
  if request_guard::public_viewer_enabled()||std::env::var("MAP_BLENDER_ENABLE").as_deref()!=Ok("1"){return None}
- let token=std::env::var("MAP_BLENDER_TOKEN").ok()?;if !valid_token(&token){return None}
+ let trusted_gateway=trusted_gateway().ok()?;
  let executable=std::env::var_os("MAP_BLENDER_EXECUTABLE").map(PathBuf::from).unwrap_or_else(||PathBuf::from("/usr/bin/blender"));
  if !executable.is_absolute()||!executable.is_file(){return None}
  let max_size=std::env::var("MAP_BLENDER_MAX_SIZE").ok().map_or(Some(2048),|v|v.parse::<u16>().ok())?;
  let seconds=std::env::var("MAP_BLENDER_TIMEOUT_SECS").ok().map_or(Some(3600),|v|v.parse::<u64>().ok())?;
  if !(64..=8192).contains(&max_size)||!(1..=86400).contains(&seconds){return None}
- Some(Config{executable,token_hash:Sha256::digest(token.as_bytes()).into(),max_size,timeout:Duration::from_secs(seconds)})
+ Some(Config{executable,trusted_gateway,max_size,timeout:Duration::from_secs(seconds)})
 }
-fn valid_token(token:&str)->bool{(32..=256).contains(&token.len())&&token.bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'-'|b'_'))}
-fn token_matches(headers:&HeaderMap,expected:&[u8;32])->bool{
- let values=headers.get_all(header::AUTHORIZATION);let mut all=values.iter();let Some(value)=all.next()else{return false};if all.next().is_some(){return false}
- let Some(token)=value.to_str().ok().and_then(|v|v.strip_prefix("Bearer "))else{return false};if !valid_token(token){return false}
- let actual:[u8;32]=Sha256::digest(token.as_bytes()).into();actual.iter().zip(expected).fold(0u8,|d,(a,b)|d|(a^b))==0
+fn parse_gateway(raw:&str)->Result<Ipv4Addr,()>{
+ let ip=raw.parse::<Ipv4Addr>().map_err(|_|())?;
+ if !ip.is_private()||ip.to_string()!=raw{return Err(())};Ok(ip)
 }
-fn authorize(headers:&HeaderMap,mutation:bool)->ApiResult<Config>{
+fn trusted_gateway()->Result<Option<Ipv4Addr>,()>{match std::env::var("MAP_BLENDER_TRUSTED_PEER"){
+ Ok(raw)=>parse_gateway(&raw).map(Some),Err(std::env::VarError::NotPresent)=>Ok(None),Err(_)=>Err(())
+}}
+fn authorize(headers:&HeaderMap,peer:SocketAddr,mutation:bool)->ApiResult<Config>{
  let cfg=config().ok_or_else(disabled)?;
- if !request_guard::same_origin(headers)||(mutation&&!headers.contains_key(header::ORIGIN)){return Err(ApiError(StatusCode::FORBIDDEN,"Blender requires same-origin operator requests".into()))}
- if !token_matches(headers,&cfg.token_hash){return Err(ApiError(StatusCode::UNAUTHORIZED,"Blender operator token required".into()))}
+ if !request_guard::blender_local_operator(headers,peer,cfg.trusted_gateway,mutation){return Err(ApiError(StatusCode::FORBIDDEN,"Blender requires a local HTTP operator, canonical loopback Host, trusted peer and same-origin requests; proxies are not supported".into()))}
  Ok(cfg)
 }
-pub(super) fn check_operator(headers:&HeaderMap,mutation:bool)->ApiResult<()>{authorize(headers,mutation).map(|_|())}
-pub(super) fn capabilities()->Response{
- let value=match config(){Some(c)=>json!({"available":true,"operator_token_required":true,"engines":["cycles","eevee"],"cycles_devices":["cpu","cuda","optix","hip","oneapi","metal"],"max_size":c.max_size,"timeout_secs":c.timeout.as_secs(),"scope":"saved_project_center_xyz_preview","physical_gpu_verified":false,"native_default_unchanged":true}),None=>json!({"available":false,"reason":if request_guard::public_viewer_enabled(){"public_viewer"}else if std::env::var("MAP_BLENDER_ENABLE").as_deref()!=Ok("1"){"operator_opt_in_required"}else{"worker_or_token_not_configured"}})};
+pub(super) fn check_operator(headers:&HeaderMap,peer:SocketAddr,mutation:bool)->ApiResult<()>{authorize(headers,peer,mutation).map(|_|())}
+pub(super) fn capabilities(headers:&HeaderMap,peer:SocketAddr)->Response{
+ let value=match config(){
+  Some(c)=>{if !request_guard::blender_local_operator(headers,peer,c.trusted_gateway,false){return no_store((StatusCode::FORBIDDEN,Json(json!({"available":false,"reason":"local_operator_only"}))).into_response())}
+   json!({"available":true,"local_operator_only":true,"engines":["cycles","eevee"],"cycles_devices":["cpu","cuda","optix","hip","oneapi","metal"],"max_size":c.max_size,"timeout_secs":c.timeout.as_secs(),"scope":"saved_project_center_xyz_preview","physical_gpu_verified":false,"native_default_unchanged":true})},
+  None=>json!({"available":false,"reason":if request_guard::public_viewer_enabled(){"public_viewer"}else if std::env::var("MAP_BLENDER_ENABLE").as_deref()!=Ok("1"){"operator_opt_in_required"}else if trusted_gateway().is_err(){"invalid_trusted_peer"}else{"worker_not_configured"}})};
  no_store(Json(value).into_response())
 }
 fn no_store(mut response:Response)->Response{response.headers_mut().insert(header::CACHE_CONTROL,header::HeaderValue::from_static("no-store"));response}
@@ -101,8 +104,8 @@ fn lookup(scope:&str,id:&str)->ApiResult<Arc<Job>>{
  ACTIVE.lock().unwrap_or_else(|p|p.into_inner()).as_ref().filter(|j|j.scope==scope&&j.id==id).cloned().ok_or_else(||ApiError(StatusCode::NOT_FOUND,"Blender project job not found".into()))
 }
 
-pub(super) async fn start(scope:&str,headers:&HeaderMap,app:Shared,req:Request)->ApiResult<Response>{
- let cfg=authorize(headers,true)?;if app.project_slug.as_deref()!=Some(scope){return Err(ApiError(StatusCode::FORBIDDEN,"Blender requires a saved project scope".into()))}
+pub(super) async fn start(scope:&str,headers:&HeaderMap,peer:SocketAddr,app:Shared,req:Request)->ApiResult<Response>{
+ let cfg=authorize(headers,peer,true)?;if app.project_slug.as_deref()!=Some(scope){return Err(ApiError(StatusCode::FORBIDDEN,"Blender requires a saved project scope".into()))}
  req.validate(&app,&cfg)?;let mut guard=reserve(Job::new(scope,app.project_revision.clone(),req.clone())?)?;
  let job=guard.job.clone();
  // This call stays inside the admitted HTTP native render task. Never drop a
@@ -132,8 +135,8 @@ async fn run_blender(job:&Job,cfg:&Config)->Result<Value,&'static str>{
  if job.cancelled(){return Err("cancelled")}
  let dir=job.dir.path();let source=dir.join("scene.glb");let script=dir.join("render.py");let output=dir.join("preview.png");let req=&job.req;
  let mut cmd=Command::new(&cfg.executable);cmd.current_dir(dir).kill_on_drop(true).env_clear().stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
- // Preserve only normal OS/graphics loader settings. Database/API/Blender
- // operator credentials must never be inherited by the render subprocess.
+ // Preserve only normal OS/graphics loader settings. Database/API
+ // credentials must never be inherited by the render subprocess.
  for key in ["PATH","SystemRoot","WINDIR","TEMP","TMP","TMPDIR","LD_LIBRARY_PATH","DISPLAY","WAYLAND_DISPLAY","XDG_RUNTIME_DIR","CUDA_VISIBLE_DEVICES","NVIDIA_VISIBLE_DEVICES","NVIDIA_DRIVER_CAPABILITIES","VK_ICD_FILENAMES","VK_DRIVER_FILES","LIBGL_ALWAYS_SOFTWARE","MESA_LOADER_DRIVER_OVERRIDE"]{if let Some(value)=std::env::var_os(key){cmd.env(key,value);}}
  cmd.env("HOME",dir).env("USERPROFILE",dir).env("XDG_CONFIG_HOME",dir.join("config")).env("XDG_CACHE_HOME",dir.join("cache")).env("BLENDER_USER_CONFIG",dir.join("blender-config"));
  cmd.args(["--background","--factory-startup","--disable-autoexec","--python-exit-code","1","--threads","4","--python"]).arg(script).args(["--","--source"]).arg(source).arg("--output").arg(&output)
@@ -158,17 +161,17 @@ async fn check_png(path:&std::path::Path,size:u16)->Result<(),&'static str>{
  let mut header=[0u8;24];f.read_exact(&mut header).await.map_err(|_|"invalid_blender_png")?;
  if &header[..8]!=b"\x89PNG\r\n\x1a\n"||&header[12..16]!=b"IHDR"||u32::from_be_bytes(header[16..20].try_into().unwrap())!=size as u32||u32::from_be_bytes(header[20..24].try_into().unwrap())!=size as u32{return Err("invalid_blender_png")};Ok(())
 }
-pub(super) fn status(scope:&str,id:&str,headers:&HeaderMap)->ApiResult<Response>{authorize(headers,false)?;Ok(no_store(Json(lookup(scope,id)?.status()).into_response()))}
-pub(super) fn cancel(scope:&str,id:&str,headers:&HeaderMap)->ApiResult<Response>{
- authorize(headers,true)?;let job=lookup(scope,id)?;let mut s=job.state.lock().unwrap_or_else(|p|p.into_inner());if matches!(s.stage,"rendered"|"failed"|"cancelled"){return Err(ApiError(StatusCode::CONFLICT,"Blender job already finished".into()))}job.cancel.store(true,Ordering::Release);job.notify.notify_one();s.stage="cancelling";drop(s);Ok(no_store((StatusCode::ACCEPTED,Json(job.status())).into_response()))
+pub(super) fn status(scope:&str,id:&str,headers:&HeaderMap,peer:SocketAddr)->ApiResult<Response>{authorize(headers,peer,false)?;Ok(no_store(Json(lookup(scope,id)?.status()).into_response()))}
+pub(super) fn cancel(scope:&str,id:&str,headers:&HeaderMap,peer:SocketAddr)->ApiResult<Response>{
+ authorize(headers,peer,true)?;let job=lookup(scope,id)?;let mut s=job.state.lock().unwrap_or_else(|p|p.into_inner());if matches!(s.stage,"rendered"|"failed"|"cancelled"){return Err(ApiError(StatusCode::CONFLICT,"Blender job already finished".into()))}job.cancel.store(true,Ordering::Release);job.notify.notify_one();s.stage="cancelling";drop(s);Ok(no_store((StatusCode::ACCEPTED,Json(job.status())).into_response()))
 }
-pub(super) async fn image(scope:&str,id:&str,headers:&HeaderMap)->ApiResult<Response>{
- authorize(headers,false)?;let job=lookup(scope,id)?;if job.state().stage!="rendered"{return Err(ApiError(StatusCode::NOT_FOUND,"Blender preview not ready".into()))}let path=job.dir.path().join("preview.png");check_png(&path,job.req.size).await.map_err(|_|ApiError(StatusCode::NOT_FOUND,"Blender preview unavailable".into()))?;let bytes=tokio::fs::read(path).await.map_err(|_|ApiError(StatusCode::NOT_FOUND,"Blender preview unavailable".into()))?;Ok(no_store(([(header::CONTENT_TYPE,"image/png"),(header::X_CONTENT_TYPE_OPTIONS,"nosniff")],bytes).into_response()))
+pub(super) async fn image(scope:&str,id:&str,headers:&HeaderMap,peer:SocketAddr)->ApiResult<Response>{
+ authorize(headers,peer,false)?;let job=lookup(scope,id)?;if job.state().stage!="rendered"{return Err(ApiError(StatusCode::NOT_FOUND,"Blender preview not ready".into()))}let path=job.dir.path().join("preview.png");check_png(&path,job.req.size).await.map_err(|_|ApiError(StatusCode::NOT_FOUND,"Blender preview unavailable".into()))?;let bytes=tokio::fs::read(path).await.map_err(|_|ApiError(StatusCode::NOT_FOUND,"Blender preview unavailable".into()))?;Ok(no_store(([(header::CONTENT_TYPE,"image/png"),(header::X_CONTENT_TYPE_OPTIONS,"nosniff")],bytes).into_response()))
 }
 
 #[cfg(test)]mod tests{
  use super::*;
- #[test]fn token_is_explicit_and_duplicate_headers_are_denied(){let token="A".repeat(32);let expected=Sha256::digest(token.as_bytes()).into();let mut h=HeaderMap::new();assert!(!token_matches(&h,&expected));h.insert(header::AUTHORIZATION,format!("Bearer {token}").parse().unwrap());assert!(token_matches(&h,&expected));h.append(header::AUTHORIZATION,"Bearer other".parse().unwrap());assert!(!token_matches(&h,&expected));}
+ #[test]fn gateway_is_one_canonical_private_ipv4_only(){assert_eq!(parse_gateway("172.18.0.1"),Ok(Ipv4Addr::new(172,18,0,1)));for bad in ["auto-docker-gateway","172.18.0.0/16","8.8.8.8","127.0.0.1","0.0.0.0","169.254.1.1","224.0.0.1","172.018.0.1","::1"]{assert!(parse_gateway(bad).is_err(),"{bad}");}}
  #[test]fn exact_selector_validation_and_bounded_worker_diagnostic(){assert!(valid_id("0123456789abcdef0123456789abcdef"));assert!(!valid_id("../preview.png"));assert!(!valid_layers(&["a,b".into()]));assert!(!valid_layers(&["a".into(),"a".into()]));assert_eq!(worker_failure("Failed to denoise, build has no OpenImageDenoise support"),"denoiser_unavailable");assert_eq!(worker_failure("unsupported device backend"),"device_unavailable");}
  #[test]fn request_cannot_provide_paths_or_commands(){let raw=json!({"id":"a".repeat(32),"z":17,"x":5,"y":6,"layers":["buildings"],"engine":"cycles","device":"cpu","denoise":false,"view":"nadir","size":512,"samples":16,"fallback_height":10});assert!(serde_json::from_value::<Request>(raw.clone()).is_ok());let mut bad=raw;bad["source_path"]=json!("../private");assert!(serde_json::from_value::<Request>(bad).is_err());}
 }
