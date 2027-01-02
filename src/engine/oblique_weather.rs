@@ -12,6 +12,28 @@ impl WeatherOptions{
  pub fn bytes(self)->[u8;7]{let [a,b,c,d]=self.seed.to_le_bytes();[self.weather,self.intensity,self.season,a,b,c,d]}
  pub fn active(self)->bool{self.season!=0||(self.weather!=0&&self.intensity!=0)}
 }
+/// Procedural appearance on known synthetic surfaces. These are authored
+/// seasonal albedo changes, not observations of snowfall, plant species,
+/// coverage, or the actual date. Unclassified surfaces stay untouched.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub(super) enum SeasonSurface { Canopy,Foliage,Grass,Scrub,Cropland,BareGround,Roof }
+pub(super) fn season_albedo(color:[u8;3],surface:SeasonSurface,season:u8,roof_up:f64)->[u8;3]{
+ use SeasonSurface::*;
+ let (target,weight):([u8;3],u16)=match(season,surface){
+  (1,Canopy|Foliage)=>([102,143,69],68),
+  (1,Grass|Scrub|Cropland)=>([118,156,79],74),
+  (2,Canopy|Foliage)=>([148,107,49],148),
+  (2,Grass|Scrub|Cropland)=>([166,137,81],125),
+  (3,Canopy|Foliage)=>([239,244,251],140),
+  (3,Grass|Cropland)=>([239,244,251],218),
+  (3,Scrub|BareGround)=>([239,244,251],193),
+  // More snow on flatter roofs. Wall faces and transparent roofs have
+  // already been excluded by the mesh's explicit material semantics.
+  (3,Roof)=>([239,244,251],(70.+145.*roof_up.clamp(0.,1.)).round() as u16),
+  _=>return color,
+ };
+ std::array::from_fn(|i|((u16::from(color[i])*(255-weight)+u16::from(target[i])*weight+127)/255)as u8)
+}
 /// Procedural cloud morphology and bounded altitude ranges above the scene
 /// reference surface. Explicit discriminants are part of the render cache.
 #[repr(u8)]

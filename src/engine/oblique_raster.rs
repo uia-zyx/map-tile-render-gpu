@@ -191,6 +191,38 @@ impl Mesh {
         self.add_roof(Triangle{vertices:v,color,order,lit:true,shadow:false})
     }
     pub fn uses_imagery(&self,index:usize)->bool{self.imagery.is_some()&&self.dem_surface&&self.foliage_uv(index).is_none()&&self.triangles.get(index).is_some_and(|t|!t.shadow&&(t.order==0||self.is_draped(index)||(self.imagery_roofs&&self.is_roof(index))))}
+    /// Apply a seasonal albedo to original, explicitly classified synthetic
+    /// faces before lighting and every renderer's texture sampling. The
+    /// caller excludes water, asphalt and emissive material orders. No
+    /// recolouring of unclassified walls, roads, unknown ground or imagery.
+    /// No change to vertices, UV, triangle order, source or saved styles.
+    pub fn apply_mapped_season(&mut self,season:u8,protected_order:impl Fn(u32)->bool)->usize{
+        use super::{building_material::{BuildingMaterial,NightEmission},oblique_weather::{season_albedo,SeasonSurface},scene_assets::GroundProfile};
+        if !(1..=3).contains(&season)||self.imagery.is_some(){return 0}
+        let mut changed=0;
+        for i in 0..self.triangles.len(){
+            let t=self.triangles[i];
+            if t.shadow||protected_order(t.order)||self.material_surface(i).is_some_and(|s|s.night_emission!=NightEmission::Off||s.kind==BuildingMaterial::Glass){continue}
+            let mut up=1.;
+            let surface=match self.ground_profile(i){
+                GroundProfile::Forest=>SeasonSurface::Canopy,
+                GroundProfile::Grass=>SeasonSurface::Grass,
+                GroundProfile::Scrub=>SeasonSurface::Scrub,
+                GroundProfile::Cropland=>SeasonSurface::Cropland,
+                GroundProfile::Sand|GroundProfile::Mineral=>SeasonSurface::BareGround,
+                GroundProfile::None if self.foliage_uv(i).is_some()=>SeasonSurface::Foliage,
+                GroundProfile::None if self.is_roof(i)=>{
+                    let n=normal(t.vertices);let l=n[0].hypot(n[1]).hypot(n[2]);
+                    if l<=1e-14{continue}
+                    up=(n[2]/l).clamp(0.,1.);SeasonSurface::Roof
+                },
+                GroundProfile::None=>continue,
+            };
+            let next=season_albedo(t.color,surface,season,up);
+            if next!=t.color{self.triangles[i].color=next;changed+=1;}
+        }
+        changed
+    }
     pub fn clear_flat_shadow_geometry(&mut self){
         if !self.roof_relief_known.is_empty(){
             let mut next=std::collections::BTreeMap::new();let mut j=0;
@@ -539,6 +571,57 @@ fn render_sample(mesh:&Mesh,rect:TileRect,camera:Camera,background:[u8;3],lighti
 
 #[cfg(test)]
 mod tests {
+ #[test]fn classified_season_keeps_summer_geometry_water_roads_walls_and_glass(){
+  use super::super::{scene_assets::GroundProfile,building_material::{BuildingMaterial,MaterialSurface,NightEmission}};
+  let z=17u8;let m=metres_per_pixel(z);
+  let rect=TileRect::new(z,1<<(z-1),(1<<(z-1))-1,1).unwrap();
+  let camera=Camera::new(0,0).unwrap();
+  let make=||{
+   let mut mesh=Mesh::default();
+   for (i,p) in [GroundProfile::Forest,GroundProfile::Grass,GroundProfile::Cropland,GroundProfile::Scrub,GroundProfile::Mineral,GroundProfile::None,GroundProfile::None,GroundProfile::None].into_iter().enumerate(){
+    let x=m*(10.+25.*i as f64);
+    mesh.triangle([[x,10.*m,0.],[x+20.*m,10.*m,0.],[x,40.*m,0.]],[61,108,76],(i+1) as u32,false).unwrap();
+    mesh.set_ground_profile(i,p);
+   }
+   // Explicit water guard with contradictory source tags, asphalt guard
+   // and unchanged unknown wall/ground are covered by entries 5..7.
+   mesh.set_ground_profile(5,GroundProfile::Grass);
+   mesh.set_ground_profile(6,GroundProfile::Grass);
+   mesh.roof_triangle([[10.*m,70.*m,4.],[30.*m,70.*m,4.],[10.*m,90.*m,4.]],[130,77,59],12).unwrap();
+   mesh.roof_triangle([[40.*m,70.*m,4.],[60.*m,70.*m,34.],[40.*m,90.*m,4.]],[130,77,59],12).unwrap();
+   mesh.roof_triangle([[70.*m,70.*m,4.],[90.*m,70.*m,4.],[70.*m,90.*m,4.]],[91,153,167],12).unwrap();
+   mesh.set_material_surface(10,Some(MaterialSurface{kind:BuildingMaterial::Glass,uv:[[0.;2];3],repeat_m:4.,strength:1.,night_emission:NightEmission::Off}));
+   mesh.add_foliage(Triangle{vertices:[[100.*m,70.*m,4.],[120.*m,70.*m,4.],[100.*m,90.*m,4.]],color:[61,108,76],order:13,lit:true,shadow:false},[[0.,0.],[1.,0.],[0.,1.]]).unwrap();
+   mesh.triangle([[140.*m,70.*m,0.],[160.*m,70.*m,0.],[140.*m,70.*m,4.]],[110,114,106],12,true).unwrap();
+   mesh
+  };
+  let protect=|order|matches!(order,6|7);
+  let mut winter=make();let mut autumn=make();
+  let plain=make();
+  let before=render(&plain,rect,camera,[0;3]).unwrap();
+  assert_eq!(winter.apply_mapped_season(0,protect),0);
+  assert_eq!(render(&winter,rect,camera,[0;3]).unwrap().rgba,before.rgba);
+  assert_eq!(winter.apply_mapped_season(3,protect),8);
+  assert_eq!(autumn.apply_mapped_season(2,protect),5);
+  for (i,original) in plain.triangles().iter().enumerate(){
+   for changed in [&winter,&autumn]{
+    let t=&changed.triangles()[i];
+    assert_eq!((t.vertices,t.order,t.lit,t.shadow),(original.vertices,original.order,original.lit,original.shadow));
+    assert_eq!(changed.ground_profile(i),plain.ground_profile(i));
+    assert_eq!(changed.is_roof(i),plain.is_roof(i));
+    assert_eq!(changed.foliage_uv(i),plain.foliage_uv(i));
+    assert_eq!(changed.material_surface(i),plain.material_surface(i));
+   }
+   if [5,6,7,10,12].contains(&i){
+    assert_eq!(winter.triangles()[i].color,original.color);
+    assert_eq!(autumn.triangles()[i].color,original.color);
+   }
+  }
+  assert!(winter.triangles()[8].color[2]>winter.triangles()[9].color[2],"flatter roof catches more illustrative snow");
+  assert!(autumn.triangles()[0].color[0]>autumn.triangles()[0].color[1],"autumn canopy warms");
+  assert_ne!(render(&winter,rect,camera,[0;3]).unwrap().rgba,before.rgba);
+ }
+
  use super::*;
  #[test]fn full_source_raster_capacity_is_byte_bounded_and_keeps_all_faces(){
    let limit=MAX_TRIANGLES+17;

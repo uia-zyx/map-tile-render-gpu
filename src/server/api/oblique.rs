@@ -263,6 +263,10 @@ pub(super) async fn tile(State(app):State<Shared>,AxPath((z,x,y)):AxPath<(u8,u32
  let material_stamp=backend.material_identity(&app,&ids).map_err(fail)?;
  let local_lamps=light==r::Lighting::Night&&z>=map_tile_render_gpu::engine::oblique_raytrace::STREET_LIGHT_MIN_ZOOM&&ids.iter().any(|&i|app.layers[i].cfg.style.scene3d.as_ref().and_then(|s|s.assets.as_ref()).is_some_and(|a|a.asset==map_tile_render_gpu::engine::scene_assets::Asset::Streetlight&&z>=a.min_zoom));
  let full_source=ids.iter().any(|&i|app.layers[i].cfg.style.scene3d.as_ref().is_some_and(|s|s.source_detail));
+ // Only complete-source synthetic material scenes have the face semantics
+ // required for classified seasonal albedo. Real imagery and legacy
+ // render modes retain their existing contract.
+ let mapped_season=full_source&&!real_imagery&&weather.season!=0;
  let dem=tokio::task::spawn_blocking({let project=app.project_slug.clone();let shared=app.shared_dem.clone();let choice=p.dem.clone();move||terrain::select_oblique_dem(project.as_deref(),shared.as_ref(),choice.as_deref())}).await.map_err(|e|fail(e.into()))?.map_err(|_|bad("invalid or unavailable 3D DEM selector"))?;
  // CPU raster lighting and terrain use fixed pixel/per-feature scratch.
  // Keep BVH/local lamps, GPU, GLB and transactional roof displacement on
@@ -282,7 +286,7 @@ pub(super) async fn tile(State(app):State<Shared>,AxPath((z,x,y)):AxPath<(u8,u32
  if real_imagery&&dem.is_none(){return Err(work_limit("3D georeferenced imagery requires a measured DEM"));}
  let render_stamp={use sha2::{Digest,Sha256};let mut h=Sha256::new();h.update(b"physical-dem-v2-flat-preview");h.update(material_stamp);if light==r::Lighting::Night{h.update(b"facade-window-emission-v1");}if local_lamps{h.update(b"street-lamp-direct-v1");if weather.weather==2&&weather.intensity>0{h.update(b"street-lamp-single-scattering-v1");}}if full_source{h.update(b"coarse-canopy-v1-source-reserved-single-tile");h.update(b"full-source-physical-highway-v1");h.update(b"full-source-forest-transaction-v2");h.update(b"mapped-ground-reflectance-v2-cropland");if expanded_cpu{h.update(b"full-source-cpu-physical-work-v2");}}if !light.is_legacy(){h.update(b"solar-directional-water-haze-v1");h.update(p.lighting.as_bytes());}if raytrace{h.update(b"cpu-bvh-photoscan-pbr-v3-foliage-transmission");if light==r::Lighting::Night{h.update(b"ray-night-direct-tint-v1");}h.update([p.shadow,p.shadow_softness,p.ambient]);h.update(p.ray_relief.to_le_bytes());}if real_imagery{h.update(imagery.stamp(&app).map_err(fail)?);if p.imagery_roofs{h.update(b"roof-source-projection-v1");}}
  if geometry_relief_cm>0{h.update(b"supplied-roof-pinned-geometry-relief-v1");h.update([geometry_relief_cm]);h.update(include_bytes!("../../engine/material_assets/roof_tiles-height-ao.png"));h.update(include_bytes!("../../engine/material_assets/concrete_wall_005-height-ao.png"));}
- if planar_coverage{h.update(b"conservative-planar-pixel-area-v1");} update_terrain_stamp(&mut h,dem.as_ref().map(|d|&d.identity));if sensor.mode!=0{h.update(b"synthetic-optical-v5");h.update(sensor.bytes());}h.update(aa_samples.to_le_bytes());if light_options.quality!=0{h.update(b"geometry-lighting-v1");h.update(light_options.bytes());}if weather.active(){h.update(b"volumetric-cloud-v9-continuous-lod-warp");h.update(weather.bytes());h.update([cloud_type as u8]);}let result:[u8;32]=h.finalize().into();result};
+ if planar_coverage{h.update(b"conservative-planar-pixel-area-v1");} update_terrain_stamp(&mut h,dem.as_ref().map(|d|&d.identity));if sensor.mode!=0{h.update(b"synthetic-optical-v5");h.update(sensor.bytes());}h.update(aa_samples.to_le_bytes());if light_options.quality!=0{h.update(b"geometry-lighting-v1");h.update(light_options.bytes());}if mapped_season{h.update(b"mapped-season-albedo-v1");}if weather.active(){h.update(b"volumetric-cloud-v9-continuous-lod-warp");h.update(weather.bytes());h.update([cloud_type as u8]);}let result:[u8;32]=h.finalize().into();result};
  let policy=if imagery.versioned(){composite::final_source_stamp(&app,t,&ids).ok()}else{None};
  let night=light==r::Lighting::Night;let cache_key=key(t,&ids,camera,night,p.fallback_height,render_stamp,policy.and_then(|v|v.stamp));
  let reduced_key=key(t,&ids,camera,night,p.fallback_height,reduced_stamp(render_stamp),policy.and_then(|v|v.stamp));
@@ -380,6 +384,15 @@ pub(super) async fn tile(State(app):State<Shared>,AxPath((z,x,y)):AxPath<(u8,u32
       Err(e)=>return Err(e)
     };
     native_checkpoint(worker_cancel.as_deref())?;
+    // Keep the legacy weather/sensor atmosphere, but replace its global
+    // green-pixel season grading for classified synthetic scenes. All
+    // CPU/WGPU/ray paths consume the same recoloured material mesh.
+    let mut weather=weather;
+    if mapped_season{
+      let changed=mesh.apply_mapped_season(weather.season,|order|palette.get(&order).is_some_and(|m|matches!(m.kind,MaterialKind::Water|MaterialKind::Asphalt|MaterialKind::Unlit)));
+      weather.season=0;
+      tracing::debug!(target:"map_tile_render_gpu::oblique",request_id,changed,"classified synthetic seasonal albedo applied");
+    }
     let relief_report=if geometry_relief_cm>0{oblique_displacement::apply(&mut mesh,z,geometry_relief_cm)?}else{ReliefReport::default()};
     native_checkpoint(worker_cancel.as_deref())?;
     let render_started=Instant::now();let rect=r::TileRect::new(z,view.x,view.y,view.span())?.with_halo(extra_halo as u8)?;if light_options.quality!=0||!light.is_legacy(){mesh.clear_flat_shadow_geometry();}

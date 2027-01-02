@@ -274,6 +274,7 @@ jobs:
       - run: /usr/bin/python3 tests/oblique_http_smoke.py target/debug/map-tile-render-gpu "$RUNNER_TEMP/oblique-http"
       - run: /usr/bin/python3 tests/oblique_flat_source_http_smoke.py target/debug/map-tile-render-gpu "$RUNNER_TEMP/oblique-flat-source-http"
       - run: /usr/bin/python3 tests/oblique_planar_coverage_http_smoke.py target/debug/map-tile-render-gpu
+      - run: /usr/bin/python3 tests/oblique_mapped_season_http_smoke.py target/debug/map-tile-render-gpu
       - run: /usr/bin/python3 tests/oblique_cpu_dem_capacity_http_smoke.py target/debug/map-tile-render-gpu "$RUNNER_TEMP/oblique-cpu-dem-capacity"
       - name: Experimental 3D PBR native software Vulkan HTTP oracle
         run: |
