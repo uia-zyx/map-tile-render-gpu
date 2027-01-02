@@ -44,13 +44,15 @@ jobs:
           build-args: |
             MAP_BLENDER_SUPPORT=1
             MAP_DUCKDB_SUPPORT=0
-          cache-from: type=gha,scope=rustmap-default-linux-amd64-v1
+          cache-from: |
+            type=gha,scope=rustmap-blender-preview-v1
+            type=gha,scope=rustmap-default-linux-amd64-v1
           cache-to: type=gha,scope=rustmap-blender-preview-v1,mode=max,ignore-error=true
       - name: Actual tokenless Blender XYZ and preview in the container
         shell: bash
         run: |
           set -euo pipefail
-          container=$(docker run -d -p 127.0.0.1::8080 -e MAP_RENDERER=cpu -e MAP_REQUIRE_HARDWARE_GPU=0 -e MAP_OBLIQUE_BACKEND=cpu -e MAP_AI_ENABLE=0 -e MAP_BLENDER_ENABLE=1 -e MAP_BLENDER_EXECUTABLE=/opt/blender/blender -e MAP_BLENDER_TRUSTED_PEER=auto-docker-gateway -e MAP_BLENDER_TIMEOUT_SECS=180 rustmap-blender-ci:local)
+          container=$(docker run -d -p 127.0.0.1::8080 -e MAP_RENDERER=cpu -e MAP_REQUIRE_HARDWARE_GPU=0 -e MAP_OBLIQUE_BACKEND=cpu -e MAP_AI_ENABLE=0 -e MAP_PROJECTS_DIR=/app/projects -e MAP_BLENDER_ENABLE=1 -e MAP_BLENDER_EXECUTABLE=/opt/blender/blender -e MAP_BLENDER_TRUSTED_PEER=auto-docker-gateway -e MAP_BLENDER_TIMEOUT_SECS=180 rustmap-blender-ci:local)
           trap 'docker logs "$container" 2>&1 | tail -100; docker rm -f "$container" >/dev/null' EXIT
           address=$(docker port "$container" 8080/tcp)
           test "${address#127.0.0.1:}" != "$address"
