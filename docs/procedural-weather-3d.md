@@ -27,3 +27,9 @@ Parameters available for both XYZ and full-screen Blender PNG:
 | `weather_intensity` | 50 | 0–100 | multiplier of extinction / cloud coverage; zero is clear |
 
 For example, `renderer=cycles&weather=fog&weather_intensity=85&fog_height_m=65&fog_visibility_m=160` places dense low fog over actual terrain; `weather=cloudy&cloud_type=cumulus&fog_height_m=650&fog_visibility_m=1000&weather_anisotropy=80` gives clouds above a faint aerosol layer and allows physically lit shadow/scattering structures when the solar direction and camera are suitable. It does not paint artificial shafts or guarantee them for every view. Rain and snow retain the existing synthetic falling-particle effect after Blender's volumetric shading. Sensor haze is a separate optical simulation. The seasonal selector changes surface materials alone, so winter snow cover and falling snow remain independent.
+
+### Online NASA GIBS basemap
+
+The existing basemap tab reads the provider's daily WMS time dimensions for Terra MODIS, Aqua MODIS and NOAA-20/21 VIIRS. Automatic selection uses the newest advertised date, preferring the finer nominal source if several dates tie. Manual selection exposes recent published dates (and historical dates within the advertised intervals). The selected image may be cloudy or missing over a particular region; empty imagery is not attached. The square-pixel WMS envelope may extend by less than one source-grid cell to cover the full viewport without altering georeferencing. Imagery has nominal resolution 250–375 m, not building-level detail.
+
+For an operator-managed enterprise proxy only, the renderer accepts `MAP_NASA_HTTPS_PROXY` (HTTP/HTTPS proxy URL, no request-supplied values) and optionally `MAP_NASA_CA_BUNDLE` (PEM CA bundle path inside the container). TLS verification remains enabled; NASA requests are restricted to the fixed, allowlisted HTTPS WMS endpoint without redirects. By default neither is configured.

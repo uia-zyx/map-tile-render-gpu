@@ -10,8 +10,45 @@ use map_tile_render_gpu::engine::oblique_weather::{self,WeatherOptions,CloudType
 use map_tile_render_gpu::engine::oblique_displacement::{self,ReliefReport};
 #[derive(Deserialize)]
 #[serde(default,deny_unknown_fields)]
-pub(super) struct Params { renderer:String,blender_device:Option<String>,blender_samples:Option<u16>,blender_denoise:bool,blender_advanced:Option<String>,blender_light:String,sun_azimuth:Option<u16>,sun_elevation:Option<u8>,sun_strength:u16,artificial_light:u16,sky_model:String,sky_strength:u16,sky_air:u16,sky_dust:u16,ray_relief:u16,geometry_relief_cm:u8,tilt:u8,azimuth:u16,lighting:String,fallback_height:u16,layers:Option<String>,dem:Option<String>,mesh_revision:Option<String>,sensor:String,gsd_cm:u16,blur:u8,haze:u8,noise:u8,noise_kind:u8,imagery:Option<String>,imagery_opacity:u8,imagery_blend:String,imagery_roofs:bool,quality:String,light_quality:u8,ambient:u8,ao:u8,shadow:u8,shadow_softness:u8,motion:u8,motion_angle:u16,weather:String,cloud_type:String,weather_intensity:u8,fog_height_m:u16,fog_visibility_m:u16,weather_anisotropy:u8,season:String,weather_seed:u32,gsd_latitude:Option<f64>,contrast:u16,exposure:i16,saturation:u16,gamma:u16,shadows:i16,highlights:i16,viewport_bbox:Option<String>,viewport_width:Option<u32>,viewport_height:Option<u32> }
-impl Default for Params{fn default()->Self {Self{renderer:"auto".into(),blender_device:None,blender_samples:None,blender_denoise:false,blender_advanced:None,blender_light:"preset".into(),sun_azimuth:None,sun_elevation:None,sun_strength:100,artificial_light:100,sky_model:"uniform".into(),sky_strength:100,sky_air:100,sky_dust:100,ray_relief:100,geometry_relief_cm:0,tilt:45,azimuth:135,lighting:"day".into(),fallback_height:10,layers:None,dem:None,mesh_revision:None,sensor:"none".into(),gsd_cm:100,blur:2,haze:8,noise:3,noise_kind:1,imagery:None,imagery_opacity:100,imagery_blend:"normal".into(),imagery_roofs:false,quality:"auto".into(),light_quality:0,ambient:50,ao:60,shadow:70,shadow_softness:2,motion:0,motion_angle:0,weather:"clear".into(),cloud_type:"auto".into(),weather_intensity:50,fog_height_m:100,fog_visibility_m:160,weather_anisotropy:35,season:"summer".into(),weather_seed:1,gsd_latitude:None,contrast:100,exposure:0,saturation:100,gamma:100,shadows:0,highlights:0,viewport_bbox:None,viewport_width:None,viewport_height:None}}}
+pub(super) struct Params { water_style:Option<String>,water_roughness:Option<u16>,water_waves:Option<u16>,water_shelf_m:Option<u16>,water_shallow_mix:Option<u16>,renderer:String,blender_device:Option<String>,blender_samples:Option<u16>,blender_denoise:bool,blender_advanced:Option<String>,blender_light:String,sun_azimuth:Option<u16>,sun_elevation:Option<u8>,sun_strength:u16,artificial_light:u16,sky_model:String,sky_strength:u16,sky_air:u16,sky_dust:u16,ray_relief:u16,geometry_relief_cm:u8,tilt:u8,azimuth:u16,lighting:String,fallback_height:u16,layers:Option<String>,dem:Option<String>,mesh_revision:Option<String>,sensor:String,gsd_cm:u16,blur:u8,haze:u8,noise:u8,noise_kind:u8,imagery:Option<String>,imagery_opacity:u8,imagery_blend:String,imagery_roofs:bool,quality:String,light_quality:u8,ambient:u8,ao:u8,shadow:u8,shadow_softness:u8,motion:u8,motion_angle:u16,weather:String,cloud_type:String,weather_intensity:u8,fog_height_m:u16,fog_visibility_m:u16,weather_anisotropy:u8,season:String,weather_seed:u32,gsd_latitude:Option<f64>,contrast:u16,exposure:i16,saturation:u16,gamma:u16,shadows:i16,highlights:i16,viewport_bbox:Option<String>,viewport_width:Option<u32>,viewport_height:Option<u32> }
+impl Default for Params{fn default()->Self {Self{water_style:None,water_roughness:None,water_waves:None,water_shelf_m:None,water_shallow_mix:None,renderer:"auto".into(),blender_device:None,blender_samples:None,blender_denoise:false,blender_advanced:None,blender_light:"preset".into(),sun_azimuth:None,sun_elevation:None,sun_strength:100,artificial_light:100,sky_model:"uniform".into(),sky_strength:100,sky_air:100,sky_dust:100,ray_relief:100,geometry_relief_cm:0,tilt:45,azimuth:135,lighting:"day".into(),fallback_height:10,layers:None,dem:None,mesh_revision:None,sensor:"none".into(),gsd_cm:100,blur:2,haze:8,noise:3,noise_kind:1,imagery:None,imagery_opacity:100,imagery_blend:"normal".into(),imagery_roofs:false,quality:"auto".into(),light_quality:0,ambient:50,ao:60,shadow:70,shadow_softness:2,motion:0,motion_angle:0,weather:"clear".into(),cloud_type:"auto".into(),weather_intensity:50,fog_height_m:100,fog_visibility_m:160,weather_anisotropy:35,season:"summer".into(),weather_seed:1,gsd_latitude:None,contrast:100,exposure:0,saturation:100,gamma:100,shadows:0,highlights:0,viewport_bbox:None,viewport_width:None,viewport_height:None}}}
+/// Global, request-local optical water styles for Blender only. Fixed-point
+/// parameters avoid NaN/float ambiguity, and never edit saved layer styles.
+pub(super) const WATER_STYLES:[&str;7]=["source","calm","breeze","wind","coastal","offshore","custom"];
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+struct WaterOverride{style:&'static str, roughness:u16,waves:u16,shelf_m:u16,shallow_mix:u16}
+impl WaterOverride{
+ fn apply(self,mut material:PbrMaterial)->PbrMaterial{
+  if material.kind==MaterialKind::Water{
+   material.roughness=f32::from(self.roughness)/100.;
+   material.normal_strength=f32::from(self.waves)/100.;
+   material.water_shelf_m=Some(f32::from(self.shelf_m));
+   material.water_shallow_mix=Some(f32::from(self.shallow_mix)/100.);
+  }
+  material
+ }
+}
+impl Params{
+ fn has_water_settings(&self)->bool{self.water_style.is_some()||self.water_roughness.is_some()||self.water_waves.is_some()||self.water_shelf_m.is_some()||self.water_shallow_mix.is_some()}
+ fn water_override(&self)->ApiResult<Option<WaterOverride>>{
+  let manual=[self.water_roughness,self.water_waves,self.water_shelf_m,self.water_shallow_mix];
+  let style=self.water_style.as_deref().unwrap_or("source");
+  let (style,roughness,waves,shelf_m,shallow_mix)=match style{
+   "source" if manual.iter().all(Option::is_none)=>return Ok(None),
+   "calm" if manual.iter().all(Option::is_none)=>("calm",8,0,520,100),
+   "breeze" if manual.iter().all(Option::is_none)=>("breeze",12,32,520,100),
+   "wind" if manual.iter().all(Option::is_none)=>("wind",23,100,520,90),
+   "coastal" if manual.iter().all(Option::is_none)=>("coastal",18,42,1200,100),
+   "offshore" if manual.iter().all(Option::is_none)=>("offshore",22,70,0,0),
+   "custom"=>match manual{
+    [Some(r),Some(w),Some(s),Some(m)] if r<=100&&w<=400&&s<=2000&&m<=100=>("custom",r,w,s,m),
+    _=>return Err(bad("Custom water requires roughness 0..100, waves 0..400, optical shelf 0..2000m and shallow mix 0..100")),
+   },
+   _=>return Err(bad("Invalid water style; manual fields are allowed only with water_style=custom")),
+  };
+  Ok(Some(WaterOverride{style,roughness,waves,shelf_m,shallow_mix}))
+ }
+}
 static COLD:std::sync::OnceLock<tokio::sync::Mutex<()>>=std::sync::OnceLock::new();
 const VERSION:u8=19;
 #[derive(Clone)]
@@ -252,6 +289,7 @@ pub(super) async fn tile(State(app):State<Shared>,AxPath((z,x,y)):AxPath<(u8,u32
   let t=viewport.as_ref().map_or(t,|v|v.tile);
   return blender_tile(app,t,p,camera,&headers,peer,viewport).await;
  }
+ if p.has_water_settings(){return Err(bad("Global water styles require Blender Cycles or Eevee"));}
  if p.blender_advanced.is_some(){return Err(bad("Blender advanced settings require Blender renderer"));}
  if viewport.is_some(){return Err(bad("Whole-screen 3D rendering requires Blender"));
  }
@@ -490,6 +528,7 @@ pub(super) async fn tile(State(app):State<Shared>,AxPath((z,x,y)):AxPath<(u8,u32
 /// Same saved layers and authorized source geometry as PNG, not a tilted raster.
 /// Native source/export and Blender rendering use separate worker leases.
 async fn blender_tile(app:Shared,t:Tile,mut p:Params,camera:r::Camera,headers:&axum::http::HeaderMap,peer:std::net::SocketAddr,viewport:Option<super::blender::ViewportWindow>)->ApiResult<Response>{
+ let water_override=p.water_override()?;
  let light=r::Lighting::from_name(&p.lighting).map_err(bad)?;
  if p.geometry_relief_cm>oblique_displacement::MAX_RELIEF_CM{return Err(bad("geometry_relief_cm must be 0..30"))}
  let reference_lat=p.gsd_latitude.or(app.view.map(|v|v.lat)).unwrap_or(0.);
@@ -499,6 +538,7 @@ async fn blender_tile(app:Shared,t:Tile,mut p:Params,camera:r::Camera,headers:&a
  let cloud=CloudType::from_name(&p.cloud_type).map_err(bad)?;
  let ids=layer_ids(&app,&p,t.z)?;
  let imagery=oblique_imagery::select(&app,p.imagery.as_deref(),p.imagery_opacity,&p.imagery_blend,t.z)?;
+ if water_override.is_some()&&!imagery.empty(){return Err(bad("Global water styles require synthetic surfaces without measured imagery"));}
  let mapped_season=if weather.season!=0&&imagery.empty()&&ids.iter().any(|&i|app.layers[i].cfg.style.scene3d.as_ref().is_some_and(|s|s.source_detail)){let season=weather.season;weather.season=0;season}else{0};
  let rect=r::TileRect::new(t.z,t.x,t.y,t.span()).map_err(bad)?.with_halo(sensor.required_halo(t.z)).map_err(bad)?;
  let lighting=LightingOptions{quality:p.light_quality,ambient:p.ambient,ao:p.ao,shadow:p.shadow,softness:p.shadow_softness}.validate().map_err(bad)?;
@@ -513,7 +553,8 @@ async fn blender_tile(app:Shared,t:Tile,mut p:Params,camera:r::Camera,headers:&a
  p.renderer="raster".into();p.blender_advanced=None;
  let response=live_impl(app.clone(),t.z,t.x,t.y,"model.glb".into(),p,Some((camera,light,rect.halo,mapped_season,illumination)),Some(t)).await?;
  checkpoint()?;
- let output=super::blender::xyz_render(&app,t,ids.clone(),response,&settings).await?;
+ let mut output=super::blender::xyz_render(&app,t,ids.clone(),response,&settings).await?;
+ output.headers_mut().insert("x-map-3d-water-style",water_override.map_or("source",|w|w.style).parse().unwrap());
  if generation!=app.source_cache.final_cache_generation()||stamp!=composite::final_source_stamp(&app,t,&ids).ok(){return Err(ApiError(StatusCode::CONFLICT,"3D source revised; retry tile".into()))}
  if let Some(window)=viewport{super::blender::crop_viewport(output,window).await}else{Ok(output)}
 }
@@ -525,6 +566,8 @@ async fn live_impl(app:Shared,z:u8,x:u32,y:u32,file:String,p:Params,projected:Op
  if request_guard::public_viewer_enabled(){return Err(disabled())}
  checkpoint()?;
  if !matches!(p.renderer.as_str(),"raster"|"auto"){return Err(bad("external or ray renderers are available only for server PNG tiles, not live GLB"));}
+ if projected.is_none()&&p.has_water_settings(){return Err(bad("Global water styles require projected Blender PNG, not Live 3D"));}
+ let water_override=p.water_override()?;
  if p.geometry_relief_cm!=0&&projected.is_none(){return Err(bad("experimental synthetic geometry relief is available only for server PNG tiles"));}
  if p.cloud_type!="auto"&&projected.is_none(){return Err(bad("explicit cloud type is available only for server PNG tiles"));}
  if !matches!(file.as_str(),"model.glb"|"tileset.json"){return Err(bad("unknown live 3D resource"))}
@@ -547,7 +590,7 @@ async fn live_impl(app:Shared,z:u8,x:u32,y:u32,file:String,p:Params,projected:Op
   // tile into a multi-kilometre query. Use an explicitly local shadow
   // horizon (1000 ground metres, or full bounded structure projection if
   // greater); very distant terrain shadows are an approximation.
-  let water_shelf=ids.iter().filter_map(|&i|app.layers[i].cfg.style.scene3d.as_ref().and_then(|s|s.material)).filter(|m|m.kind==MaterialKind::Water&&m.shallow_mix()>0.).map(|m|m.optical_shelf_m()).fold(0.,f64::max);
+  let water_shelf=ids.iter().filter_map(|&i|app.layers[i].cfg.style.scene3d.as_ref().and_then(|s|s.material)).filter(|m|m.kind==MaterialKind::Water).map(|m|water_override.map_or(m,|w|w.apply(m))).filter(|m|m.shallow_mix()>0.).map(|m|m.optical_shelf_m()).fold(0.,f64::max);
   let local_shadow=r::mercator_height(1000f64.max(water_shelf),b[1].abs().max(b[3].abs())+10_000.);
   let direction=illumination.shadow_direction();let slope=direction[0].hypot(direction[1])/direction[2];
   (if camera.tilt==0{(local_shadow.max(max_h*slope)/r::metres_per_pixel(z))+32.}else if let Some(profile)=profile{(profile.max_relative_projected_m+profile.max_structure_projected_m)*(f64::from(camera.tilt).to_radians().tan()+slope.max(1.54)*2.)/r::metres_per_pixel(z)+128.}else{max_h*(f64::from(camera.tilt).to_radians().tan()+slope)/r::metres_per_pixel(z)+256.})+f64::from(halo)
@@ -604,7 +647,7 @@ async fn live_impl(app:Shared,z:u8,x:u32,y:u32,file:String,p:Params,projected:Op
   if terrain_grid.is_some(){material_palette.insert(0,PbrMaterial::preset(MaterialKind::Ground));}
   for (_,style,_,order) in &scenes{
    if let Some(opts)=&style.scene3d{
-    if let Some(m)=opts.material{material_palette.insert(*order,m);}
+    if let Some(m)=opts.material{material_palette.insert(*order,water_override.map_or(m,|w|w.apply(m)));}
     else if matches!(opts.role,Role::Building|Role::Tree|Role::Ground){
      material_palette.insert(*order,PbrMaterial::preset(match opts.role{Role::Building=>MaterialKind::Masonry,Role::Tree=>MaterialKind::Grass,_=>MaterialKind::Ground}));
     }
@@ -663,6 +706,28 @@ fn percent_encode_layers(s:&str)->String{let mut o=String::new();for b in s.byte
 #[cfg(test)]
 mod overview_coverage_tests{
  use super::*;
+ #[test]fn water_styles_validate_and_override_only_water(){
+  assert!(Params::default().water_override().ok().flatten().is_none());
+  for (style,expected) in [("calm",[8,0,520,100]),("breeze",[12,32,520,100]),("wind",[23,100,520,90]),("coastal",[18,42,1200,100]),("offshore",[22,70,0,0])]{
+   let p=Params{water_style:Some(style.into()),..Default::default()};
+   let w=p.water_override().ok().flatten().expect("valid preset");
+   assert_eq!([w.roughness,w.waves,w.shelf_m,w.shallow_mix],expected);
+   let water=w.apply(PbrMaterial::preset(MaterialKind::Water));assert!(water.validate().is_ok());
+   assert_eq!(water.water_shelf_m,Some(f32::from(expected[2])));
+   assert_eq!(water.normal_strength,f32::from(expected[1])/100.);
+   let land=PbrMaterial::preset(MaterialKind::Ground);
+   assert_eq!(serde_json::to_value(w.apply(land)).unwrap(),serde_json::to_value(land).unwrap());
+  }
+  let custom=Params{water_style:Some("custom".into()),water_roughness:Some(0),water_waves:Some(400),water_shelf_m:Some(2000),water_shallow_mix:Some(0),..Default::default()};
+  let w=custom.water_override().ok().flatten().unwrap();
+  assert_eq!([w.roughness,w.waves,w.shelf_m,w.shallow_mix],[0,400,2000,0]);
+  assert!(Params{water_style:Some("custom".into()),..Default::default()}.water_override().is_err());
+  assert!(Params{water_style:Some("wind".into()),water_waves:Some(9),..Default::default()}.water_override().is_err());
+  assert!(Params{water_waves:Some(9),..Default::default()}.water_override().is_err());
+  assert!(Params{water_style:Some("bogus".into()),..Default::default()}.water_override().is_err());
+  assert!(Params{water_style:Some("custom".into()),water_roughness:Some(101),water_waves:Some(1),water_shelf_m:Some(1),water_shallow_mix:Some(1),..Default::default()}.water_override().is_err());
+ }
+
  #[test]fn cuda_compute_does_not_imply_3d_graphics(){
   for strict in [false,true]{
    for cuda in [false,true]{

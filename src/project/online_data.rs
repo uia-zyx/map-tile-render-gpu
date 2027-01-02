@@ -4,7 +4,8 @@ use super::*;
 use md5::Md5;
 use sha2::{Digest,Sha256};
 use std::sync::atomic::{AtomicU64,Ordering};
-use std::time::Duration;
+use std::time::{Duration,Instant};
+use std::sync::OnceLock;
 use tokio::{io::AsyncWriteExt,sync::watch};
 use crate::project_upload::{self,Format};
 
@@ -72,6 +73,16 @@ const fn osm(id:&'static str,title_ru:&'static str,title_en:&'static str,url:&'s
 const GIBS:Dataset=Dataset{id:"nasa-gibs-modis-terra",title_ru:"NASA MODIS Terra · цветной снимок",title_en:"NASA MODIS Terra · true color",provider:"NASA EOSDIS GIBS",kind:"regional_geotiff",
     url:"https://gibs.earthdata.nasa.gov/wms/epsg3857/best/wms.cgi",source_url:"https://nasa-gibs.github.io/gibs-api-docs/",license:"NASA Earth science data",license_url:"https://nasa-gibs.github.io/gibs-api-docs/",
     attribution:"Imagery provided by NASA Global Imagery Browse Services (GIBS), ESDIS; Terra MODIS true color",limit_bytes:8*MIB,checksum:None};
+const GIBS_AQUA:Dataset=Dataset{id:"nasa-gibs-modis-aqua",title_ru:"NASA MODIS Aqua · цветной снимок",title_en:"NASA MODIS Aqua · true color",attribution:"Imagery provided by NASA GIBS, ESDIS; Aqua MODIS true color",..GIBS};
+const GIBS_NOAA20:Dataset=Dataset{id:"nasa-gibs-viirs-noaa20",title_ru:"NASA VIIRS NOAA-20 · цветной снимок",title_en:"NASA VIIRS NOAA-20 · true color",attribution:"Imagery provided by NASA GIBS, ESDIS; NOAA-20 VIIRS true color",..GIBS};
+const GIBS_NOAA21:Dataset=Dataset{id:"nasa-gibs-viirs-noaa21",title_ru:"NASA VIIRS NOAA-21 · цветной снимок",title_en:"NASA VIIRS NOAA-21 · true color",attribution:"Imagery provided by NASA GIBS, ESDIS; NOAA-21 VIIRS true color",..GIBS};
+const GIBS_LAYERS:&[(Dataset,&str,u32)]=&[
+    (GIBS_AQUA,"MODIS_Aqua_CorrectedReflectance_TrueColor",250),
+    (GIBS,"MODIS_Terra_CorrectedReflectance_TrueColor",250),
+    (GIBS_NOAA20,"VIIRS_NOAA20_CorrectedReflectance_TrueColor",375),
+    (GIBS_NOAA21,"VIIRS_NOAA21_CorrectedReflectance_TrueColor",375),
+];
+fn gibs_layer(id:&str)->Option<(Dataset,&'static str,u32)>{GIBS_LAYERS.iter().copied().find(|(d,_,_)|d.id==id)}
 const DATASETS:&[Dataset]=&[
     earth("earth-coastline","Береговая линия мира","World coastlines","https://raw.githubusercontent.com/nvkelso/natural-earth-vector/v5.1.2/geojson/ne_110m_coastline.geojson",Some("851f581ff5ffb844deed8ae1a9ce22e3c4bb3d74fa342cadb5d8e39b41ae7c3c")),
     earth("earth-countries","Границы стран мира","World countries","https://raw.githubusercontent.com/nvkelso/natural-earth-vector/v5.1.2/geojson/ne_110m_admin_0_countries.geojson",None),
@@ -102,42 +113,107 @@ pub(super) struct Start {dataset_id:String,regional:Option<RegionalRequest>}
 #[serde(deny_unknown_fields)]
 struct RegionalRequest { date:String,bbox:[f64;4] }
 const MERCATOR_HALF:f64=20_037_508.342789244;
-fn regional_dimensions(r:&RegionalRequest)->Result<(u32,u32)>{
-    let b=r.date.as_bytes();
-    ensure!(b.len()==10&&b[4]==b'-'&&b[7]==b'-'&&b.iter().enumerate().all(|(i,c)|i==4||i==7||c.is_ascii_digit()),"invalid imagery date");
-    let year:u32=r.date[0..4].parse()?;let month:u32=r.date[5..7].parse()?;let day:u32=r.date[8..10].parse()?;
-    let leap=year%4==0&&(year%100!=0||year%400==0);
-    let days=match month{1|3|5|7|8|10|12=>31,4|6|9|11=>30,2 if leap=>29,2=>28,_=>0};
-    ensure!(year>=2000&&day>0&&day<=days,"invalid imagery date");
+fn date_parts(date:&str)->Option<(u32,u32,u32)>{
+    let b=date.as_bytes();if b.len()!=10||b[4]!=b'-'||b[7]!=b'-'||!b.iter().enumerate().all(|(i,c)|i==4||i==7||c.is_ascii_digit()){return None;}
+    let y=date[0..4].parse().ok()?;let m=date[5..7].parse().ok()?;let d=date[8..10].parse().ok()?;
+    (y>=2000&&d>0&&d<=days_in_month(y,m)).then_some((y,m,d))
+}
+fn days_in_month(y:u32,m:u32)->u32{match m{1|3|5|7|8|10|12=>31,4|6|9|11=>30,2 if y%4==0&&(y%100!=0||y%400==0)=>29,2=>28,_=>0}}
+fn previous_day(date:&str)->Option<String>{let(y,m,d)=date_parts(date)?;let(y,m,d)=if d>1{(y,m,d-1)}else if m>1{(y,m-1,days_in_month(y,m-1))}else{(y.checked_sub(1)?,12,31)};(y>=2000).then(||format!("{y:04}-{m:02}-{d:02}"))}
+const MAX_RECENT_DATES:usize=60;
+const CAPABILITIES_BYTES:usize=8*1024*1024;
+#[derive(Clone,Serialize,Debug)]
+struct DateRange{start:String,end:String}
+#[derive(Clone,Serialize)]
+struct ImageryAvailability{dataset:Dataset,nominal_m:u32,latest:String,dates:Vec<String>,ranges:Vec<DateRange>}
+fn parse_availability(xml:&str)->Result<Vec<ImageryAvailability>>{
+    ensure!(xml.len()<=CAPABILITIES_BYTES,"imagery capabilities exceeds limit");
+    let doc=roxmltree::Document::parse(xml).context("invalid NASA imagery capabilities")?;
+    let mut results=Vec::new();
+    for (dataset,layer,nominal_m) in GIBS_LAYERS.iter().copied(){
+        let Some(node)=doc.descendants().find(|n|n.has_tag_name("Layer")&&n.children().any(|c|c.has_tag_name("Name")&&c.text()==Some(layer))) else{continue};
+        let Some(dim)=node.children().find(|n|n.has_tag_name("Dimension")&&n.attribute("name")==Some("time")) else{continue};
+        let mut ranges=Vec::new();
+        for period in dim.text().unwrap_or("").split(',').map(str::trim).take(512){
+            let fields=period.split('/').collect::<Vec<_>>();
+            let (start,end)=match fields.as_slice(){[a,b,"P1D"] if date_parts(a).is_some()&&date_parts(b).is_some()&&a<=b=>(*a,*b),[a] if date_parts(a).is_some()=>(*a,*a),_=>continue};
+            ranges.push(DateRange{start:start.to_owned(),end:end.to_owned()});
+        }
+        ranges.sort_by(|a,b|b.end.cmp(&a.end));
+        let mut dates=std::collections::BTreeSet::new();
+        for range in &ranges{
+            let mut day=range.end.clone();
+            // Collect only a bounded recent window per interval, never expand decades.
+            for _ in 0..MAX_RECENT_DATES{if day<range.start{break;}dates.insert(day.clone());let Some(prev)=previous_day(&day) else{break};day=prev;}
+        }
+        let dates=dates.into_iter().rev().take(MAX_RECENT_DATES).collect::<Vec<_>>();
+        if let Some(latest)=dates.first().cloned(){results.push(ImageryAvailability{dataset,nominal_m,latest,dates,ranges});}
+    }
+    ensure!(!results.is_empty(),"NASA daily imagery dates absent");
+    // Newest actual advertised day, then finer native imagery, then catalog order.
+    results.sort_by(|a,b|b.latest.cmp(&a.latest).then(a.nominal_m.cmp(&b.nominal_m)));
+    Ok(results)
+}
+static IMAGERY_DATES:OnceLock<tokio::sync::Mutex<Option<(Instant,Vec<ImageryAvailability>)>>>=OnceLock::new();
+async fn imagery_availability()->Result<Vec<ImageryAvailability>>{
+    let mut cache=IMAGERY_DATES.get_or_init(||tokio::sync::Mutex::new(None)).lock().await;
+    if let Some((at,data))=cache.as_ref(){if at.elapsed()<Duration::from_secs(600){return Ok(data.clone());}}
+    let client=nasa_http_client()?;let mut url=reqwest::Url::parse(GIBS.url)?;
+    url.query_pairs_mut().extend_pairs([("SERVICE","WMS"),("VERSION","1.3.0"),("REQUEST","GetCapabilities")]);
+    let data=tokio::time::timeout(Duration::from_secs(40),async{
+        let mut response=client.get(url).send().await?.error_for_status()?;
+        ensure!(response.status()==reqwest::StatusCode::OK,"NASA capabilities response not OK");
+        let mut bytes=Vec::new();while let Some(chunk)=response.chunk().await?{ensure!(bytes.len()+chunk.len()<=CAPABILITIES_BYTES,"imagery capabilities exceeds limit");bytes.extend_from_slice(&chunk);}
+        parse_availability(std::str::from_utf8(&bytes)?)
+    }).await??;
+    *cache=Some((Instant::now(),data.clone()));Ok(data)
+}
+pub(super) async fn imagery_dates(State(s):State<ProjectStore>,AxPath(key):AxPath<String>)->Reply<Value>{
+    require_active(&s,&key).await?;
+    let sources=imagery_availability().await.map_err(|e|{let code=if let Some(http)=e.downcast_ref::<reqwest::Error>(){if http.is_timeout(){"timeout"}else if http.is_connect(){"connect_or_tls"}else if http.is_status(){"provider_http"}else{"provider_transport"}}else{"invalid_catalog_or_configuration"};tracing::warn!(error_code=code,"NASA imagery date catalog unavailable");ApiError(StatusCode::SERVICE_UNAVAILABLE,"NASA imagery dates unavailable")})?;
+    Ok(Json(json!({"sources":sources})))
+}
+fn regional_grid(r:&RegionalRequest,nominal_m:u32)->Result<(u32,u32,[f64;4])>{
+    ensure!(date_parts(&r.date).is_some(),"invalid imagery date");
     let [x0,y0,x1,y1]=r.bbox;
     ensure!(r.bbox.iter().all(|v|v.is_finite()&&v.abs()<=MERCATOR_HALF)&&x1>x0&&y1>y0,"invalid regional image bounds");
-    // MODIS nominal true color is 250 m at nadir. Avoid pointless resampling up to HD.
-    let lat=((y0+y1)/2.0/6378137.0).sinh().atan();
-    let ground=lat.cos();
-    let raw_width=(x1-x0)*ground/250.0;let raw_height=(y1-y0)*ground/250.0;
+    let lat=((y0+y1)/2.0/6378137.0).sinh().atan();let ground=lat.cos();
+    let raw_width=(x1-x0)*ground/f64::from(nominal_m);let raw_height=(y1-y0)*ground/f64::from(nominal_m);
     let scale=(raw_width.max(raw_height)/1024.0).max(1.0);
-    let width=(raw_width/scale).ceil().clamp(1.0,1024.0) as u32;
-    let height=(raw_height/scale).ceil().clamp(1.0,1024.0) as u32;
-    Ok((width,height))
+    let w=(raw_width/scale).ceil().clamp(1.0,1024.0) as u32;let h=(raw_height/scale).ceil().clamp(1.0,1024.0) as u32;
+    // GIBS WMS enforces square projected pixels and silently pads a mismatched
+    // aspect ratio. Compute that grid explicitly; keep the entire requested extent.
+    let pixel=((x1-x0)/f64::from(w)).max((y1-y0)/f64::from(h));
+    let axis=|lo:f64,hi:f64,n:u32|->Result<(f64,f64)>{let span=pixel*f64::from(n);ensure!(span<=2.0*MERCATOR_HALF+1e-6,"regional padded extent outside world");let min=((lo+hi-span)/2.0).clamp(-MERCATOR_HALF,(MERCATOR_HALF-span).max(-MERCATOR_HALF));Ok((min,min+span))};
+    let (a,c)=axis(x0,x1,w)?;let (b,d)=axis(y0,y1,h)?;
+    Ok((w,h,[a,b,c,d]))
 }
-fn regional_url(r:&RegionalRequest)->Result<reqwest::Url>{
-    let (width,height)=regional_dimensions(r)?;
+fn regional_url(r:&RegionalRequest,dataset:Dataset)->Result<reqwest::Url>{
+    let (_,layer,nominal)=gibs_layer(dataset.id).context("invalid NASA source")?;
+    let (width,height,grid)=regional_grid(r,nominal)?;
     let mut url=reqwest::Url::parse(GIBS.url)?;
-    let bbox=r.bbox.iter().map(|x|x.to_string()).collect::<Vec<_>>().join(",");
+    let bbox=grid.iter().map(|x|x.to_string()).collect::<Vec<_>>().join(",");
     let width=width.to_string();let height=height.to_string();
-    url.query_pairs_mut().extend_pairs([("SERVICE","WMS"),("VERSION","1.3.0"),("REQUEST","GetMap"),("LAYERS","MODIS_Terra_CorrectedReflectance_TrueColor"),("STYLES",""),("CRS","EPSG:3857"),("FORMAT","image/tiff"),("TRANSPARENT","TRUE"),("TIME",r.date.as_str()),("BBOX",bbox.as_str()),("WIDTH",width.as_str()),("HEIGHT",height.as_str())]);
+    url.query_pairs_mut().extend_pairs([("SERVICE","WMS"),("VERSION","1.3.0"),("REQUEST","GetMap"),("LAYERS",layer),("STYLES",""),("CRS","EPSG:3857"),("FORMAT","image/tiff"),("TRANSPARENT","TRUE"),("TIME",r.date.as_str()),("BBOX",bbox.as_str()),("WIDTH",width.as_str()),("HEIGHT",height.as_str())]);
     Ok(url)
 }
-fn verify_regional_metadata(r:&RegionalRequest,meta:&project_upload::DatasetMetadata)->Result<()>{
-    let (width,height)=regional_dimensions(r)?;
+fn verify_regional_metadata(r:&RegionalRequest,dataset:Dataset,meta:&project_upload::DatasetMetadata)->Result<()>{
+    let (_,_,nominal)=gibs_layer(dataset.id).context("invalid NASA source")?;let (width,height,expected)=regional_grid(r,nominal)?;
     let project_upload::DatasetMetadata::Raster{width:w,height:h,bounds_wgs84:b,..}=meta else{anyhow::bail!("regional image is not physical raster")};
     ensure!(*w==u64::from(width)&&*h==u64::from(height),"regional image dimensions differ");
-    let lo=crate::tile::project(&[b[0],b[1]])?;let hi=crate::tile::project(&[b[2],b[3]])?;
-    let actual=[lo[0],lo[1],hi[0],hi[1]];
-    ensure!(actual.iter().zip(r.bbox.iter()).all(|(a,b)|(a-b).abs()<=2.0),"regional image georeference differs");
+    let lo=crate::tile::project(&[b[0],b[1]])?;let hi=crate::tile::project(&[b[2],b[3]])?;let actual=[lo[0],lo[1],hi[0],hi[1]];
+    ensure!(actual.iter().zip(expected.iter()).all(|(a,b)|(a-b).abs()<=2.0),"regional image georeference differs");
+    ensure!(actual[0]<=r.bbox[0]+2.0&&actual[1]<=r.bbox[1]+2.0&&actual[2]>=r.bbox[2]-2.0&&actual[3]>=r.bbox[3]-2.0,"regional image does not cover viewport");
     Ok(())
 }
-fn find_dataset(id:&str)->Option<Dataset>{ if id==GIBS.id{Some(GIBS)}else{DATASETS.iter().copied().find(|d|d.id==id)} }
+async fn verify_regional_content(bytes:&[u8],r:&RegionalRequest,dataset:Dataset)->Result<()>{
+    let (_,_,nominal)=gibs_layer(dataset.id).context("invalid NASA source")?;let (_,_,grid)=regional_grid(r,nominal)?;
+    let temp=tempfile::tempdir()?;let path=temp.path().join("imagery.tif");tokio::fs::write(&path,bytes).await?;
+    let png=crate::sources::raster_tile_uncached(&path,grid,64,None).await?;
+    let image=image::load_from_memory(&png)?.to_rgba8();
+    ensure!(image.pixels().any(|p|p[3]>0&&(p[0]>0||p[1]>0||p[2]>0)),"NASA imagery empty for requested area/date");Ok(())
+}
+fn find_dataset(id:&str)->Option<Dataset>{gibs_layer(id).map(|(d,_,_)|d).or_else(||DATASETS.iter().copied().find(|d|d.id==id))}
 fn snapshot(j:&Job)->Value{j.state.lock().map(|s|s.clone()).unwrap_or_else(|_|json!({"state":"failed","error":"download state unavailable"}))}
 fn terminal(v:&Value)->bool{matches!(v["state"].as_str(),Some("complete"|"failed"|"cancelled"))}
 fn update(j:&Job,v:Value){if let Ok(mut s)=j.state.lock(){*s=v}}
@@ -168,6 +244,18 @@ fn http_client()->Result<reqwest::Client>{
     Ok(reqwest::Client::builder().https_only(true).redirect(reqwest::redirect::Policy::none())
         .no_proxy().connect_timeout(Duration::from_secs(15)).read_timeout(Duration::from_secs(45))
         .timeout(Duration::from_secs(3600)).user_agent("RustMap-Studio/0.1 (operator-requested geodata import)").build()?)
+}
+// A deployment may explicitly configure an HTTPS proxy for the fixed NASA origin.
+// This is operator environment configuration, never a request parameter, and
+// all other curated data remain direct HTTPS with redirects disabled.
+fn nasa_http_client()->Result<reqwest::Client>{
+    let mut builder=reqwest::Client::builder().https_only(true).redirect(reqwest::redirect::Policy::none()).no_proxy()
+        .connect_timeout(Duration::from_secs(15)).read_timeout(Duration::from_secs(45)).timeout(Duration::from_secs(90))
+        .user_agent("RustMap-Studio/0.1 (operator-requested NASA imagery)");
+    if let Ok(value)=std::env::var("MAP_NASA_HTTPS_PROXY"){if !value.is_empty(){let parsed=reqwest::Url::parse(&value).context("invalid NASA proxy configuration")?;ensure!(matches!(parsed.scheme(),"http"|"https")&&parsed.host_str().is_some()&&parsed.username().is_empty()&&parsed.password().is_none()&&parsed.query().is_none()&&parsed.fragment().is_none(),"invalid NASA proxy configuration");builder=builder.proxy(reqwest::Proxy::https(parsed)?);}}
+    // Explicit operator CA for enterprise HTTPS proxies; TLS verification stays on.
+    if let Ok(path)=std::env::var("MAP_NASA_CA_BUNDLE"){if !path.is_empty(){let meta=fs::metadata(&path).context("NASA CA bundle unavailable")?;ensure!(meta.is_file()&&meta.len()<=1024*1024,"NASA CA bundle exceeds limit");let bytes=fs::read(path).context("NASA CA bundle unavailable")?;for cert in reqwest::Certificate::from_pem_bundle(&bytes).context("invalid NASA CA bundle")?{builder=builder.add_root_certificate(cert);}}}
+    Ok(builder.build()?)
 }
 // Geofabrik redirects the latest alias to an immutable dated file.
 // Admit exactly one same-host, same-region, six-digit date substitution.
@@ -277,7 +365,7 @@ fn normalize_earth(bytes:&[u8])->Result<Vec<u8>>{
     Ok(serde_json::to_vec(&doc)?)
 }
 async fn run(s:&ProjectStore,key:&str,d:Dataset,regional:Option<RegionalRequest>,jid:&str,j:&Job,rx:&mut watch::Receiver<bool>)->Result<Option<Value>>{
-    let client=http_client()?;
+    let client=if regional.is_some(){nasa_http_client()?}else{http_client()?};
     let pbf=d.kind=="osm_pbf";
     let dir=if pbf{Some(staging_dir(s,key)?)}else{None};
     let limit=if let Some(dir)=&dir{remaining(dir)?.min(d.limit_bytes).min(free_budget(dir)?)}else{d.limit_bytes};
@@ -293,7 +381,10 @@ async fn run(s:&ProjectStore,key:&str,d:Dataset,regional:Option<RegionalRequest>
         let (response,digest)=tokio::select!{_=rx.changed()=>return Ok(None),v=geofabrik_response(&client,d)=>v?};
         (response,Some(digest))
     }else{
-        let url=if let Some(r)=regional.as_ref(){regional_url(r)?}else{reqwest::Url::parse(d.url)?};
+        let url=if let Some(r)=regional.as_ref(){
+            let availability=tokio::select!{_=rx.changed()=>return Ok(None),v=imagery_availability()=>v?};
+            ensure!(availability.iter().any(|a|a.dataset.id==d.id&&a.ranges.iter().any(|range|range.start<=r.date&&r.date<=range.end)),"NASA imagery date unavailable");
+            regional_url(r,d)?}else{reqwest::Url::parse(d.url)?};
         (tokio::select!{_=rx.changed()=>return Ok(None),r=client.get(url).send()=>r?}.error_for_status()?,None)
     };
     ensure!(res.status()==reqwest::StatusCode::OK,"unexpected download response");
@@ -332,7 +423,8 @@ async fn run(s:&ProjectStore,key:&str,d:Dataset,regional:Option<RegionalRequest>
         // WMS returns a physical EPSG:3857 GeoTIFF. Re-use the exact normal
         // ingestion validator and verify its dimensions/extent independently.
         let result=tokio::select!{_=rx.changed()=>return Ok(None),v=project_upload::validate(Format::Geotiff,bytes.into())=>v?};
-        verify_regional_metadata(r,&result.1)?;
+        verify_regional_metadata(r,d,&result.1)?;
+        tokio::select!{_=rx.changed()=>return Ok(None),v=verify_regional_content(&result.0,r,d)=>v?};
         Some((Format::Geotiff,result))
     }else if d.kind=="raster_zip"{
         ensure!(verified,"curated raster checksum must be verified before extraction");
@@ -384,7 +476,7 @@ pub(super) async fn start(State(s):State<ProjectStore>,AxPath(key):AxPath<String
     require_active(&s,&key).await?;
     let d=find_dataset(&req.dataset_id).ok_or_else(invalid)?;
     let regional=req.regional;
-    if (d.id==GIBS.id)!=regional.is_some()||regional.as_ref().is_some_and(|r|regional_dimensions(r).is_err()){return Err(invalid());}
+    if (d.kind=="regional_geotiff")!=regional.is_some()||regional.as_ref().is_some_and(|r|regional_url(r,d).is_err()){return Err(invalid());}
     let permit=s.inner.online_jobs.permit.clone().try_acquire_owned().map_err(|_|ApiError(StatusCode::TOO_MANY_REQUESTS,"another online dataset download is running"))?;
     let n=NEXT.fetch_add(1,Ordering::Relaxed);let jid=format!("online-{n:016x}");
     let (tx,mut rx)=watch::channel(false);
@@ -407,7 +499,7 @@ pub(super) async fn start(State(s):State<ProjectStore>,AxPath(key):AxPath<String
             Err(e)=>{
                 // Do not expose local host paths or opaque upstream diagnostics.
                 let msg=e.to_string();
-                let code=if msg.contains("provider redirect rejected"){"provider_redirect_rejected"}else if msg.contains("checksum")||msg.contains("SHA-256"){"checksum_failed"}else if msg.contains("limit")||msg.contains("quota"){"resource_limit"}else if msg.contains("already exists"){"already_staged"}else if e.downcast_ref::<reqwest::Error>().is_some(){"provider_unavailable"}else{"invalid_dataset_or_storage"};
+                let code=if msg.contains("NASA imagery date unavailable"){"imagery_date_unavailable"}else if msg.contains("NASA imagery empty"){"imagery_empty"}else if msg.contains("regional image georeference")||msg.contains("regional image dimensions")||msg.contains("regional image does not cover"){"imagery_georeference"}else if msg.contains("NASA imagery dates absent")||msg.contains("imagery capabilities"){"imagery_catalog_unavailable"}else if msg.contains("provider did not return GeoTIFF"){"imagery_format"}else if msg.contains("provider redirect rejected"){"provider_redirect_rejected"}else if msg.contains("checksum")||msg.contains("SHA-256"){"checksum_failed"}else if msg.contains("limit")||msg.contains("quota"){"resource_limit"}else if msg.contains("already exists"){"already_staged"}else if e.downcast_ref::<reqwest::Error>().is_some(){"provider_unavailable"}else{"invalid_dataset_or_storage"};
                 tracing::warn!(dataset=d.id,error_code=code,"online geodata download failed");
                 json!({"id":jid,"dataset_id":d.id,"state":"failed","error_code":code})
             }
@@ -432,16 +524,41 @@ pub(super) async fn start(State(s):State<ProjectStore>,AxPath(key):AxPath<String
     }
     #[test] fn regional_gibs_only_fixed_layer_and_valid_bounds(){
         let r=RegionalRequest{date:"2025-08-01".into(),bbox:[5_000_000.,5_300_000.,5_100_000.,5_400_000.]};
-        let url=regional_url(&r).unwrap();
+        let url=regional_url(&r,GIBS).unwrap();
         assert_eq!(url.host_str(),Some("gibs.earthdata.nasa.gov"));
         let q=url.query_pairs().collect::<HashMap<_,_>>();
         assert_eq!(q["LAYERS"],"MODIS_Terra_CorrectedReflectance_TrueColor");assert_eq!(q["CRS"],"EPSG:3857");assert_eq!(q["FORMAT"],"image/tiff");
-        assert!(regional_dimensions(&r).unwrap().0<=1024);
+        assert!(regional_grid(&r,250).unwrap().0<=1024);
         for date in ["2025-02-29","2025-01-00","2025-13-01","2025-08-01&URL=http://localhost"]{
-            assert!(regional_url(&RegionalRequest{date:date.into(),bbox:r.bbox}).is_err());
+            assert!(regional_url(&RegionalRequest{date:date.into(),bbox:r.bbox},GIBS).is_err());
         }
-        assert!(regional_url(&RegionalRequest{date:r.date.clone(),bbox:[0.,0.,-1.,1.]}).is_err());
+        assert!(regional_url(&RegionalRequest{date:r.date.clone(),bbox:[0.,0.,-1.,1.]},GIBS).is_err());
         assert!(serde_json::from_value::<Start>(json!({"dataset_id":GIBS.id,"regional":{"date":"2025-08-01","bbox":r.bbox,"url":"https://localhost"}})).is_err());
+    }
+    #[test] fn nasa_dates_exclude_gaps_and_choose_latest(){
+        let xml=r#"<WMS_Capabilities xmlns="http://www.opengis.net/wms"><Layer>
+          <Layer><Name>MODIS_Terra_CorrectedReflectance_TrueColor</Name><Dimension name="time" default="2026-12-02">2026-11-01/2026-11-28/P1D,2026-12-01/2026-12-02/P1D</Dimension></Layer>
+          <Layer><Name>MODIS_Aqua_CorrectedReflectance_TrueColor</Name><Dimension name="time">2027-01-01/2027-01-02/P1D</Dimension></Layer>
+          <Layer><Name>VIIRS_NOAA20_CorrectedReflectance_TrueColor</Name><Dimension name="time">2027-01-02</Dimension></Layer>
+          <Layer><Name>untrusted</Name><Dimension name="time">2099-01-01</Dimension></Layer>
+        </Layer></WMS_Capabilities>"#;
+        let r=parse_availability(xml).unwrap();assert_eq!(r.len(),3);assert_eq!(r[0].dataset.id,GIBS_AQUA.id);assert_eq!(r[0].latest,"2027-01-02");
+        let terra=r.iter().find(|a|a.dataset.id==GIBS.id).unwrap();assert_eq!(terra.dates[0],"2026-12-02");assert!(!terra.dates.contains(&"2026-11-30".to_owned()));
+        assert_eq!(previous_day("2024-03-01").as_deref(),Some("2024-02-29"));assert_eq!(previous_day("2025-03-01").as_deref(),Some("2025-02-28"));
+        assert!(parse_availability("<bad/>").is_err());
+    }
+    #[test] fn nasa_grid_covers_uneven_viewport_and_preserves_square_pixels(){
+        let r=RegionalRequest{date:"2027-01-02".into(),bbox:[5285576.603888092,5306922.933928509,5291500.473580194,5311700.248196333]};
+        for (d,layer,nominal) in GIBS_LAYERS.iter().copied(){let(w,h,b)=regional_grid(&r,nominal).unwrap();assert!(b[0]<=r.bbox[0]&&b[1]<=r.bbox[1]&&b[2]>=r.bbox[2]&&b[3]>=r.bbox[3]);assert!(((b[2]-b[0])/f64::from(w)-(b[3]-b[1])/f64::from(h)).abs()<1e-8);let url=regional_url(&r,d).unwrap();assert_eq!(url.query_pairs().find(|(k,_)|k=="LAYERS").unwrap().1,layer);}
+        let small=RegionalRequest{date:r.date,bbox:[0.,0.,1.,0.1]};let(w,h,b)=regional_grid(&small,250).unwrap();assert_eq!((w,h),(1,1));assert!((b[3]-b[1]-1.).abs()<1e-8);
+    }
+    #[tokio::test] async fn nasa_real_recorded_response_roundtrip(){
+        // Optional locally captured public NASA API response plus GeoTIFF.
+        // Not required by offline tests; CI additionally exercises live HTTP.
+        let Ok(dir)=std::env::var("RUSTMAP_NASA_TEST_FIXTURES") else {return};let dir=PathBuf::from(dir);
+        let catalog=parse_availability(&fs::read_to_string(dir.join("capabilities.xml")).unwrap()).unwrap();assert!(!catalog.is_empty());
+        let r:RegionalRequest=serde_json::from_slice(&fs::read(dir.join("request.json")).unwrap()).unwrap();let bytes=fs::read(dir.join("image.tif")).unwrap();
+        let result=project_upload::validate(Format::Geotiff,bytes.into()).await.unwrap();verify_regional_metadata(&r,GIBS_AQUA,&result.1).unwrap();verify_regional_content(&result.0,&r,GIBS_AQUA).await.unwrap();
     }
     #[test] fn only_exact_geofabrik_dated_redirect_is_allowed(){
         let url=reqwest::Url::parse(find_dataset("osm-monaco").unwrap().url).unwrap();

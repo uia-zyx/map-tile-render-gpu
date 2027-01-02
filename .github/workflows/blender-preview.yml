@@ -23,6 +23,7 @@ on:
       - 'tests/blender_ground_material_http_smoke.py'
       - 'tests/blender_water_http_smoke.py'
       - 'tests/blender_water_glint_http_smoke.py'
+      - 'tests/blender_global_water_styles_http_smoke.py'
       - 'tests/blender_road_optical_http_smoke.py'
       - 'src/server/api/blender.rs'
       - 'src/server/project_services/live_projects.rs'
@@ -116,3 +117,5 @@ jobs:
           docker exec "$container" python3 /tmp/oblique_custom_camera_http_smoke.py /usr/local/bin/map-tile-render-gpu /tmp/oblique-custom-camera-proof
           docker cp tests/blender_water_glint_http_smoke.py "$container:/tmp/blender_water_glint_http_smoke.py"
           docker exec "$container" python3 /tmp/blender_water_glint_http_smoke.py /usr/local/bin/map-tile-render-gpu /tmp/blender-water-glint-proof /opt/blender/blender
+          docker cp tests/blender_global_water_styles_http_smoke.py "$container:/tmp/blender_global_water_styles_http_smoke.py"
+          docker exec "$container" python3 /tmp/blender_global_water_styles_http_smoke.py /usr/local/bin/map-tile-render-gpu /tmp/blender-global-water-proof /opt/blender/blender

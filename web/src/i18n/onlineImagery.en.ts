@@ -1,4 +1,18 @@
 export default {
+ 'Цветные ежедневные снимки NASA. Исходная детализация 250–375 м, отдельные дома не видны. Облачность и пропуски возможны.':'Daily NASA true-color imagery. Nominal resolution 250–375 m, individual houses are not visible. Clouds and gaps are possible.',
+ 'Спутник':'Satellite',
+ 'Самый свежий снимок (авто)':'Latest published image (auto)',
+ 'Дата автоматически берётся из актуального каталога NASA (UTC). Для другой даты выберите спутник.':'The date is selected from the current NASA catalog (UTC). Select a satellite to choose another date.',
+ 'Доступные даты (UTC)':'Available dates (UTC)',
+ 'Другая дата…':'Another date…',
+ 'Проверяем даты NASA…':'Checking NASA dates…',
+ 'Обновить список дат':'Refresh available dates',
+ 'Эта дата не опубликована для выбранного спутника. Обновите список дат.':'This date is not published for the selected satellite. Refresh available dates.',
+ 'На этой дате для видимой области нет данных. Выберите другой спутник или дату.':'No data for this area and date. Choose another satellite or date.',
+ 'Поставщик вернул снимок с неверной геопривязкой.':'The provider returned imagery with invalid georeferencing.',
+ 'Каталог дат NASA недоступен. Повторите проверку.':'NASA date catalog unavailable. Try again.',
+ 'Поставщик не вернул GeoTIFF. Попробуйте другую дату.':'The provider did not return GeoTIFF. Try another date.',
+
  'Онлайн-подложка · NASA GIBS':'Online basemap · NASA GIBS',
  'Цветной спутниковый снимок Terra MODIS, исходная детализация около 250 м. На большом зуме он не покажет отдельные дома и деревья; облака и пропуски возможны. Это не HD-снимок.':'Terra MODIS true-color satellite image, nominal source resolution around 250 m. Individual houses and trees are not visible at high zoom; clouds and gaps may occur. This is not an HD image.',
  'Снимок охватывает текущую область. При переходе в другую область загрузите новый снимок.':'The image covers the current area. Download a new image after moving to another area.',

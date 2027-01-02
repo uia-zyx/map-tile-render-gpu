@@ -52,4 +52,15 @@ describe('3D render settings',()=>{
   expect(obliqueParams({...defaultObliqueCamera,geometryReliefCm:20},[]).get('geometry_relief_cm')).toBe('20');
   expect(obliqueParams(defaultObliqueCamera,[]).has('geometry_relief_cm')).toBe(false);
  });
+ it('serializes global water presets and custom settings only in projected synthetic Blender',()=>{
+  const base={...defaultObliqueCamera,renderer:'cycles' as const,water:{style:'wind' as const}};
+  expect(obliqueParams(base,[]).get('water_style')).toBe('wind');
+  expect(obliqueParams({...base,renderer:'eevee'},[]).get('water_style')).toBe('wind');
+  expect(obliqueParams({...base,renderer:'raster'},[]).has('water_style')).toBe(false);
+  expect(obliqueParams({...base,imagery:'auto'},[]).has('water_style')).toBe(false);
+  expect(obliqueParams({...base,water:undefined},[]).has('water_style')).toBe(false);
+  const c={...base,water:{style:'custom' as const,roughness:0,waves:400,shelfM:0,shallowMix:100}};
+  expect(Object.fromEntries(obliqueParams(c,[]))).toMatchObject({water_style:'custom',water_roughness:'0',water_waves:'400',water_shelf_m:'0',water_shallow_mix:'100'});
+  expect(obliqueParams(base,[]).has('water_waves')).toBe(false);
+ });
 });

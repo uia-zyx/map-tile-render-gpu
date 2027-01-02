@@ -1,5 +1,5 @@
 import {describe,it,expect} from 'vitest';
-import {validRegionalRequest,attachOnlineImagery,onlineImageryCredit} from './onlineImagery';
+import {validRegionalRequest,attachOnlineImagery,onlineImageryCredit,newestSource,dateAvailable,type ImageryDates} from './onlineImagery';
 import type {ProjectDraft} from '../types';
 const date='2025-08-01',asset={path:'images/uploads/nasa-gibs-modis-terra-2025-08-01-a1b2c3d4e5f67890.tif',size_bytes:50000};
 const project:ProjectDraft={title:'Map',sources:[],nodes:[]};
@@ -17,6 +17,12 @@ describe('online imagery',()=>{
   expect(attachOnlineImagery(a.draft,asset,date)).toEqual(a);
   expect(onlineImageryCredit(a.draft,a.layerId)).toContain(date);
   expect(onlineImageryCredit(a.draft,'none')).toBe('');
+ });
+ it('selects most recently published source then finer resolution, skips gaps and attaches each allowlisted provider',()=>{
+  const mk=(id:ImageryDates['dataset']['id'],latest:string,nominal_m:number):ImageryDates=>({dataset:{id,title_ru:id,title_en:id,attribution:'NASA',source_url:'https://nasa.gov'},nominal_m,latest,dates:[latest],ranges:[{start:latest,end:latest}]});
+  const terra=mk('nasa-gibs-modis-terra','2026-12-02',250),aqua=mk('nasa-gibs-modis-aqua','2027-01-02',250),noaa=mk('nasa-gibs-viirs-noaa20','2027-01-02',375);
+  expect(newestSource([terra,noaa,aqua])).toBe(aqua);expect(dateAvailable(terra,'2026-12-30')).toBe(false);expect(dateAvailable(aqua,aqua.latest)).toBe(true);
+  for(const s of [terra,noaa,aqua]){const next=attachOnlineImagery(project,{...asset,path:`images/uploads/${s.dataset.id}-${s.latest}-a1b2c3d4e5f67890.tif`},s.latest);expect(onlineImageryCredit(next.draft,next.layerId)).toContain(s.latest);}
  });
  it('does not trust arbitrary URLs or mismatched asset names/dates',()=>{
   for(const path of ['https://localhost/a.tif','images/uploads/nasa-gibs-modis-terra-2025-08-01-not-a-hash.tif','images/uploads/nasa-gibs-modis-terra-2025-08-02-a1b2c3d4e5f67890.tif']){

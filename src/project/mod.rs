@@ -1533,6 +1533,7 @@ pub fn active_storage_router(store: ProjectStore) -> Router {
         .route("/api/projects/{id}/assets/import", post(upload_dataset))
         .route("/api/projects/{id}/assets/inspect", post(inspect_dataset))
         .route("/api/projects/{id}/assets/online",get(online_data::catalog).post(online_data::start))
+        .route("/api/projects/{id}/assets/online/imagery-dates",get(online_data::imagery_dates))
         .route("/api/projects/{id}/assets/online/{jid}",get(online_data::status).delete(online_data::cancel))
         .route("/api/projects/{id}/assets/cog",post(cog_jobs::start))
         .route("/api/projects/{id}/assets/cog/{jid}",get(cog_jobs::status).delete(cog_jobs::cancel))
