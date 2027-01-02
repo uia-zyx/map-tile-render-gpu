@@ -18,11 +18,13 @@ pub const MAX_FULL_SOURCE_RASTER_BYTES: usize = 384 * 1024 * 1024;
 /// DEM staging tails, forest decoration and transient Vec growth. The server
 /// also calculates this after loading all source data under its cold permit.
 pub fn full_source_cpu_mesh_byte_ceiling()->usize{
-    const MIB:usize=1024*1024;
-    match crate::sources::detail_memory(){
-        (Some(total),Some(available))=>(total/16).min(available/6).saturating_mul(MIB),
-        _=>MAX_FULL_SOURCE_RASTER_BYTES,
-    }
+    measured_full_source_cpu_mesh_byte_ceiling().unwrap_or(MAX_FULL_SOURCE_RASTER_BYTES)
+}
+/// A measured budget for exclusive server admission. Unlike the native SDK
+/// fallback, missing measurements never grant expanded capacity.
+pub fn measured_full_source_cpu_mesh_byte_ceiling()->Option<usize>{
+    let (total,available)=crate::sources::detail_memory();
+    Some((total?/16).min(available?/6).saturating_mul(1024*1024))
 }
 const TRIANGLE_STORAGE_BYTES: usize = std::mem::size_of::<Triangle>()
     + 2 * std::mem::size_of::<bool>()

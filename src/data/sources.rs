@@ -77,34 +77,60 @@ fn detail_reject(message:impl Into<String>)->anyhow::Error{
 /// Effective host and cgroup memory, including ancestor limits. Unknown
 /// measurements fall back to the existing shared bounded source pool.
 pub(crate) fn detail_memory()->(Option<usize>,Option<usize>){
-    use std::{fs,path::{Path,Component}};
+    use std::fs;
     let info=fs::read_to_string("/proc/meminfo").unwrap_or_default();
+    let group=fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
+    detail_memory_at(Path::new("/sys/fs/cgroup"),&group,&info)
+}
+fn detail_memory_at(root:&Path,group:&str,info:&str)->(Option<usize>,Option<usize>){
+    use std::{fs,path::Component};
     let mem=|key:&str|info.lines().find_map(|l|l.strip_prefix(key)?.split_whitespace().next()?.parse::<usize>().ok().map(|k|k/1024));
     let mut total=mem("MemTotal:");let mut available=mem("MemAvailable:");
-    let root=Path::new("/sys/fs/cgroup");
-    let group=fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
+    let mut unknown_usage=false;
     let mut scan=|base:&Path,rel:&str|{
         let relative=Path::new(rel.trim_start_matches('/'));
         if relative.components().any(|c|!matches!(c,Component::Normal(_))){return;}
         let mut path=base.join(relative);
         loop{
             for (cap,used) in [("memory.max","memory.current"),("memory.high","memory.current"),("memory.limit_in_bytes","memory.usage_in_bytes")]{
+                // Pair capacity and usage in the SAME cgroup. The usage of
+                // an unlimited ancestor may include unrelated runner jobs.
                 let Some(limit)=fs::read_to_string(path.join(cap)).ok().and_then(|v|v.trim().parse::<u64>().ok()).filter(|v|*v<(1u64<<50)) else{continue};
                 let mib=(limit/1048576)as usize;total=Some(total.map_or(mib,|old|old.min(mib)));
                 if let Some(usage)=fs::read_to_string(path.join(used)).ok().and_then(|v|v.trim().parse::<u64>().ok()){
                     let slack=(limit.saturating_sub(usage)/1048576)as usize;
                     available=Some(available.map_or(slack,|old|old.min(slack)));
-                }
+                }else{unknown_usage=true;}
             }
             if path==base||!path.pop(){break;}
         }
     };
     scan(root,"");
     for l in group.lines(){let mut p=l.splitn(3,':');let _=p.next();let controllers=p.next().unwrap_or("");let rel=p.next().unwrap_or("");
-        if controllers.is_empty(){scan(root,rel);}else if controllers.split(',').any(|v|v=="memory"){scan(&root.join("memory"),rel);}
+        if controllers.is_empty(){scan(root,rel);}else if controllers.split(',').any(|v|v=="memory"){let base=root.join("memory");scan(&base,"");scan(&base,rel);}
     }
-    (total,available)
+    (total,if unknown_usage{None}else{available})
 }
+#[cfg(test)]
+#[test]
+fn detail_memory_matches_capacity_and_usage_at_each_ancestor(){
+    let root=tempfile::tempdir().unwrap();let p=root.path();
+    let put=|dir:&Path,name:&str,value:&str|std::fs::write(dir.join(name),value).unwrap();
+    let info="MemTotal: 16777216 kB\nMemAvailable: 12582912 kB\n";
+    put(p,"memory.max","max");put(p,"memory.current","17179869184");
+    let nested=p.join("runner");std::fs::create_dir(&nested).unwrap();
+    put(&nested,"memory.max","8589934592");put(&nested,"memory.current","1073741824");
+    assert_eq!(detail_memory_at(p,"0::/runner",info),(Some(8192),Some(7168)));
+    put(&nested,"memory.high","4294967296");
+    assert_eq!(detail_memory_at(p,"0::/runner",info),(Some(4096),Some(3072)));
+    put(p,"memory.max","6442450944");put(p,"memory.current","5905580032");
+    assert_eq!(detail_memory_at(p,"0::/runner",info),(Some(4096),Some(512)));
+    std::fs::remove_file(nested.join("memory.current")).unwrap();
+    assert_eq!(detail_memory_at(p,"0::/runner",info),(Some(4096),None));
+    put(p,"memory.max","max");
+    assert_eq!(detail_memory_at(p,"0::/",info),(Some(16384),Some(12288)));
+}
+
 fn detail_pool()->(Arc<tokio::sync::Semaphore>,usize){
     static POOL:OnceLock<(Arc<tokio::sync::Semaphore>,usize)>=OnceLock::new();
     POOL.get_or_init(||{

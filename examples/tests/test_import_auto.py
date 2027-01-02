@@ -101,6 +101,27 @@ class Auto(unittest.TestCase):
         self.assertEqual(band.GetUnitType(),"m");ov=band.GetOverview(0);self.assertLessEqual(ov.XSize*ov.YSize,1_000_000)
         self.assertTrue(np.all(ov.ReadAsArray(60,60,2,2)==222.))
 
+    def test_native_cog_multi_block_without_overviews(self):
+        from osgeo import gdal,osr
+        import numpy as np
+        from regional_data import native_dem_cog
+        gdal.UseExceptions();srs=osr.SpatialReference();srs.ImportFromEPSG(4326)
+        src=self.root/"northern-grid.tif"
+        ds=gdal.GetDriverByName("GTiff").Create(str(src),2400,3600,1,gdal.GDT_Float32,options=["TILED=YES","COMPRESS=DEFLATE"])
+        ds.SetProjection(srs.ExportToWkt());ds.SetGeoTransform((37-1/4800,1/2400,0,55+1/7200,0,-1/3600))
+        band=ds.GetRasterBand(1);band.SetNoDataValue(-32767);band.SetUnitType("m");band.Fill(112.5);band=None;ds=None
+        # First import fits one COG block; expanded region crosses a block
+        # boundary but remains below the one-million-cell overview threshold.
+        for i,bbox in enumerate(([37.5640837,54.1249635,37.689565,54.2525902],
+                                 [37.4465023,54.1249635,37.7170181,54.3118483])):
+            out=self.root/f"native-{i}";work=self.root/f"work-{i}";out.mkdir();work.mkdir()
+            meta=native_dem_cog([str(src)],bbox,out,work)
+            self.assertEqual(meta["overview_count"],0)
+            if i:self.assertGreater(min(meta["grid_size"]),512)
+            ds=gdal.Open(str(out/"dem-native.tif"));self.assertEqual(ds.GetMetadataItem("LAYOUT","IMAGE_STRUCTURE"),"COG")
+            band=ds.GetRasterBand(1);self.assertEqual(band.GetOverviewCount(),0)
+            self.assertTrue(np.all(band.ReadAsArray(40,40,4,4)==112.5));band=None;ds=None
+
     def test_mixed_glo30_glo90_generation_retains_resolution_and_real_values(self):
         from osgeo import gdal,osr
         from regional_data import prepare_dem,DEMObjectMissing,dem_tile_url,sha256

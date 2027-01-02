@@ -105,18 +105,10 @@ pub(super) fn cache_memory_mib()->Option<u64>{ResourceLimit::detect().memory_mib
 /// source retention, other 2D leases and allocator growth. No expanded
 /// budget if effective or available physical RAM cannot be established.
 pub(super) fn full_source_raster_mesh_bytes()->usize{
-    use std::fs;
-    let resources=ResourceLimit::detect();
-    if resources.memory_pressure(){return 0}
-    let Some(total)=resources.memory_mib.map(|m|m.saturating_mul(1048576)) else{return 0};
-    let Some(available)=fs::read_to_string("/proc/meminfo").ok().and_then(|s|s.lines()
-        .find_map(|l|l.strip_prefix("MemAvailable:")?.split_whitespace().next()?.parse::<u64>().ok()))
-        .map(|k|k.saturating_mul(1024)) else{return 0};
-    let usage=["/sys/fs/cgroup/memory.current","/sys/fs/cgroup/memory/memory.usage_in_bytes"].into_iter()
-        .find_map(|p|fs::read_to_string(p).ok()?.trim().parse::<u64>().ok());
-    let cgroup_slack=usage.map_or(if resources.cgroup_seen{0}else{available},|u|total.saturating_sub(u));
-    let bytes=(total/16).min(available/6).min(cgroup_slack/6);
-    usize::try_from(bytes).unwrap_or(usize::MAX).min(map_tile_render_gpu::engine::oblique_raster::full_source_cpu_mesh_byte_ceiling())
+    // Use a single measurement path, with each finite cgroup limit
+    // paired to its own current usage. Comparing host/parent usage with
+    // a child cap (or an unlimited root) spuriously disabled full detail.
+    map_tile_render_gpu::engine::oblique_raster::measured_full_source_cpu_mesh_byte_ceiling().unwrap_or(0)
 }
 #[derive(Clone, Copy, Debug)]
 struct Config { active: usize, queued: usize, wait: Duration, burst: usize, source_fanout: Option<usize>,resources:Option<ResourceLimit> }

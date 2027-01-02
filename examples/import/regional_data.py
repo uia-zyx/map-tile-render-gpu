@@ -740,7 +740,12 @@ def native_dem_cog(paths, bbox, data, work, deadline=None, reserve=0):
         gdal.SetConfigOption("CPL_TMPDIR",str(work))
         output=gdal.Translate(str(target),clipped,format="COG",outputType=gdal.GDT_Float32,
             creationOptions=["COMPRESS=DEFLATE","PREDICTOR=FLOATING_POINT","BLOCKSIZE=512","BIGTIFF=IF_SAFER",
-                "NUM_THREADS=1","OVERVIEWS=IGNORE_EXISTING","OVERVIEW_RESAMPLING=AVERAGE",f"OVERVIEW_COUNT={levels}"],callback=progress)
+                "NUM_THREADS=1",
+                # GDAL 3.10 returns no dataset for IGNORE_EXISTING +
+                # OVERVIEW_COUNT=0 on crops larger than one COG block.
+                # NONE is the explicit zero-overview contract.
+                "OVERVIEWS=IGNORE_EXISTING" if levels else "OVERVIEWS=NONE",
+                "OVERVIEW_RESAMPLING=AVERAGE",f"OVERVIEW_COUNT={levels}"],callback=progress)
         if output is None:raise ValueError("Could not materialize native terrain COG")
         output=None
     finally:
