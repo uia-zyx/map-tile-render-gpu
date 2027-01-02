@@ -119,7 +119,10 @@ try{
  await until('!!document.querySelector(".project-form input[aria-label=\\"Название проекта\\"]")','project creation form');
  await enter('input[aria-label="Название проекта"]','Проверка студии');
  assert.equal(await evaluate(`document.querySelector('input[aria-label="Идентификатор проекта"]')?.value`),'proverka-studii','project ID is generated from Russian title before user override');
+ await enter('input[aria-label="Идентификатор проекта"]','bad/id');
+ assert.ok(await evaluate('document.querySelector(\'input[aria-label="Идентификатор проекта"]\').validity.patternMismatch'),'native HTML pattern rejects an invalid project identifier');
  await enter('input[aria-label="Идентификатор проекта"]',project);
+ assert.ok(await evaluate('document.querySelector(\'input[aria-label="Идентификатор проекта"]\').checkValidity()'),'native HTML pattern accepts a hyphenated project identifier');
  await clickText('.project-form button','Создать и открыть');
  await until('new URLSearchParams(location.search).get("project")==='+JSON.stringify(project)+' && !!document.querySelector(".settings-workspace")','real project activated');
  await nav('Данные');
@@ -150,7 +153,7 @@ try{
 
  await nav('Карта');
  await until('!!document.querySelector(".workspace-map .tree-create")','map hierarchy');
- await evaluate(`(()=>{window.__workspacePuts=[];const original=window.fetch;window.fetch=async (input,init)=>{const entry=String(input)===${JSON.stringify(projectPath)}&&init?.method==='PUT'?{}:null;if(entry)window.__workspacePuts.push(entry);const response=await original(input,init);if(entry){entry.status=response.status;entry.done=true;if(!response.ok)entry.error=(await response.clone().text()).slice(0,200);}return response;};return true;})()`);
+ await evaluate(`(()=>{window.__workspacePuts=[];const original=window.fetch;window.fetch=async (input,init)=>{const entry=String(input)===${JSON.stringify(projectPath)}&&init?.method==='PUT'?{}:null;if(entry)window.__workspacePuts.push(entry);const response=await original(input,init);if(entry){entry.status=response.status;entry.done=true;if(!response.ok)entry.error=(await response.clone().text()).slice(0,200);}if(String(input)===${JSON.stringify(projectPath+'/layers')}&&window.__workspaceHoldLayers){window.__workspaceHoldLayers=false;window.__workspaceLayersHeld=true;await new Promise(resolve=>{window.__workspaceReleaseLayers=resolve;});}return response;};return true;})()`);
  assert.ok(await evaluate('!document.querySelector(".workspace-map select[aria-label=\\"Режим карты\\"]") && !document.querySelector(".workspace-map .project-picker")'));
  async function createGroup(name){await clickText('.tree-create button','Группа');await until('!!document.querySelector('+JSON.stringify(modal)+')','group form');await enter('input[aria-label="Название узла"]',name);await readyCreate();const before=await countPuts();await clickText(modal+' .structure-footer button','Создать группу');await checkPut(before);await until('Array.from(document.querySelectorAll(".tree-group-name")).some(e=>e.textContent.includes('+JSON.stringify(name)+')) && !document.querySelector('+JSON.stringify(modal)+')','group created');}
  await createGroup('Группа A');await createGroup('Группа B');
@@ -263,8 +266,12 @@ try{
  await enter('input[aria-label="Boundary zooming in"]','25000');
  await enter('input[aria-label="Boundary zooming out"]','100000');
  await screenshot('workspace-visibility-scale-en');
+ await evaluate('window.__workspaceLayersHeld=false;window.__workspaceHoldLayers=true;true');
  await readyCreate();await clickText(modal+' .structure-footer button','Save changes');
- await until('!document.querySelector('+JSON.stringify(modal)+')','exact scale mode saved');
+ await until('window.__workspaceLayersHeld===true','delayed real layer refresh after successful save');
+ assert.ok(await evaluate('!!document.querySelector('+JSON.stringify(modal)+') && document.querySelector('+JSON.stringify(modal+' .structure-footer button.primary')+')?.disabled===true'),'keep the editor saving until the authoritative layer list is ready');
+ await evaluate('window.__workspaceReleaseLayers();true');
+ await until('!document.querySelector('+JSON.stringify(modal)+') && Array.from(document.querySelectorAll(".selected-layer-actions button")).some(e=>e.textContent.includes("Properties")&&!e.disabled)','exact scale saved and selected inspector ready');
  let scaleNode=projectNode((await readProject()).nodes,'Точки региона');
  assert.equal(scaleNode.min_scale_denominator,25000);assert.equal(scaleNode.max_scale_denominator,100000);assert.equal(scaleNode.min_zoom,0);assert.equal(scaleNode.max_zoom,22);
  await clickText('.selected-layer-actions button','Properties');

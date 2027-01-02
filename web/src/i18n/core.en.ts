@@ -26,6 +26,8 @@ export default {
   "неизвестная ошибка": "unknown error",
   "Сервер не подтвердил активацию проекта": "Server did not confirm project activation",
   "Изменения сохранены.": "Changes saved.",
+  "Изменения сохранены. Не удалось обновить каталог слоёв.": "Changes saved. Could not refresh the layer catalog.",
+  "Не удалось обновить каталог слоёв.": "Could not refresh the layer catalog.",
   "Выберите активный проект для сохранения": "Select an active project to save",
   "Проект изменился на сервере. Обновите карту и повторите предложение.": "Project changed on the server. Refresh the map and regenerate the proposal.",
   "Сервер не подтвердил сохранение": "Server did not confirm saving",
