@@ -6,7 +6,7 @@ use geojson::{Feature,FeatureCollection,GeoJson,feature::Id};
 use serde::{Deserialize,Serialize};
 use serde_json::{Value,json};
 use std::{path::{Path,PathBuf},sync::{Arc,OnceLock,atomic::{AtomicUsize,Ordering}},time::{Duration,SystemTime},collections::HashSet,process::Stdio};
-use tokio::{io::{AsyncBufReadExt,AsyncReadExt,AsyncWriteExt,BufReader},process::{Child,ChildStdin,ChildStdout,Command},sync::Mutex,time::timeout};
+use tokio::{io::{AsyncBufReadExt,AsyncWriteExt,BufReader},process::{Child,ChildStdin,ChildStdout,Command},sync::Mutex,time::timeout};
 use futures_util::TryStreamExt;
 use sha2::{Sha256,Digest};
 
@@ -90,9 +90,9 @@ async fn click_read_mode(client:&reqwest::Client,url:&reqwest::Url,user:Option<&
 }
 // Shared FlatGeobuf uses the same bounded original-WKB decoder as native
 // source stores. The private GDAL worker opens only this physical driver.
-fn fgb_args(temp:&Path,path:&Path,mode:&str)->std::process::Command{
+fn fgb_args(temp:&Path,mode:&str)->std::process::Command{
  let mut c=std::process::Command::new("/usr/bin/python3");
- c.args(["-I","-c",include_str!("shared_fgb_worker.py"),mode]).arg(path).env_clear()
+ c.args(["-I","-c",include_str!("shared_fgb_worker.py"),mode]).env_clear()
   .env("PATH","/usr/bin:/bin").env("HOME",temp).env("TMPDIR",temp).env("CPL_TMPDIR",temp)
   .env("GDAL_CONFIG_FILE",temp.join("disabled.conf")).env("GDAL_DRIVER_PATH","disable")
   .env("GDAL_PAM_ENABLED","NO").env("GDAL_DISABLE_READDIR_ON_OPEN","EMPTY_DIR")
@@ -101,24 +101,65 @@ fn fgb_args(temp:&Path,path:&Path,mode:&str)->std::process::Command{
   .env("CPL_VSIL_CURL_ALLOWED_EXTENSIONS",".unsupported").stdin(Stdio::null()).stderr(Stdio::null()).stdout(Stdio::null());c
 }
 fn fgb_probe(path:&Path)->Result<()>{
- let temp=tempfile::tempdir()?;let mut child=fgb_args(temp.path(),path,"probe").spawn().map_err(|_|native_error("shared_fgb_unavailable","GDAL FlatGeobuf reader unavailable"))?;
+ let temp=tempfile::tempdir()?;let mut child=fgb_args(temp.path(),"probe").arg(path).spawn().map_err(|_|native_error("shared_fgb_unavailable","GDAL FlatGeobuf reader unavailable"))?;
  let start=std::time::Instant::now();loop{
   match child.try_wait(){Ok(Some(status))=>{ensure!(status.success(),"indexed physical FlatGeobuf with 2D geometry and EPSG:4326 or EPSG:3857 required");return Ok(())},Ok(None) if start.elapsed()<DEADLINE=>std::thread::sleep(Duration::from_millis(10)),_=>{let _=child.kill();let _=child.wait();return Err(timed_out())}}
  }
 }
+// Two reusable, isolated workers amortize GDAL startup without sharing
+// dataset handles or retaining a previous request after cancellation.
+struct FgbWorker{
+ _child:Child,input:ChildStdin,output:BufReader<ChildStdout>,
+ _temp:tempfile::TempDir,
+}
+impl FgbWorker{
+ fn spawn()->Result<Self>{
+  let temp=tempfile::tempdir()?;
+  let mut c=fgb_args(temp.path(),"serve");c.stdin(Stdio::piped()).stdout(Stdio::piped());
+  let mut c=Command::from(c);c.kill_on_drop(true);
+  let mut child=c.spawn().map_err(|_|unavailable())?;
+  let input=child.stdin.take().context("missing FlatGeobuf input")?;
+  let output=BufReader::new(child.stdout.take().context("missing FlatGeobuf output")?);
+  Ok(Self{_child:child,input,output,_temp:temp})
+ }
+ async fn query(&mut self,path:&Path,bbox:[f64;4])->Result<(Vec<NativeRow>,bool)>{
+  let request=serde_json::to_vec(&json!({"path":path.to_str().context("FlatGeobuf path must be UTF-8")?,"bbox":bbox}))?;
+  if request.len()>=16384{return Err(budget())}
+  self.input.write_all(&request).await.map_err(|_|unavailable())?;
+  self.input.write_all(b"\n").await.map_err(|_|unavailable())?;
+  self.input.flush().await.map_err(|_|unavailable())?;
+  let mut output=Vec::new();
+  loop{
+   let buf=self.output.fill_buf().await.map_err(|_|unavailable())?;
+   if buf.is_empty(){return Err(native_error("shared_fgb_read","FlatGeobuf window read failed"))}
+   let end=buf.iter().position(|v|*v==b'\n');let n=end.unwrap_or(buf.len());
+   if output.len().saturating_add(n)>MAX_WIRE{return Err(budget())}
+   output.extend_from_slice(&buf[..n]);self.output.consume(n+usize::from(end.is_some()));
+   if end.is_some(){break}
+  }
+  #[derive(Deserialize)]struct Response{ok:bool,rows:Option<Vec<[String;3]>>,code:Option<String>,#[serde(default)]retire:bool}
+  let r:Response=serde_json::from_slice(&output).map_err(|_|native_error("shared_fgb_read","FlatGeobuf window read failed"))?;
+  if !r.ok{return Err(if r.code.as_deref()==Some("budget"){budget()}else{native_error("shared_fgb_read","FlatGeobuf window read failed")})}
+  let rows=r.rows.context("missing FlatGeobuf rows")?.into_iter().map(|[id,hex,properties]|Ok(NativeRow{id,wkb:unhex(&hex)?,properties})).collect::<Result<Vec<_>>>()?;
+  Ok((rows,r.retire))
+ }
+}
 async fn fgb_query(path:&Path,bbox:[f64;4])->Result<Vec<NativeRow>>{
- static SLOTS:tokio::sync::Semaphore=tokio::sync::Semaphore::const_new(2);
+ static POOL:OnceLock<[Mutex<Option<FgbWorker>>;2]>=OnceLock::new();
+ static NEXT:AtomicUsize=AtomicUsize::new(0);
+ let pool=POOL.get_or_init(||[Mutex::new(None),Mutex::new(None)]);
+ let slot=NEXT.fetch_add(1,Ordering::Relaxed)%pool.len();
  timeout(DEADLINE,async{
-  let _permit=SLOTS.acquire().await.map_err(|_|unavailable())?;let temp=tempfile::tempdir()?;
-  let mut c=fgb_args(temp.path(),path,"query");c.args(bbox.map(|v|v.to_string())).stdout(Stdio::piped());
-  let mut c=Command::from(c);c.kill_on_drop(true);let mut child=c.spawn().map_err(|_|unavailable())?;
-  let mut output=Vec::new();child.stdout.take().context("missing FlatGeobuf output")?.take(MAX_WIRE as u64+1).read_to_end(&mut output).await?;
-  if output.len()>MAX_WIRE{return Err(budget())}ensure!(child.wait().await?.success(),"FlatGeobuf window read failed");
-  #[derive(Deserialize)]struct Response{ok:bool,rows:Option<Vec<[String;3]>>,code:Option<String>}
-  let r:Response=serde_json::from_slice(&output)?;if !r.ok{return Err(if r.code.as_deref()==Some("budget"){budget()}else{native_error("shared_fgb_read","FlatGeobuf window read failed")})}
-  r.rows.context("missing FlatGeobuf rows")?.into_iter().map(|[id,hex,properties]|Ok(NativeRow{id,wkb:unhex(&hex)?,properties})).collect()
+  let mut guard=pool[slot].lock().await;
+  let mut worker=match guard.take(){Some(w)=>w,None=>FgbWorker::spawn()?};
+  // Worker is owned by this future, so timeout/cancellation/error kills
+  // it; a partial line can never be reused by an unrelated request.
+  let (rows,retire)=worker.query(path,bbox).await?;
+  if !retire{*guard=Some(worker)}
+  Ok(rows)
  }).await.map_err(|_|timed_out())?
 }
+
 impl SourceStoreConfig{
  pub fn shared_fgb(token:&str)->Result<Self>{
   let identity=crate::project::SharedFileIdentity::from_token(token)?;let path=crate::project::resolve_shared_store_layer(token)?;

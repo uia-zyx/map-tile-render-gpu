@@ -55,6 +55,21 @@ def run(binary,work):
         for name,path in [('a','region.fgb'),('b','region.fgb'),('oracle','oracle.geojson'),('filtered','filtered.geojson'),('other','other.geojson'),('mercator','mercator.fgb')]:add(name,'store:vector/'+path)
         reference=tile('oracle');raw=tile('a');assert rgba(raw).getbbox() and rgba(raw).tobytes()==rgba(reference).tobytes();assert tile('b')==raw
         assert rgba(tile('mercator')).tobytes()==rgba(reference).tobytes()
+        # More than 32 requests per worker, alternating files and CRS:
+        # both workers must retire/restart without stale handles or rows.
+        for i in range(68):
+            if i%2:assert rgba(tile('mercator')).tobytes()==rgba(reference).tobytes()
+            else:assert tile('b')==raw
+        # A concurrent mixed-window batch uses both pool slots safely.
+        import concurrent.futures
+        def mixed(i):
+            name='b' if i%2==0 else 'mercator'
+            x=X+i%3
+            return s.get('/api/projects/'+name+xyz(['shape'],Z,x,Y))[0]
+        expected=[mixed(i) for i in range(6)]
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+            assert list(pool.map(mixed,range(12)))==expected*2
+
         # Whole source polygons also drive the 3D mesh, not clipped MVT rings.
         for name,path in [('three-d-fgb','region.fgb'),('three-d-oracle','oracle.geojson')]:
             add(name,'store:vector/'+path);d=draft('store:vector/'+path);d['nodes'][0]['style']={**STYLE,'scene3d':{'role':'building','fixed_height_m':16,'source_detail':True,'color':[80,110,150]}};s.json('/api/projects/'+name,d,'PUT')
@@ -68,6 +83,8 @@ def run(binary,work):
         assert rgba(tile('a')).tobytes()==rgba(tile('filtered')).tobytes()
         # Whole-world explicit failure, never return a silently truncated map.
         status,_,body,_=s.call('/api/projects/b'+xyz(['shape'],0,0,0));assert status==422,(status,body[:300])
+        # Budget failure discards that worker; a later request must be complete.
+        assert tile('b')==raw and rgba(tile('mercator')).tobytes()==rgba(reference).tobytes()
         # Upload the small indexed original without conversion or copies.
         data=(store/'vector'/'mercator.fgb').read_bytes();url='/api/store/files?'+urlencode({'name':'uploaded.fgb'});upload=s.json(url,method='POST',raw=data,content_type='application/octet-stream');assert upload['ready'] and upload['sha256']==hashlib.sha256(data).hexdigest();assert (store/upload['path'][6:]).read_bytes()==data
         add('uploaded',upload['path']);assert rgba(tile('uploaded')).tobytes()==rgba(reference).tobytes()

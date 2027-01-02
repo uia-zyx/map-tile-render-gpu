@@ -1,7 +1,7 @@
 """Bounded read-only FlatGeobuf window. No driver autoselection, URL or sidecar."""
 import resource
 resource.setrlimit(resource.RLIMIT_AS, (768 * 1024**2, 768 * 1024**2))
-resource.setrlimit(resource.RLIMIT_CPU, (12, 12))
+resource.setrlimit(resource.RLIMIT_CPU, (12, 48))
 import json, math, os, stat, sys
 from osgeo import gdal, ogr, osr
 gdal.UseExceptions()
@@ -73,16 +73,45 @@ def query(layer, code, bounds):
         size += len(json.dumps(row,ensure_ascii=False,separators=(',',':')).encode())+1
         if size > MAX_WIRE-1024: raise Budget()
         rows.append(row)
-    print(json.dumps({'ok':True,'rows':rows},ensure_ascii=False,separators=(',',':')))
+    return rows
+
+def run_window(path, bounds):
+    # Every request opens a fresh dataset. No mutable layer, transform, or
+    # cached handle from another project or file revision survives this call.
+    ds, layer, code = open_source(path)
+    return query(layer, code, bounds)
+
+def serve():
+    for index in range(32):
+        line = sys.stdin.buffer.readline(16385)
+        if not line:
+            return
+        assert len(line) <= 16384 and line.endswith(b'\n')
+        request = json.loads(line)
+        assert set(request) == {'path', 'bbox'}
+        used = resource.getrusage(resource.RUSAGE_SELF)
+        # Re-arm the per-window CPU allowance. RLIMIT_CPU is cumulative;
+        # without this a cheap earlier request would shorten a later one.
+        resource.setrlimit(resource.RLIMIT_CPU, (math.ceil(used.ru_utime + used.ru_stime) + 12, 48))
+        rows = run_window(request['path'], request['bbox'])
+        usage = resource.getrusage(resource.RUSAGE_SELF)
+        # CPU limit applies to the whole process, not individual requests.
+        # Retire before reaching it on a later request. The hard limit and
+        # parent wall-clock timeout still protect an expensive window.
+        retire = index == 31 or usage.ru_utime + usage.ru_stime >= 24
+        print(json.dumps({'ok':True,'rows':rows,'retire':retire},ensure_ascii=False,separators=(',',':')), flush=True)
+        if retire:
+            return
 
 try:
-    mode, path, *args = sys.argv[1:]
-    ds, layer, code = open_source(path)
-    if mode == 'probe': assert not args
+    mode, *args = sys.argv[1:]
+    if mode == 'probe':
+        assert len(args) == 1
+        ds, layer, code = open_source(args[0])
     else:
-        assert mode == 'query' and len(args)==4
-        query(layer,code,[float(v) for v in args])
+        assert mode == 'serve' and not args
+        serve()
 except Budget:
-    print('{"ok":false,"code":"budget"}'); sys.exit(0)
+    print('{"ok":false,"code":"budget"}', flush=True); sys.exit(0)
 except Exception:
     sys.exit(1)
