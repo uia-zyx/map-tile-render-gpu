@@ -19,6 +19,7 @@ services:
     env_file: [./config/importer.env]
     environment:
       MAP_PBF_FILE: "${MAP_PBF_FILE:-}"
+      MAP_PBF_STORE_ID: "${MAP_PBF_STORE_ID:-}"
       RMS_PBF_CUSTOM_DIR: "${MAP_PBF_DIRECTORY:-}"
       RMS_LEGACY_OSM_PBF: "${OSM_PBF:-}"
       MAP_PG_FREE_BYTES: "${MAP_PG_FREE_BYTES:-}"
@@ -39,6 +40,26 @@ services:
         target: /generations
         bind:
           create_host_path: true
+      # The explicit Store selection has no host-path authority. These are
+      # exactly the three shared dataset mounts used by Studio.
+      - type: bind
+        source: ./store/vector
+        target: /shared-store/vector
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ./store/raster
+        target: /shared-store/raster
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: "${MAP_SHARED_DATA_HOST_DIR:-./store/data}"
+        target: /shared-store/data
+        read_only: true
+        bind:
+          create_host_path: false
       - ./import/compose_bootstrap.py:/app/compose_bootstrap.py:ro
       - ../tools/example_store.py:/app/example_store.py:ro
       # Explicit canonical static-asset mounts, never the whole checkout or

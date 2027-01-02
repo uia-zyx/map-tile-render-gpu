@@ -8,6 +8,7 @@ strict WGPU pipeline probe. CPU is only an explicit mode/auto fallback.
 from __future__ import annotations
 
 import argparse
+import base64
 from dataclasses import dataclass, field, replace
 import json
 import http.client
@@ -785,15 +786,18 @@ def verify_fresh_default(docker:Docker,selected:Candidate)->None:
     print("Готова базовая карта Tegola: проверены поколение источника, PBF и PNG.")
 
 
-def launch(docker: Docker, selected: Candidate, wait_seconds: int = 300) -> None:
+def launch(docker: Docker, selected: Candidate, wait_seconds: int = 300, restart_for_selection: bool=False) -> None:
     prior = active_renderers(docker, selected.env)
-    obsolete = prior - {selected.service}
+    # An explicit Store region selection changes the immutable generation
+    # after staging. Stop the old renderer even if the device profile is the
+    # same; it otherwise holds the old MAP_CONFIG/source provenance.
+    obsolete = prior if restart_for_selection else prior - {selected.service}
     if obsolete:
-        print("Переключение рендера; останавливается только:", ", ".join(sorted(obsolete)), flush=True)
+        print("Переключение региона; останавливается только:" if restart_for_selection else "Переключение рендера; останавливается только:", ", ".join(sorted(obsolete)), flush=True)
         try:
             result = docker.compose(["--profile", "*", "stop", *sorted(obsolete)],
                                     selected.env, capture=False, timeout=60)
-            if result.returncode:
+            if result.returncode or (restart_for_selection and active_renderers(docker,selected.env)):
                 raise LaunchError("Не удалось остановить прежний renderer; новый не запущен.")
         except (LaunchError, subprocess.TimeoutExpired):
             restore(docker, prior, selected, new_may_exist=False)
@@ -822,6 +826,29 @@ def stop_renderers(docker: Docker) -> None:
     print("Renderer остановлен; PostGIS и volumes не затронуты.")
 
 
+def store_selection_id(path: str | None, encoded: str | None) -> str:
+    """The UI uses an opaque shell-safe token; the CLI also accepts plain Store paths."""
+    if path is not None:
+        if not path.startswith("store:") or len(path.encode("utf-8"))>1030:
+            raise LaunchError("Нужен путь из Store вида store:data/region.osm.pbf.")
+        encoded=base64.urlsafe_b64encode(path.encode("utf-8")).decode().rstrip("=")
+    if encoded is None:return ""
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,1384}",encoded):
+        raise LaunchError("Некорректный идентификатор PBF из Store.")
+    return encoded
+
+
+def preflight_store_selection(docker:Docker) -> None:
+    """Read only the selected source header using the actual importer image.
+
+    No service dependencies, no changed database, no renderer shutdown.
+    The one-shot startup dependency performs the actual import after this.
+    """
+    result=docker.compose(["run","--rm","--no-deps","-T","importer","check-store"],capture=False,timeout=90)
+    if result.returncode:
+        raise LaunchError("PBF из Store не прошёл проверку; renderer не остановлен, прежний регион сохранён.")
+
+
 def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     if argv == ["--menu"]:
@@ -834,6 +861,9 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--https", action="store_true", help="опциональный HTTPS edge (локальная CA по умолчанию)")
     p.add_argument("--example", action="store_true", help="единый региональный Compose (новый регион готовится только при пустом store)")
     p.add_argument("--import-only", action="store_true", help="явный импорт региона без запуска renderer; требует --example")
+    store_pick=p.add_mutually_exclusive_group()
+    store_pick.add_argument("--pbf-store", metavar="STORE_PATH", help="выбрать общий PBF и запустить регион через тот же Compose, сохранив прежний")
+    store_pick.add_argument("--pbf-store-id", metavar="ID", help="безопасный идентификатор выбранного в Studio PBF из Store")
     p.add_argument("--setup", action="store_true", help="совместимый режим первого запуска того же регионального Compose")
     p.add_argument("--mode", choices=["auto", "cpu", "wgpu", "nvidia", "amd", "intel", "wslg-gl", "cuda"], default="auto")
     p.add_argument("--require-gpu", action="store_true", help="запрет CPU fallback в auto")
@@ -852,6 +882,8 @@ def main(argv: list[str] | None = None) -> int:
     args = p.parse_args(argv)
     if args.menu:
         p.error("--menu используется без других аргументов")
+    if (args.pbf_store is not None or args.pbf_store_id is not None) and (not args.example or args.import_only or args.stop or args.probe_only or args.setup):
+        p.error("Выбор PBF из Store требует --example и обычного запуска renderer.")
     if args.setup and (not args.example or args.import_only or args.stop or args.probe_only):p.error("--setup требует --example и не совмещается с --import-only, --stop или --probe-only")
     if args.import_only and (args.https or not args.example or args.stop or args.probe_only or args.require_gpu or args.mode != "auto" or args.drm_device or args.allow_wslg):
         p.error("--import-only требует --example и не совмещается с выбором/диагностикой renderer")
@@ -869,6 +901,11 @@ def main(argv: list[str] | None = None) -> int:
     if args.https:
         docker.enable_https()
     try:
+        selection=store_selection_id(args.pbf_store,args.pbf_store_id)
+        if selection:
+            # Never reinterpret a user Store token as a host bind mount.
+            # Explicit old source selectors are overridden for this run only.
+            docker.source_env.update({"MAP_PBF_STORE_ID":selection,"MAP_PBF_FILE":"","MAP_PBF_DIRECTORY":"","OSM_PBF":""})
         if args.release:
             docker.release_env=release_environment(args.release)
         if args.import_only:
@@ -949,6 +986,8 @@ def main(argv: list[str] | None = None) -> int:
                 if args.skip_build:raise LaunchError("Локальный образ importer отсутствует; запустите без --no-build.")
                 if docker.compose(["build","importer"],capture=False).returncode:
                     raise LaunchError("Сборка Docker образа импортёра не прошла.")
+            if selection:
+                preflight_store_selection(docker)
             large_import,import_seconds=regional_limits(resolved)
             if large_import:
                 # Preserve the explicit large-source disk preflight; startup
@@ -957,7 +996,10 @@ def main(argv: list[str] | None = None) -> int:
                 if db.returncode:raise LaunchError("PostGIS не прошёл healthcheck.")
                 available=postgres_free_bytes(docker)
                 selected=replace(selected,env={**selected.env,"MAP_PG_FREE_BYTES":str(available)})
-            launch(docker,selected,wait_seconds=import_seconds+1200)
+            if selection:
+                launch(docker,selected,wait_seconds=import_seconds+1200,restart_for_selection=True)
+            else:
+                launch(docker,selected,wait_seconds=import_seconds+1200)
         else:
             launch(docker,selected)
         if setup_fresh and resolved.get("services",{}).get(selected.service,{}).get("environment",{}).get("MAP_TEGOLA_EXAMPLE_BOOTSTRAP")=="1":verify_fresh_default(docker,selected)

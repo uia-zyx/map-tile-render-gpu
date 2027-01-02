@@ -56,3 +56,8 @@
 .store-active-dem small{color:var(--muted);overflow-wrap:anywhere}
 .store-pbf-result .field{max-width:480px}
 .store-pbf-result .checkbox-row{align-items:flex-start}
+
+.store-pbf-launch{display:grid;gap:8px;min-width:0}
+.store-pbf-launch p{margin:0}
+.store-pbf-launch textarea{width:100%;min-width:0;resize:vertical;overflow-wrap:anywhere;word-break:break-all;font-family:ui-monospace,monospace;font-size:12px;line-height:1.55;padding:9px}
+.store-pbf-launch>button{justify-self:start}

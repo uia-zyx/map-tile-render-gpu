@@ -41,6 +41,7 @@ search_fixture=False
 def store_file(path,name,kind,ready=True):
  token='store:'+path;return dict(id=token,path=token,name=name,kind=kind,size_bytes=32768,ready=ready,import_required=not ready)
 original_store=[store_file('vector/city.geojson','city.geojson','geojson'), store_file('vector/parks.geojson','parks.geojson','geojson'),store_file('raster/terrain.tif','terrain.tif','geotiff'),store_file('vector/world.osm.pbf','world.osm.pbf','osm_pbf',False)]
+original_store.append(store_file("data/новая карта & sample.pbf","новая карта & sample.pbf",'osm_pbf',False))
 original_store += [store_file(f'data/batch/item-{i:02}.geojson',f'item-{i:02}.geojson','geojson') for i in range(30)]
 store=copy.deepcopy(original_store)
 def route(r):
@@ -77,7 +78,7 @@ def route(r):
   r.fulfill(json={'entries':[entries[x] for x in page],'total':len(ordered),'next_cursor':page[-1] if len(keys)>limit else None});return
  if path=='/api/store/pbf/resolve':
   from urllib.parse import parse_qs
-  token=parse_qs(u.query)['path'][0];calls.append(('RESOLVE',token));r.fulfill(json={'prepared':{'generation':'test-generation','match_kind':'merged_input','tables':[{'source_id':'fixture-db','table_id':'roads','geometry_type':'line'}]}});return
+  token=parse_qs(u.query)['path'][0];calls.append(('RESOLVE',token));r.fulfill(json={'prepared':None if token.startswith('store:data/') else {'generation':'test-generation','match_kind':'merged_input','tables':[{'source_id':'fixture-db','table_id':'roads','geometry_type':'line'}]}});return
  if path=='/api/projects':
   if fail_projects:r.fulfill(status=503,json={});return
   r.fulfill(json={'enabled':True,'projects':[{'id':'audit','title':project['title']}],'presets':[]});return
@@ -149,6 +150,13 @@ with sync_playwright() as pw:
   assert any(call[0]=='PUT' and any(x.get('path')=='store:vector/city.geojson' for x in call[1]['sources']) and any(x.get('source_id')=='city' for x in call[1]['nodes']) for call in calls),calls
   e=p.get_by_role('region',name='Хранилище файлов');e.get_by_role('button',name='vector',exact=False).click();e.get_by_role('button',name='city.geojson',exact=False).click()
   assert e.get_by_role('button',name='Добавить в проект').is_disabled()
+  e.get_by_role('textbox',name='Поиск файлов').fill('новая карта');e.get_by_role('button',name='новая карта & sample.pbf',exact=False).click()
+  e.get_by_role('button',name='Проверить импорт').click();command=e.get_by_label('Команда запуска');command.wait_for()
+  from base64 import urlsafe_b64decode
+  value=command.input_value();encoded=value.split()[-1];assert value.startswith('python tools/start_renderer.py --example --pbf-store-id ')
+  assert urlsafe_b64decode(encoded+'='*((-len(encoded))%4)).decode()=='store:data/новая карта & sample.pbf'
+  assert all(x.isalnum() or x in '-_' for x in encoded);assert e.get_by_role('button',name='Копировать команду').is_visible()
+  p.screenshot(path=str(out/f'{width}-pbf-command.png'))
   e.get_by_role('textbox',name='Поиск файлов').fill('world.osm.pbf');e.get_by_role('button',name='world.osm.pbf',exact=False).click()
   assert e.get_by_role('button',name='Добавить в проект').is_disabled()
   p.screenshot(path=str(out/f'{width}-raw-pbf.png'))

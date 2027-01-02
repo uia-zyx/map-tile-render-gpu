@@ -6,12 +6,16 @@ No host Python, no Docker socket, and no direct database volume access are neede
 """
 from __future__ import annotations
 import hashlib
+import base64
+import binascii
+import unicodedata
 import importlib
 import json
 import os
 from pathlib import Path
 import re
 import sys
+import subprocess
 import tempfile
 import time
 
@@ -20,6 +24,7 @@ importer = importlib.import_module("import")
 import example_store
 
 INPUT_DIR = Path("/data")
+SHARED_STORE = Path("/shared-store")
 REPO = Path("/repo")
 BOOTSTRAP_LOCK = 726592031
 MANIFEST_LIMIT = 16 * 1024**2
@@ -156,6 +161,67 @@ def _basename(name):
         raise RuntimeError("MAP_PBF_FILE must be a basename ending in .osm.pbf")
     return name
 
+def store_selection_id():
+    return os.environ.get("MAP_PBF_STORE_ID", "")
+
+
+def shared_pbf_path(encoded):
+    """Resolve only the same safe Store namespace used by Studio.
+
+    URL-safe base64 represents UTF-8 bytes, not a shell command or host path.
+    No path is accepted from a user-controlled mount root. Every component
+    must exist, not be a symlink, and have the expected file/directory kind.
+    """
+    if not isinstance(encoded,str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,1384}",encoded):
+        raise RuntimeError("Invalid Store PBF selection")
+    try:
+        raw=base64.b64decode(encoded+"="*((-len(encoded))%4),altchars=b"-_",validate=True)
+        token=raw.decode("utf-8")
+        if base64.urlsafe_b64encode(raw).decode().rstrip("=")!=encoded:raise ValueError("noncanonical")
+    except (UnicodeError,ValueError,binascii.Error):
+        raise RuntimeError("Invalid Store PBF selection") from None
+    if not token.startswith("store:") or len(raw)>1030:
+        raise RuntimeError("Invalid Store PBF selection")
+    parts=token[6:].split("/")
+    if not (2<=len(parts)<=17 and parts[0] in ("vector","raster","data")
+            and parts[-1].lower().endswith(".pbf")):
+        raise RuntimeError("Invalid Store PBF selection")
+    root=SHARED_STORE
+    if not root.is_dir() or root.is_symlink() or root.resolve()!=root:
+        raise RuntimeError("Shared Store is unavailable")
+    path=root
+    for i,part in enumerate(parts):
+        if not part or part.startswith(".") or len(part.encode("utf-8"))>255 or any(unicodedata.category(c)=="Cc" or c in '/\\:%?#' for c in part):
+            raise RuntimeError("Invalid Store PBF selection")
+        path=path/part
+        if path.is_symlink() or not (path.is_file() if i==len(parts)-1 else path.is_dir()) or path.resolve()!=path:
+            raise RuntimeError("Selected Store PBF is unavailable or unsafe")
+    return path
+
+
+def selected_path(allow_placeholder_fallback=True):
+    if store_selection_id():
+        return shared_pbf_path(store_selection_id())
+    return INPUT_DIR/resolve_input_name(allow_placeholder_fallback=allow_placeholder_fallback)
+
+
+def check_store_selection():
+    """Preflight before stopping the renderer; no database or asset writes."""
+    source=shared_pbf_path(store_selection_id())
+    limit=importer.bounded_int(os.environ.get("OSM_MAX_PBF_GIB","2"),"OSM_MAX_PBF_GIB",1,importer.MAX_PBF_GIB)*importer.GIB
+    size=importer.regular(source,limit)
+    before=input_identity(source)
+    # Header-only check is cheap even for a very large PBF. The full import
+    # still verifies digest, object order, bounds, resource capacity and rows.
+    result=subprocess.run(["osmium","fileinfo","-j",str(source)],capture_output=True,timeout=30)
+    if result.returncode or len(result.stdout)>1024*1024:
+        raise RuntimeError("Selected Store file is not a valid OSM PBF header")
+    info=json.loads(result.stdout)
+    if info.get("file",{}).get("format")!="PBF" or info.get("header",{}).get("with_history") is not False or before!=input_identity(source):
+        raise RuntimeError("Selected Store file must be a stable current OSM PBF snapshot")
+    print("Store PBF header checked:",size,"bytes",flush=True)
+
+
 def legacy_placeholder(path):
     """Recognize only the retired implicit default's empty bind artifact.
 
@@ -171,7 +237,7 @@ def legacy_direct_import():
     old=os.environ.get("RMS_LEGACY_OSM_PBF","").strip().replace("\\","/")
     selected=os.environ.get("MAP_PBF_FILE","").strip()
     default_names={"./store/vector/region.osm.pbf","store/vector/region.osm.pbf"}
-    return bool(old) and not selected and (
+    return bool(old) and not selected and not store_selection_id() and (
         old not in default_names or os.environ.get("IMPORT_MODE","auto")!="auto")
 
 
@@ -211,9 +277,10 @@ def resolve_input_name(allow_placeholder_fallback=True):
     return example_store.DEFAULT_NAME
 
 def prepare_input(allow_download):
-    if not INPUT_DIR.is_dir() or INPUT_DIR.is_symlink():
+    if not store_selection_id() and (not INPUT_DIR.is_dir() or INPUT_DIR.is_symlink()):
         raise RuntimeError("PBF directory is missing or invalid")
-    source=INPUT_DIR/resolve_input_name(allow_placeholder_fallback=allow_download)
+    source=selected_path(allow_placeholder_fallback=allow_download)
+    if store_selection_id():allow_download=False
     if source.is_symlink():
         raise RuntimeError("PBF symlink is not allowed")
     if not source.exists():
@@ -249,9 +316,9 @@ def input_identity(path):
 def selected_source(old):
     # Only an explicit MAP_PBF_FILE opts in to automatic region switching.
     # Older OSM_PBF configurations and a lost original remain startup-safe.
-    if not os.environ.get("MAP_PBF_FILE","").strip():
+    if not os.environ.get("MAP_PBF_FILE","").strip() and not store_selection_id():
         return None,None,False,None
-    source=INPUT_DIR/resolve_input_name()
+    source=selected_path()
     if not source.exists() and not source.is_symlink():
         print("Selected PBF absent; using existing validated region",flush=True)
         return None,None,False,None
@@ -340,9 +407,13 @@ def reactivate_previous(expected,digest):
 
 def main(argv=None):
     argv=list(sys.argv[1:] if argv is None else argv)
+    if argv==["check-store"]:
+        check_store_selection();return
     if argv not in ([],["manual"]):
-        raise RuntimeError("Usage: importer [manual]; use explicit IMPORT_MODE=append/replace for maintenance")
+        raise RuntimeError("Usage: importer [manual|check-store]; use explicit IMPORT_MODE=append/replace for maintenance")
     manual=argv==["manual"]
+    if manual and store_selection_id():
+        raise RuntimeError("Store selection uses independent region startup; manual append/replace is not allowed")
     old=committed_generation()
     stats=example_store.prepare_assets(REPO)
     print("Static example assets:",stats,flush=True)

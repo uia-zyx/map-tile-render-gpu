@@ -1,6 +1,7 @@
 """One-shot bootstrap unit tests, no network/DB/Docker dependencies."""
 import importlib.util
 import hashlib
+import base64
 import json
 import os
 from pathlib import Path
@@ -200,6 +201,50 @@ class TestBootstrap(unittest.TestCase):
         with patch.object(FAKE_STORE,"download_default_to",create=True) as dl:
             with self.assertRaises(RuntimeError):bootstrap.prepare_input(True)
             dl.assert_not_called()
+
+    def test_shared_store_selection_validates_file_and_all_ancestors(self):
+        def encoded(path):return base64.urlsafe_b64encode(path.encode()).decode().rstrip("=")
+        shared=self.root/"shared";nested=shared/"data"/"новые карты";nested.mkdir(parents=True)
+        path=nested/"карта ' & sample.pbf";path.write_bytes(b"fixture")
+        (shared/"vector").mkdir();(shared/"vector"/"alias").symlink_to(nested,target_is_directory=True)
+        (shared/"vector"/"alias.osm.pbf").symlink_to(path)
+        with patch.object(bootstrap,"SHARED_STORE",shared):
+            good=encoded("store:data/новые карты/карта ' & sample.pbf")
+            os.environ["MAP_PBF_STORE_ID"]=good
+            os.environ["MAP_PBF_FILE"]="irrelevant.osm.pbf"
+            self.assertEqual(bootstrap.prepare_input(True),path)
+            self.assertEqual(bootstrap.shared_pbf_path(good),path)
+            for token in ("store:data/../secret.pbf","store:data//a.pbf","store:projects/a.pbf","store:data/.hidden.pbf","store:data/abs\\a.pbf","store:vector/alias/a.pbf","store:vector/alias.osm.pbf","store:data/missing.pbf","store:data/новые карты/карта % sample.pbf","store:data/other.tif"):
+                with self.subTest(token=token),self.assertRaises(RuntimeError):bootstrap.shared_pbf_path(encoded(token))
+            for invalid in ("!!","abc=","a", "x"*1385):
+                with self.assertRaises(RuntimeError):bootstrap.shared_pbf_path(invalid)
+            with patch.object(bootstrap,"committed_generation",side_effect=AssertionError("database accessed")),patch.object(FAKE_STORE,"download_default_to",create=True) as dl:
+                # Explicit missing Store file must fail, not fall back to default.
+                os.environ["MAP_PBF_STORE_ID"]=encoded("store:data/missing.pbf")
+                with self.assertRaises(RuntimeError):bootstrap.main(["check-store"])
+                dl.assert_not_called()
+            self.assertEqual(path.read_bytes(),b"fixture")
+
+    def test_shared_store_header_check_is_read_only_and_rejects_bad_header(self):
+        from types import SimpleNamespace
+        shared=self.root/"shared";shared.mkdir();(shared/"vector").mkdir();path=shared/"vector"/"fresh.osm.pbf";path.write_bytes(b"fixture")
+        os.environ["MAP_PBF_STORE_ID"]=base64.urlsafe_b64encode(b"store:vector/fresh.osm.pbf").decode().rstrip("=")
+        fake_header=SimpleNamespace(returncode=0,stdout=b'{"file":{"format":"PBF"},"header":{"with_history":false}}')
+        with patch.object(bootstrap,"SHARED_STORE",shared),patch.object(bootstrap,"committed_generation",side_effect=AssertionError("database accessed")),patch.object(bootstrap.subprocess,"run",return_value=fake_header) as run,patch.object(FAKE_IMPORTER,"bounded_int",lambda v,*_:int(v),create=True),patch.object(FAKE_IMPORTER,"MAX_PBF_GIB",512,create=True),patch.object(FAKE_IMPORTER,"GIB",2**30,create=True),patch.object(FAKE_IMPORTER,"regular",lambda p,_:p.stat().st_size,create=True):
+            bootstrap.main(["check-store"]);run.assert_called_once_with(["osmium","fileinfo","-j",str(path)],capture_output=True,timeout=30)
+            fake_header.stdout=b'{"file":{"format":"PBF"},"header":{"with_history":true}}'
+            with self.assertRaises(RuntimeError):bootstrap.main(["check-store"])
+            with self.assertRaises(RuntimeError):bootstrap.main(["manual"])
+            FAKE_IMPORTER.main.assert_not_called()
+
+    def test_shared_store_selection_uses_independent_generation_and_reuses_history(self):
+        old="a"*16;new="b"*16;self._active();shared=self.root/"shared";shared.mkdir();(shared/"data").mkdir();path=shared/"data"/"selected.pbf";path.write_bytes(b"new fixture")
+        os.environ["MAP_PBF_STORE_ID"]=base64.urlsafe_b64encode(b"store:data/selected.pbf").decode().rstrip("=")
+        with patch.object(bootstrap,"SHARED_STORE",shared),patch.object(bootstrap,"committed_generation",side_effect=[old,new]),patch.object(bootstrap,"remember_input"):
+            bootstrap.main([])
+            self.assertEqual(FAKE_IMPORTER.SOURCE,path);FAKE_IMPORTER.main.assert_called_once()
+            self.assertEqual(os.environ["IMPORT_MODE"],"auto");self.assertEqual(os.environ["RMS_BOOTSTRAP_EXPECTED_GENERATION"],old)
+            self.reactivate.assert_called_once_with(old,hashlib.sha256(path.read_bytes()).hexdigest())
 
     def test_empty_db_validation_never_overwrites_orphan_generation(self):
         # Context-capable mock cursor; no actual database.

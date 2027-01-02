@@ -438,6 +438,32 @@ class LauncherTests(unittest.TestCase):
             factory.assert_called_once();launch.assert_called_once_with(docker,start.CPU,wait_seconds=12000);verify.assert_called_once_with(docker,start.CPU)
             self.assertFalse(any("run" in c[0] and "importer" in c[0] for c in docker.calls))
 
+    def test_store_selection_token_and_ordered_preflight_restart(self):
+        import base64
+        path="store:data/region ' & новое.osm.pbf"
+        token=start.store_selection_id(path,None);self.assertEqual(base64.urlsafe_b64decode(token+"="*((-len(token))%4)).decode(),path)
+        self.assertRegex(token,r"^[A-Za-z0-9_-]+$")
+        for bad in (";x","x=","x"*1385):
+            with self.assertRaises(start.LaunchError):start.store_selection_id(None,bad)
+        fake=FakeDocker(active=["renderer-cpu","db"]);start.preflight_store_selection(fake);start.launch(fake,start.CPU,restart_for_selection=True)
+        calls=[c[0] for c in fake.calls];self.assertLess(calls.index(("run","--rm","--no-deps","-T","importer","check-store")),calls.index(("--profile","*","stop","renderer-cpu")))
+        self.assertEqual(fake.active,{"renderer-cpu","db"})
+        failed=FakeDocker(active=["renderer-cpu","db"]);failed.compose=lambda *a,**kw:result(1)
+        with self.assertRaises(start.LaunchError):start.preflight_store_selection(failed)
+        self.assertEqual(failed.active,{"renderer-cpu","db"})
+
+    def test_store_selection_main_propagates_only_token_and_uses_same_compose(self):
+        docker=FakeDocker(active=["renderer-cpu","db"]);docker.source_env={}
+        config={"services":{"renderer":{"environment":{}},"renderer-cpu":{"environment":{}},"importer":{"image":"importer:test","environment":{}}}}
+        old=docker.compose
+        def compose(args,*a,**kw):return result(stdout=json.dumps(config)) if "config" in args else old(args,*a,**kw)
+        docker.compose=compose
+        with (patch.object(start,"Docker",return_value=docker),patch.object(start,"daemon_facts",return_value=(False,True)),patch.object(start,"selection_from_config",return_value=("cpu",False,"auto")),patch.object(start,"candidates",return_value=[start.CPU]),patch.object(start,"renderer_images",return_value={"cpu":"cpu:test"}),patch.object(start,"ensure_image"),patch.object(start,"local_image_id",return_value="sha256:"+"0"*64),patch.object(start,"choose",return_value=start.CPU)):
+            self.assertEqual(start.main(["--example","--pbf-store","store:data/region.osm.pbf","--mode","cpu"]),0)
+        self.assertEqual(docker.source_env,{"MAP_PBF_STORE_ID":start.store_selection_id("store:data/region.osm.pbf",None),"MAP_PBF_FILE":"","MAP_PBF_DIRECTORY":"","OSM_PBF":""})
+        calls=[c[0] for c in docker.calls];self.assertIn(("run","--rm","--no-deps","-T","importer","check-store"),calls)
+        self.assertFalse(any(c and c[-1]=="manual" for c in calls));self.assertEqual(docker.active,{"renderer-cpu","db"})
+
     def test_same_renderer_does_not_stop(self):
         fake=FakeDocker(active=["renderer-cpu","db"])
         start.launch(fake,start.CPU)

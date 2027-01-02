@@ -31,6 +31,8 @@ env.pop("MAP_PARENT_CACHE_HOST_DIR",None)
 env.pop("COMPOSE_PROFILES",None)
 env.pop("COMPOSE_PROJECT_NAME",None)
 env.pop("IMPORT_MODE",None)
+env.pop("MAP_PBF_STORE_ID",None)
+env.pop("MAP_SHARED_DATA_HOST_DIR",None)
 # Non-secret dummy interpolation values. Compose config does not create paths.
 env.update(OSM_PBF="C:/GIS with spaces/region.osm.pbf",POSTGRES_PASSWORD="compose-config-only",MAP_READER_PASSWORD="compose-config-only-password",MAP_CUDA_IMAGE="map-cuda-smoke:test",MAP_CPU_THREADS="3")
 
@@ -288,6 +290,21 @@ def validate(root_dir,example):
         assert startup["depends_on"]["db"]["condition"]=="service_healthy"
         assert startup["restart"]=="no"
         startup_mounts={v["target"]:v for v in startup["volumes"]}
+        for namespace in ("vector","raster","data"):
+            shared=startup_mounts["/shared-store/"+namespace]
+            assert shared["read_only"] and shared["source"]==next(v["source"] for v in default["renderer"]["volumes"] if v["target"]=="/app/store/"+namespace)
+        assert environment(startup)["MAP_PBF_STORE_ID"]==""
+        env["MAP_SHARED_DATA_HOST_DIR"]="./custom/shared-store-data"
+        env["MAP_PBF_STORE_ID"]="c3RvcmU6ZGF0YS9yZWdpb24ucGJm"
+        try:
+            shared_override=config(file)["services"]
+            assert environment(shared_override["importer"])["MAP_PBF_STORE_ID"]==env["MAP_PBF_STORE_ID"]
+            source=next(v["source"] for v in shared_override["importer"]["volumes"] if v["target"]=="/shared-store/data")
+            assert source==next(v["source"] for v in shared_override["renderer"]["volumes"] if v["target"]=="/app/store/data")
+            assert Path(source)==root_dir/"custom/shared-store-data"
+        finally:
+            env.pop("MAP_SHARED_DATA_HOST_DIR",None);env.pop("MAP_PBF_STORE_ID",None)
+
         assert "/data/source.osm.pbf" not in startup_mounts
         assert Path(startup_mounts["/data"]["source"])==root_dir/"store/vector"
         assert not startup_mounts["/data"].get("read_only",False)
